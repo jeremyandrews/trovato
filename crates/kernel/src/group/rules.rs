@@ -79,6 +79,10 @@ pub fn bypasses(user: &UserContext) -> bool {
     user.is_admin() || user.has_permission(BYPASS_GROUP_ACCESS)
 }
 
+/// The most groups of a page for which every way to be a member of some of them is tried
+/// ([`GroupTypeSet::whoever_is_a_member`]), which doubles with each.
+const MOST_UNKNOWN: usize = 4;
+
 /// Whether group facts cannot change the item check for `user`: the site
 /// administrator, whom its first step allows, so a caller can skip gathering
 /// them. A holder of `bypass group access`
@@ -321,11 +325,59 @@ impl GroupTypeSet {
             || self.governs_content(op, item_type)
     }
 
-    /// The group facts of `item` for `op` (normalized) from its rows in a
+    /// The group facts an item of `item_type` in groups of the types `in_groups` has for
+    /// `op`, one for each way a viewer can be a member of some of them and not of others:
+    /// for a caller that does not know which. Somebody who is not signed in is a member of
+    /// none. Of a member no role is given that was assigned to them alone; such a role
+    /// only ever adds a permission, so what the rule grants without one it grants.
+    ///
+    /// `None` when there are more than [`MOST_UNKNOWN`] groups to be a member of.
+    pub(crate) fn whoever_is_a_member(
+        &self,
+        item_type: &str,
+        op: &str,
+        in_groups: &[String],
+        signed_in: bool,
+    ) -> Option<Vec<GroupAccessFacts>> {
+        let op = normalize_operation(op)?;
+        if !self.may_govern(item_type, op) {
+            return Some(vec![GroupAccessFacts::none()]);
+        }
+        let is_group = self.type_facts(item_type).is_some();
+        let groups: Vec<(&str, bool)> = is_group
+            .then_some((item_type, true))
+            .into_iter()
+            .chain(in_groups.iter().map(|group| (group.as_str(), false)))
+            .collect();
+        let unknown = if signed_in { groups.len() } else { 0 };
+        if unknown > MOST_UNKNOWN {
+            return None;
+        }
+        Some(
+            (0..1u32 << unknown)
+                .map(|members| {
+                    let facts: Vec<GroupFact> = groups
+                        .iter()
+                        .enumerate()
+                        .map(|(at, (group_type, is_self))| GroupFact {
+                            item_id: Uuid::nil(),
+                            group_type: (*group_type).to_string(),
+                            is_self: *is_self,
+                            member: members >> at & 1 == 1,
+                            roles: Vec::new(),
+                        })
+                        .collect();
+                    self.access_facts(item_type, op, &facts)
+                })
+                .collect(),
+        )
+    }
+
+    /// The group facts of an item of `item_type` for `op` (normalized) from its rows in a
     /// facts query: the item's own type when it is a group, the viewer's
     /// standing in it, and the groups of known types it is in.
-    fn access_facts(&self, item: &Item, op: &str, facts: &[GroupFact]) -> GroupAccessFacts {
-        let own_type = self.type_facts(&item.item_type).cloned();
+    fn access_facts(&self, item_type: &str, op: &str, facts: &[GroupFact]) -> GroupAccessFacts {
+        let own_type = self.type_facts(item_type).cloned();
         let own_standing = facts
             .iter()
             .find(|f| f.is_self)
@@ -344,7 +396,7 @@ impl GroupTypeSet {
         GroupAccessFacts::Read {
             own_type,
             own_standing,
-            listed_as_content: self.governs_content(op, &item.item_type),
+            listed_as_content: self.governs_content(op, item_type),
             groups,
         }
     }
@@ -455,7 +507,7 @@ impl GroupFacts {
             );
             return GroupAccessFacts::Unreadable;
         }
-        set.access_facts(item, op, self.for_item(item.id))
+        set.access_facts(&item.item_type, op, self.for_item(item.id))
     }
 }
 
@@ -608,7 +660,7 @@ const OUTSIDE_SITE_TYPES: &str = "(NOT EXISTS (SELECT 1 FROM group_type bt \
      WHERE gc.target_type = 'item' AND gc.target_id = item.id AND gc.kind = 'content'))";
 
 /// One expression as SQL text, its values inlined and escaped.
-fn render(expr: SimpleExpr) -> String {
+pub(crate) fn render(expr: SimpleExpr) -> String {
     let rendered = Query::select().expr(expr).to_string(PostgresQueryBuilder);
     rendered
         .strip_prefix("SELECT ")
@@ -1297,7 +1349,7 @@ impl GroupRules {
                 .map(|t| type_epoch_key(&t.machine_name, set.owner(&t.machine_name))),
         );
         let mut values = cache
-            .get_many(&keys)
+            .get_many_plain(&keys)
             .await
             .into_iter()
             .map(|v| v.unwrap_or_else(|| "0".to_string()));
@@ -1449,7 +1501,7 @@ impl GroupRules {
         if let Some(cache) = self.inner.cache.get() {
             let epoch = Uuid::now_v7().simple().to_string();
             cache
-                .set(&user_epoch_key(user_id), &epoch, EPOCH_TTL_SECS, &[])
+                .set_plain(&user_epoch_key(user_id), &epoch, EPOCH_TTL_SECS, &[])
                 .await;
         }
     }
@@ -1462,7 +1514,7 @@ impl GroupRules {
         if let Some(cache) = self.inner.cache.get() {
             let epoch = Uuid::now_v7().simple().to_string();
             cache
-                .set(&type_epoch_key(name, owner), &epoch, EPOCH_TTL_SECS, &[])
+                .set_plain(&type_epoch_key(name, owner), &epoch, EPOCH_TTL_SECS, &[])
                 .await;
         }
     }
@@ -2036,6 +2088,61 @@ mod tests {
             comment_mode: None,
             kind: 0,
         }
+    }
+
+    /// Whose memberships are not known is asked about as every kind of viewer they may
+    /// be: a page that only members of its group see is closed to one of them, a page of
+    /// an open group to none.
+    #[test]
+    fn a_viewer_of_unknown_membership_is_every_viewer_they_may_be() {
+        let mut club = GroupType::new("club", "Club", GroupVisibility::Public);
+        club.content_types = vec![crate::group::GroupContentType {
+            item_type: "page".into(),
+            cardinality: 1,
+        }];
+        let team = set().get("team").cloned().unwrap();
+        club.roles.clone_from(&team.roles);
+        let set = GroupTypeSet::new([team, club]);
+        let sees = |groups: &[&str], signed_in: bool| -> Option<Vec<bool>> {
+            let groups: Vec<String> = groups.iter().map(|g| (*g).to_string()).collect();
+            let user = if signed_in {
+                UserContext::authenticated(Uuid::from_u128(1), vec!["access content".into()])
+            } else {
+                let mut user = UserContext::anonymous();
+                user.permissions = vec!["access content".into()];
+                user
+            };
+            let standings = set.whoever_is_a_member("page", "view", &groups, signed_in)?;
+            let allowed = |groups| {
+                crate::access::decide_item_access(&crate::access::AccessFacts {
+                    operation: "view".to_string(),
+                    viewer: ViewerFacts::of(&user),
+                    item: crate::access::ItemFacts::of(&page(Uuid::from_u128(2))),
+                    stage: crate::access::StageFacts::live(),
+                    groups,
+                    plugins: Vec::new(),
+                })
+                .allowed
+            };
+            Some(standings.into_iter().map(allowed).collect())
+        };
+        assert_eq!(sees(&[], true), Some(vec![true]), "in no group");
+        assert_eq!(sees(&["team"], true), Some(vec![false, true]));
+        assert_eq!(sees(&["team"], false), Some(vec![false]));
+        assert_eq!(sees(&["club"], true), Some(vec![true, true]));
+        assert_eq!(
+            sees(&["club"], false),
+            Some(vec![false]),
+            "no role for them"
+        );
+        assert_eq!(
+            sees(&["gone"], true),
+            Some(vec![true, true]),
+            "no such type"
+        );
+        assert_eq!(sees(&["club"; 4], true).map(|all| all.len()), Some(16));
+        assert_eq!(sees(&["club"; 5], true), None, "too many to try");
+        assert_eq!(sees(&["club"; 5], false), Some(vec![false]));
     }
 
     #[test]

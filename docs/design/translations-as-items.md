@@ -890,10 +890,15 @@ that index, and `idx_item_listed_created` (`kind <> 8`) in place of
 beside 800,000 comments, the newest 20 of 200,000 pages are 8 database pages
 through the first and 54 through the second.
 
+Every account has a profile since BG11 part 14, and a profile is listed by none
+of them either: `idx_item_no_profile_created`, `_changed`, `_title` and `_sitemap`
+(`kind NOT IN (4, 8)`) serve what shows no profile. The first three stand beside
+the `idx_item_listed_*` ones, which a gather that lists profiles still reads.
+
 **A listing must say the condition itself.** PostgreSQL uses a partial index only
 when the statement implies its condition. A gather that names its kinds asked
 for them with a subquery on `item_kind`, which implies nothing, so it now says
-`item.kind <> 8` beside it.
+`item.kind NOT IN (4, 8)` beside it (`item.kind <> 8` when it names profiles).
 
 ## Cost at scale
 
@@ -1231,14 +1236,14 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
     in another language ran one more already, for the address after the language, and
     an item's page another, for the item's own words.
     Still to do:
-    - **Menu links** have the screen, its access and their place in the admin, and
-      no tab: the menu screens and every page read the `menu_link` table until its
-      rows become items (BG15 part 20). That part adds the link to
-      `languages_path` beside each row, and the menus of
-      `menu::item_links` show the translated text already.
+    - **Menu links** are done (BG15 part 21): a tab on the form of a link, **Translate**
+      beside each row of a menu, and every menu drawn in the words of the page's
+      language. [Menus](menus.md#languages) has the rules.
     - **Tags** wait for their move (BG11 part 13). It gives them a line in
       `translation_home::Home::of`, and a tab on the form of a term.
-    - **Profiles** are a kind by name alone, with no item of theirs to translate.
+    - **Profiles** are items (BG11 part 14), and their fields can be translated: a
+      translation follows its profile's access and is deleted with it. No screen
+      offers it yet.
     - Comments and form submissions are never translated.
 
 | Part | Size | Before 1.0.0 | Why | Waits on |

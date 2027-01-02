@@ -33,49 +33,48 @@ use crate::content::translation::changed_words;
 pub const MAX_EXAMPLES: usize = 10;
 
 /// One stored text and the queries that count, show and rewrite it. `$1` is
-/// the match pattern, `$2` the replacement.
+/// the match pattern ([`pattern_for`] the kind of text), `$2` the replacement.
 struct Target {
     table: &'static str,
     column: &'static str,
+    /// What the queries match against.
+    text: Text,
     /// Only where the table exists (a plugin's table).
     optional: bool,
     count: &'static str,
+    /// The texts to cut an example out of (`text`), `$2` of them at most.
     examples: &'static str,
     update: &'static str,
 }
 
-/// Every stored text, besides item fields, that can hold a link.
+/// Every stored text, besides item fields, that can hold a link. A menu link's
+/// address is one of its fields.
 const TARGETS: &[Target] = &[
     Target {
         table: "comment",
         column: "body",
+        text: Text::Json,
         optional: false,
         count: crate::models::comment::LINK_COUNT_SQL,
         examples: crate::models::comment::LINK_EXAMPLES_SQL,
         update: crate::models::comment::LINK_UPDATE_SQL,
     },
     Target {
-        table: "menu_link",
-        column: "path",
-        optional: false,
-        count: "SELECT COUNT(*) FROM menu_link WHERE path ~* $1",
-        examples: "SELECT substring(path FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM menu_link WHERE path ~* $1 ORDER BY id LIMIT $2",
-        update: "UPDATE menu_link SET path = regexp_replace(path, $1, $2, 'gi') WHERE path ~* $1",
-    },
-    Target {
         table: "site_config",
         column: "value",
+        text: Text::Json,
         optional: false,
         count: "SELECT COUNT(*) FROM site_config WHERE value::text ~* $1",
-        examples: "SELECT substring(value::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM site_config WHERE value::text ~* $1 ORDER BY key LIMIT $2",
+        examples: "SELECT value::text AS text FROM site_config WHERE value::text ~* $1 ORDER BY key LIMIT $2",
         update: "UPDATE site_config SET value = regexp_replace(value::text, $1, $2, 'gi')::jsonb WHERE value::text ~* $1",
     },
     Target {
         table: "redirect",
         column: "destination",
+        text: Text::Plain,
         optional: true,
         count: "SELECT COUNT(*) FROM redirect WHERE destination ~* $1",
-        examples: "SELECT substring(destination FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM redirect WHERE destination ~* $1 ORDER BY id LIMIT $2",
+        examples: "SELECT destination AS text FROM redirect WHERE destination ~* $1 ORDER BY id LIMIT $2",
         update: "UPDATE redirect SET destination = regexp_replace(destination, $1, $2, 'gi') WHERE destination ~* $1",
     },
 ];
@@ -86,9 +85,8 @@ const TARGETS: &[Target] = &[
 const ITEM_COUNT: &str =
     "SELECT COUNT(*) FROM item WHERE /*WORDS*/ AND (fields::text ~* $1 OR /*DRAFT*/)";
 /// The draft's text where the item's own does not hold the address.
-const ITEM_EXAMPLES: &str = "SELECT substring(CASE WHEN fields::text ~* $1 THEN fields::text \
-            ELSE (SELECT d.fields::text FROM item_revision d WHERE d.id = /*LATEST*/) END \
-        FROM '(?i)(.{0,30}' || $1 || '.{0,40})') \
+const ITEM_EXAMPLES: &str = "SELECT CASE WHEN fields::text ~* $1 THEN fields::text \
+            ELSE (SELECT d.fields::text FROM item_revision d WHERE d.id = /*LATEST*/) END AS text \
      FROM item WHERE /*WORDS*/ AND (fields::text ~* $1 OR /*DRAFT*/) ORDER BY id LIMIT $2";
 /// Locked, so no editor commits between an item's revision and its update, every
 /// original before the first translation (`stage::hosted`).
@@ -405,12 +403,33 @@ fn regex_escape(text: &str) -> String {
     out
 }
 
-/// The Postgres pattern for the old origin: not inside another scheme, either
+/// What a text is stored as, which says how what stands before a link reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Text {
+    /// A column of its own.
+    Plain,
+    /// A JSON value as Postgres writes it (`fields::text`), where a line break
+    /// is a backslash and the letter `n`.
+    Json,
+}
+
+/// What may not stand before a link: a character of a longer scheme.
+const NO_SCHEME_BEFORE: &str = "(?<![A-Za-z0-9+.-])";
+/// In JSON text, an escaped control character that ends just before the link. It
+/// is matched with the link, and put back by the replacement (`\1`): a look back
+/// at more than one character makes PostgreSQL read the text from its start again
+/// for every link.
+/// The letter of `\n` is no part of a word when the backslashes before it are
+/// odd in number; after an even number, which are backslashes of the text, it is
+/// one.
+const ESCAPE_BEFORE: &str = r"((?<!\\)(?:\\\\)*\\(?:[nrtbf]|u00[01][0-9A-Fa-f]))";
+
+/// The Postgres pattern for the old origin in `text`: not inside another scheme, either
 /// scheme (just its own when only the scheme changes), the host, its default
 /// port when it names none, and a
 /// host boundary (no more host characters, no `.label`, no port unless the
 /// origin names one, no `@` after it).
-pub fn pattern_for(from: &str, to: &str) -> Result<String> {
+pub fn pattern_for(from: &str, to: &str, text: Text) -> Result<String> {
     let (from_scheme, from_rest) = split_origin(&parse_origin(from)?)?;
     let (_, to_rest) = split_origin(&parse_origin(to)?)?;
     // The same host on both sides is a change of scheme alone; matching the
@@ -424,15 +443,19 @@ pub fn pattern_for(from: &str, to: &str) -> Result<String> {
     let port = if from_rest.contains(':') {
         ""
     } else {
-        "(:(80|443))?"
+        "(?::(?:80|443))?"
     };
     let boundary = if from_rest.contains(':') {
         "(?![A-Za-z0-9_@-]|\\.[A-Za-z0-9-])"
     } else {
         "(?![A-Za-z0-9_@-]|\\.[A-Za-z0-9-]|:[0-9])"
     };
+    let before = match text {
+        Text::Plain => NO_SCHEME_BEFORE.to_string(),
+        Text::Json => format!("(?:{ESCAPE_BEFORE}|{NO_SCHEME_BEFORE})"),
+    };
     Ok(format!(
-        "(?<![A-Za-z0-9+.-]){schemes}://{}{port}{boundary}",
+        "{before}{schemes}://{}{port}{boundary}",
         regex_escape(&from_rest)
     ))
 }
@@ -444,14 +467,33 @@ fn split_origin(origin: &str) -> Result<(String, String)> {
         .context("origin has no scheme")
 }
 
-/// The replacement text for `to`, escaped for `regexp_replace`.
-fn replacement_for(to: &str) -> Result<String> {
-    Ok(parse_origin(to)?.replace('\\', "\\\\").replace('&', "\\&"))
+/// The replacement for a match in `text` ([`pattern_for`]), escaped for
+/// `regexp_replace`: `to`, after what was matched before the link.
+fn replacement_for(to: &str, text: Text) -> Result<String> {
+    let to = parse_origin(to)?.replace('\\', "\\\\").replace('&', "\\&");
+    Ok(match text {
+        Text::Plain => to,
+        Text::Json => format!("\\1{to}"),
+    })
 }
 
 /// The log message of an item's revision.
 pub fn log_message(from: &str, to: &str) -> String {
     format!("Domain move: {from} to {to}")
+}
+
+/// The statement that shows the first link in each of the texts `sql` selects,
+/// with thirty characters before it and forty after. Each is cut out of its text:
+/// matching them with the link tries every place before it.
+fn cut_around(sql: &str) -> String {
+    format!(
+        "SELECT substr(text, first, after - first + 40) \
+         FROM (SELECT row_number() OVER () AS n, text FROM ({sql}) kept) found \
+         CROSS JOIN LATERAL (SELECT regexp_instr(text, $1, 1, 1, 1, 'i') AS after, \
+             GREATEST(1, regexp_instr(text, $1, 1, 1, 0, 'i') - 30, \
+                      regexp_instr(text, $1, 1, 1, 1, 'i', 1) - 30) AS first OFFSET 0) link \
+         ORDER BY n"
+    )
 }
 
 /// Up to [`MAX_EXAMPLES`] snippets; none to fetch when nothing matched.
@@ -485,8 +527,14 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
     if from.eq_ignore_ascii_case(&to) {
         bail!("--from and --to are the same origin; nothing to rewrite");
     }
-    let pattern = pattern_for(&from, &to)?;
-    let replacement = replacement_for(&to)?;
+    let pattern = pattern_for(&from, &to, Text::Json)?;
+    let plain = pattern_for(&from, &to, Text::Plain)?;
+    let of = |t: &Target| match t.text {
+        Text::Json => &pattern,
+        Text::Plain => &plain,
+    };
+    let replacement = replacement_for(&to, Text::Json)?;
+    let plain_replacement = replacement_for(&to, Text::Plain)?;
 
     let mut tx = pool.begin().await.context("failed to start the rewrite")?;
     if !apply {
@@ -497,17 +545,32 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
     }
     let mut targets = Vec::new();
 
-    let rows: i64 = sqlx::query_scalar(item_sql(ITEM_COUNT))
-        .bind(&pattern)
-        .fetch_one(&mut *tx)
-        .await?;
-    let examples = fetch_examples(&mut tx, item_sql(ITEM_EXAMPLES), &pattern, rows).await?;
-    targets.push(TargetReport {
-        table: "item",
-        column: "fields (new revision)",
-        rows: usize::try_from(rows).unwrap_or(0),
-        examples,
-    });
+    // A menu link is an item, rewritten with the others, and has a line of its own.
+    for (table, column, of) in [
+        (
+            "item",
+            "fields (new revision)",
+            format!(
+                "{} AND kind <> 7",
+                crate::content::kind::not_comment_predicate()
+            ),
+        ),
+        ("menu_link", "path (new revision)", "kind = 7".to_string()),
+    ] {
+        let reported = |sql: &str| item_sql(&sql.replace("/*WORDS*/", &of));
+        let rows: i64 = sqlx::query_scalar(reported(ITEM_COUNT))
+            .bind(&pattern)
+            .fetch_one(&mut *tx)
+            .await?;
+        let examples = reported(&cut_around(ITEM_EXAMPLES));
+        let examples = fetch_examples(&mut tx, examples, &pattern, rows).await?;
+        targets.push(TargetReport {
+            table,
+            column,
+            rows: usize::try_from(rows).unwrap_or(0),
+            examples,
+        });
+    }
 
     for t in TARGETS {
         if t.optional {
@@ -520,11 +583,17 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
             }
         }
         let rows: i64 = sqlx::query_scalar(t.count)
-            .bind(&pattern)
+            .bind(of(t))
             .fetch_one(&mut *tx)
             .await
             .with_context(|| format!("failed to count {}.{}", t.table, t.column))?;
-        let examples = fetch_examples(&mut tx, t.examples, &pattern, rows).await?;
+        let examples = fetch_examples(
+            &mut tx,
+            sqlx::AssertSqlSafe(cut_around(t.examples)),
+            of(t),
+            rows,
+        )
+        .await?;
         targets.push(TargetReport {
             table: t.table,
             column: t.column,
@@ -587,8 +656,11 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
                 continue;
             }
             sqlx::query(t.update)
-                .bind(&pattern)
-                .bind(&replacement)
+                .bind(of(t))
+                .bind(match t.text {
+                    Text::Json => &replacement,
+                    Text::Plain => &plain_replacement,
+                })
                 .execute(&mut *tx)
                 .await
                 .with_context(|| format!("failed to rewrite {}.{}", t.table, t.column))?;
@@ -628,16 +700,46 @@ mod tests {
 
     #[test]
     fn pattern_names_both_schemes_and_a_boundary() {
-        let p = pattern_for("https://old.example", "https://new.example").unwrap();
+        let p = pattern_for("https://old.example", "https://new.example", Text::Plain).unwrap();
         assert!(p.contains("https?://old\\.example"), "{p}");
         assert!(p.contains(":[0-9]"), "{p}");
-        let with_port = pattern_for("https://old.example:8443", "https://new.example").unwrap();
+        let with_port = pattern_for(
+            "https://old.example:8443",
+            "https://new.example",
+            Text::Plain,
+        )
+        .unwrap();
         assert!(!with_port.contains(":[0-9]"), "{with_port}");
+    }
+
+    /// What is looked for before a link is one character, which costs nothing to
+    /// look at. For a longer one PostgreSQL reads the text from its start, again
+    /// for each link of it: the time is the square of the text's length.
+    #[test]
+    fn a_pattern_looks_back_one_character_at_most() {
+        let one = |behind: &str| -> bool {
+            let behind = behind.trim_start_matches(['!', '=']);
+            match behind.strip_prefix('[') {
+                Some(class) => class
+                    .split_once(']')
+                    .is_some_and(|(_, r)| r.starts_with(')')),
+                None => behind.strip_prefix('\\').and_then(|r| r.get(1..2)) == Some(")"),
+            }
+        };
+        for text in [Text::Plain, Text::Json] {
+            let p = pattern_for("https://old.example", "https://new.example", text).unwrap();
+            let looks: Vec<&str> = p.split("(?<").skip(1).collect();
+            assert!(!looks.is_empty() && looks.iter().all(|b| one(b)), "{p}");
+        }
+        // Nor is the text before a link part of what is looked for.
+        for sql in TARGETS.iter().map(|t| t.examples).chain([ITEM_EXAMPLES]) {
+            assert!(!sql.contains(".{0,"), "{sql}");
+        }
     }
 
     #[test]
     fn a_scheme_only_move_matches_just_the_old_scheme() {
-        let p = pattern_for("http://old.example", "https://old.example").unwrap();
+        let p = pattern_for("http://old.example", "https://old.example", Text::Json).unwrap();
         assert!(p.contains("http://old") && !p.contains("https?"), "{p}");
     }
 

@@ -688,6 +688,9 @@ impl AppState {
         // A manifest is checked against the kinds this site knows, which only
         // the database can say.
         plugin_runtime.refuse_unknown_item_kinds(&db).await?;
+        plugin_runtime
+            .find_missing_guards(&discovery, &enabled_set, &db, writes)
+            .await?;
 
         // One line naming every plugin that runs SQL the kernel does not
         // compile, so an operator reading the boot log sees each grant (D-60).
@@ -1450,14 +1453,34 @@ impl AppState {
             Some(ai_providers.clone()),
             metrics.clone(),
         );
-        gather
-            .load_queries()
+        // Once, at the first start after the upgrade to it: which gathers are the
+        // catalogue's, and which every site has of its own from now on (hosted
+        // tenancy part S7). Before they are loaded and any request is answered.
+        if writes {
+            // On the heap: this future is a part of the one that starts the server,
+            // whose size is the stack every start takes.
+            Box::pin(async {
+                let behind = crate::plugin::migration::with_pending(&db, discovered)
+                    .await
+                    .context("failed to read which plugins are behind")?;
+                let divided = crate::services::catalogue_split::gathers(&db, &behind, discovered)
+                    .await
+                    .context("failed to give every site its own gathers")?;
+                if divided.is_some() {
+                    // A page the release before kept names no site, so a site's change
+                    // would not reach it: every kept page goes, this once.
+                    crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
+                }
+                anyhow::Ok(())
+            })
+            .await?;
+        }
+        Box::pin(gather.load_queries())
             .await
             .context("failed to load gather queries")?;
 
         // Register core default gather queries (only adds if not already in DB)
-        gather
-            .register_default_views()
+        Box::pin(gather.register_default_views())
             .await
             .context("failed to register default gather queries")?;
 
@@ -1576,11 +1599,17 @@ impl AppState {
         let theme = Arc::new(theme);
 
         // Create form service
-        let forms = Arc::new(FormService::new(
-            db.clone(),
-            tap_dispatcher.clone(),
-            theme.clone(),
+        // The `form.human_check` slot (B317a): which forms ask an anonymous
+        // visitor for the check, and the provider that describes and verifies
+        // it. With the built in provider no form is marked.
+        let human_check = Arc::new(services::human_check::HumanCheck::new(
+            &config.slots,
+            config.human_check_forms.clone(),
         ));
+        let forms = Arc::new(
+            FormService::new(db.clone(), tap_dispatcher.clone(), theme.clone())
+                .with_human_check(human_check.clone()),
+        );
 
         // Create cache layer (Moka L1 + Redis L2)
         let cache = CacheLayer::new(redis.clone(), metrics.clone());
@@ -1649,6 +1678,31 @@ impl AppState {
         }
         tap_services = tap_services.with_message(message.clone());
         let tap_services = tap_services;
+
+        // The human check provider's sources join the policy once, now that
+        // its plugin is loaded: a provider whose sources change needs a
+        // restart. A description the kernel refuses adds nothing, and the
+        // marked forms then refuse every anonymous submission.
+        let mut runtime = config.runtime.clone();
+        if human_check.provider().is_some() {
+            let asking = crate::tap::RequestState::new(
+                crate::tap::UserContext::anonymous(),
+                tap_services.clone(),
+            );
+            match human_check.describe(&tap_dispatcher, &asking).await {
+                Ok(widget) => {
+                    runtime.security_headers = runtime
+                        .security_headers
+                        .with_sources("script-src", &widget.csp.script_src)
+                        .with_sources("frame-src", &widget.csp.frame_src)
+                        .with_sources("connect-src", &widget.csp.connect_src);
+                }
+                Err(why) => warn!(
+                    reason = %why,
+                    "the human check provider gave no usable description at startup: the policy gains no sources"
+                ),
+            }
+        }
 
         // Create item service (needs tap_services for presave/insert/update taps).
         let items = Arc::new(ItemService::new(
@@ -2044,6 +2098,7 @@ impl AppState {
             domains: tenant_domains.clone(),
             part_max: config.runtime.data_export_part_max_bytes,
             retention_hours: config.runtime.data_export_retention_hours,
+            permissions: permissions.clone(),
         });
         // The per-plugin `mail` bucket has to apply from `tap_cron` and
         // `tap_queue_worker`, not only from a request.
@@ -2121,7 +2176,7 @@ impl AppState {
 
         let state = Self {
             inner: Arc::new(AppStateInner {
-                runtime: config.runtime.clone(),
+                runtime,
                 db,
                 db_pool_max_connections: config.database_max_connections,
                 probes: Arc::new(crate::routes::health::Probes::new(
@@ -2395,10 +2450,18 @@ impl AppState {
         match invalidation {
             Invalidation::Tenant(CacheKind::Items, tenant) => {
                 self.items().clear_local_tenant(tenant);
+                // It read a whole cache, and a poll may name many sites: let others run.
+                tokio::task::yield_now().await;
                 true
             }
             Invalidation::Tenant(CacheKind::Permissions, tenant) => {
                 self.permissions().clear_local_tenant(tenant);
+                tokio::task::yield_now().await;
+                true
+            }
+            Invalidation::Tenant(CacheKind::Categories, tenant) => {
+                self.categories().clear_local_tenant(tenant);
+                tokio::task::yield_now().await;
                 true
             }
             Invalidation::Tenant(CacheKind::ContentTypes, tenant) => {
@@ -2407,6 +2470,21 @@ impl AppState {
                     warn!(error = %e, "failed to reload a site's content types after a bump");
                 }
                 self.reconcile_field_indexes();
+                reloaded.is_ok()
+            }
+            Invalidation::Tenant(CacheKind::Gather, tenant) => {
+                let reloaded = self.gather().reload_site(tenant).await;
+                if let Err(e) = &reloaded {
+                    warn!(error = %e, "failed to reload a site's gathers after a bump");
+                }
+                self.reconcile_field_indexes();
+                reloaded.is_ok()
+            }
+            Invalidation::Tenant(CacheKind::Lenses, tenant) => {
+                let reloaded = crate::display::store::reload_site(self.db(), tenant).await;
+                if let Err(e) = &reloaded {
+                    warn!(error = %e, "failed to reload a site's lenses after a bump");
+                }
                 reloaded.is_ok()
             }
             other => self.clear_local_cache(other.kind()).await,
@@ -2532,6 +2610,9 @@ impl AppState {
                     warn!(error = %e, "failed to reload per site plugin enabling after a bump");
                     return false;
                 }
+                // The words of a menu are the content translation plugin's. After the
+                // reload: menus that began to load with the old plugins are not kept.
+                crate::menu::clear_local_config_menus();
                 // The cached `tap_field_access` answers came from the plugins
                 // a site ran then. Their keys carry the snapshot's epoch, so
                 // none is read again; this frees them.
@@ -2623,8 +2704,13 @@ impl AppState {
     /// Whether `plugin` is enabled and yet does not run on this server: it was
     /// refused or could not be loaded when the server started.
     pub fn plugin_did_not_load(&self, plugin: &str) -> bool {
-        let errors = self.inner.plugin_runtime.load_errors();
-        errors.iter().any(|failed| failed.plugin == plugin)
+        self.why_not_loaded(plugin).is_some()
+    }
+
+    /// Why `plugin`, enabled when this server started, does not run on it. It
+    /// may name a server path: for administrators only.
+    pub fn why_not_loaded(&self, plugin: &str) -> Option<&str> {
+        self.inner.plugin_runtime.why_not_loaded(plugin)
     }
 
     /// Whether `plugin` is enabled network wide, whatever the current scope:

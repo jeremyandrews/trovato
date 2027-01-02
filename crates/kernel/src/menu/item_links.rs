@@ -1,6 +1,6 @@
 //! Menus made of menu link items (BG15 part 18), beside the ones of
-//! [`super::navigation`] that pages draw from the `menu_link` table: no page
-//! draws these yet.
+//! [`super::navigation`] that pages draw from the same items: no page draws these
+//! yet.
 //!
 //! [`load`] reads the enabled and disabled links of the named menus with what
 //! decides each, in a number of statements that does not depend on how many
@@ -15,7 +15,7 @@
 //! is drawn for nobody, the people who edit the menu included, who find it on
 //! its screen. A link that is not drawn takes the links under it with it. A link
 //! under one that is not in the menu is drawn at the top, as in
-//! [`super::navigation`], and the depth is bounded, so a circle ends.
+//! [`super::navigation`], and no link is drawn under itself, so a circle ends.
 //!
 //! # Addresses
 //!

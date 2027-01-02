@@ -126,7 +126,7 @@ pub struct CreateUser {
 }
 
 /// Input for updating a user.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct UpdateUser {
     pub name: Option<String>,
     pub mail: Option<String>,
@@ -306,27 +306,7 @@ impl User {
 
     /// Create a new user (active by default).
     pub async fn create<'e, E: sqlx::PgExecutor<'e>>(pool: E, input: CreateUser) -> Result<Self> {
-        let id = Uuid::now_v7();
-        let pass = stored_password(&input.password)?;
-
-        let user = sqlx::query_as::<_, User>(
-            r#"
-            INSERT INTO users (id, name, pass, mail, display_name, pass_changed, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, CASE WHEN $3 = '' THEN NULL ELSE NOW() END, $6)
-            RETURNING *
-            "#,
-        )
-        .bind(id)
-        .bind(&input.name)
-        .bind(&pass)
-        .bind(&input.mail)
-        .bind(&input.display_name)
-        .bind(crate::tenant_scope::write_tenant())
-        .fetch_one(pool)
-        .await
-        .context("failed to create user")?;
-
-        Ok(user)
+        Self::create_with_status(pool, input, 1).await
     }
 
     /// Create a new user with a specific status.
@@ -343,6 +323,9 @@ impl User {
 
     /// [`Self::create_with_status`] with the password already hashed, so a
     /// caller can hash (slow, by design) before it opens a transaction.
+    ///
+    /// The account's profile is written by the same statement (BG11 part 14): a
+    /// person's account is never there without one.
     pub(crate) async fn insert_hashed<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         input: CreateUser,
@@ -354,7 +337,7 @@ impl User {
             r#"
             INSERT INTO users (id, name, pass, mail, status, display_name, pass_changed, tenant_id)
             VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $3 = '' THEN NULL ELSE NOW() END, $7)
-            RETURNING *
+            RETURNING *, create_profiles(ARRAY[id])
             "#,
         )
         .bind(id)
@@ -390,7 +373,8 @@ impl User {
     /// `UPDATE` joins, which reads the row as it was before the statement
     /// changed it, so recording what changed costs no read of its own.
     ///
-    /// The subquery locks the row (`FOR UPDATE`). Without the lock it would
+    /// The subquery locks the row (`FOR NO KEY UPDATE`, as the update itself does,
+    /// so a row that refers to the account does not wait). Without the lock it would
     /// read the statement's snapshot, and an update that waited on a
     /// concurrent one would report the values from before that one committed:
     /// an address the other request had just set, then replaced here, would
@@ -486,7 +470,7 @@ impl User {
         query.push_str(&params.join(", "));
         query.push_str(&format!(
             " FROM (SELECT id, name, mail, status FROM users WHERE id = ${param_idx} \
-             FOR UPDATE) \
+             FOR NO KEY UPDATE) \
              AS before WHERE users.id = before.id \
              RETURNING users.*, before.name AS before_name, before.mail AS before_mail, \
              before.status AS before_status"
@@ -760,7 +744,9 @@ impl User {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
     ) -> Result<bool> {
+        crate::services::user_erasure::hold_whole(tx, id).await?;
         crate::services::user_erasure::plugin_rows(tx, id, &[]).await?;
+        crate::content::profile_kind::delete_of(tx, id).await?;
         crate::services::user_erasure::erase(tx, id, None).await?;
         crate::services::user_erasure::handle_audit(tx, id, None, None).await?;
         Self::delete_row(tx, id).await
@@ -899,6 +885,12 @@ impl User {
     /// Verify a password against this user's hash.
     pub fn verify_password(&self, password: &str) -> bool {
         verify_against(&self.pass, password)
+    }
+
+    /// Verify a password against `hash`, a stored hash the caller read
+    /// itself; never for an empty one (an account with no password).
+    pub fn verify_against_hash(hash: &str, password: &str) -> bool {
+        verify_against(hash, password)
     }
 
     /// Whether the stored hash is a Drupal one an import wrote

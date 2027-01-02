@@ -4,6 +4,8 @@
 //!
 //! Requires Postgres.
 
+mod common;
+
 use std::path::PathBuf;
 
 use trovato_kernel::config_storage::yaml::{export_config, import_config};
@@ -31,10 +33,7 @@ impl Drop for TempDir {
 
 #[tokio::test]
 async fn formats_round_trip_through_config_export_and_import() {
-    let db = trovato_test_utils::ScratchDb::create("b108_text_format").await;
-    trovato_kernel::db::run_migrations(db.pool())
-        .await
-        .expect("migrate");
+    let db = common::migrated_db::migrated_scratch_db("b108_text_format").await;
     let pool = db.pool();
     let storage = DirectConfigStorage::new(pool.clone());
 
@@ -74,10 +73,7 @@ async fn formats_round_trip_through_config_export_and_import() {
     }
 
     // Into a fresh database: the format and the role's grant both arrive.
-    let fresh = trovato_test_utils::ScratchDb::create("b108_text_format_in").await;
-    trovato_kernel::db::run_migrations(fresh.pool())
-        .await
-        .expect("migrate");
+    let fresh = common::migrated_db::migrated_scratch_db("b108_text_format_in").await;
     let fresh_storage = DirectConfigStorage::new(fresh.pool().clone());
     import_config(&fresh_storage, fresh.pool(), &out.0, false)
         .await

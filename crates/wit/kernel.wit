@@ -927,8 +927,10 @@ world plugin {
     // viewer, type, field, operation and that block alone: no item id and no
     // field value is sent. The plugin returns a FieldAccessBatchResult
     // { decisions: map<field, "Allow"|"Deny"|"NoOpinion"> }; an absent field is
-    // NoOpinion. The kernel aggregates deny-wins across plugins with a fail-open
-    // default (NoOpinion / no implementer => visible).
+    // NoOpinion. The kernel aggregates deny-wins across plugins; a field no
+    // plugin that answered denies (NoOpinion / no implementer) is visible. While
+    // an enabled implementer did not load, or fails to answer, every field is
+    // hidden from everyone but administrators.
     export tap-field-access: func(field-access-json: string) -> string;
 
     // Categories. Notifications, called after a category tag's write has
@@ -1121,6 +1123,20 @@ world plugin {
     // Any `infected` refuses the file; an error, a trap or unreadable output
     // follows `FILE_SCAN_ON_ERROR`. A provider must not declare `db` or `mail`.
     export tap-slot-file-scan: func(request-json: string) -> string;
+
+    // Provider slot `form.human_check` (B317a), mode `one`. Called only on the
+    // plugin the operator chose (`SLOT_FORM_HUMAN_CHECK=plugin:<name>`). The
+    // input is `{"v":1,"op":"describe"}` or `{"v":1,"op":"verify","token":...,
+    // "client_address":...,"form_id":...}`. `describe` answers `{"script":
+    // "https://...","element":{"tag":"div","attributes":{...}},"token_field":
+    // ...,"csp":{"script_src":[...],"frame_src":[...],"connect_src":[...]}}`,
+    // which the kernel validates: one https script, a `div` with `class` and
+    // `data-*` attributes only, a token field of `[A-Za-z0-9_-]`, bare https
+    // origins as sources. `verify` answers `{"result":"pass"|"fail"|"error",
+    // "message":...}`. Anything but `pass` (a refused description, `fail`,
+    // `error`, a trap, a timeout, unreadable output) refuses the submission.
+    // A provider must not declare `db` or `mail`.
+    export tap-slot-form-human-check: func(request-json: string) -> string;
 
     // Account-recovery extension point (FR-7c). A plugin provides one or more
     // recovery *methods*; the kernel owns the *flow* (account binding, the flow

@@ -5,7 +5,6 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use chrono::Utc;
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
@@ -15,7 +14,7 @@ use std::sync::Arc;
 use super::plugin_config::{self, PluginConfigSet};
 use super::{
     ConfigEntity, ConfigFile, ConfigFilter, ConfigItem, ConfigItemTranslation, ConfigStorage,
-    SearchFieldConfig, entity_types, parse_tag_id,
+    entity_types, parse_tag_id,
 };
 use crate::content::translation::{
     Source, TranslationChange, TranslationWrite, TranslationWritten,
@@ -23,7 +22,9 @@ use crate::content::translation::{
 use crate::content::translation_drafts::Asked;
 use crate::content::{ItemService, TranslationRefused, moderation};
 use crate::file::{FileService, FileStatus, MetadataChoice, StoreFile};
-use crate::gather::types::{GatherQuery, QueryDefinition, QueryDisplay};
+use crate::gather::store;
+use crate::gather::types::GatherQuery;
+use crate::models::menu_link_store::{self, Checks, follows_page, links};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::tile::Tile;
 use crate::models::tile_store::{self, TileRow, tiles_sql};
@@ -31,7 +32,30 @@ use crate::models::{
     Category, CreateCategory, CreateLanguage, Item, ItemType, Language, Tag, UpdateCategory,
     UpdateTag, UrlAlias,
 };
+use crate::search::weights;
 use crate::shallow::{Shallow, shallow};
+
+/// A menu link as its file has it.
+#[derive(sqlx::FromRow)]
+struct FiledLink {
+    #[sqlx(flatten)]
+    link: crate::models::MenuLink,
+    target_id: Option<Uuid>,
+}
+
+impl FiledLink {
+    /// A link that follows its page says the page, and not the address the page has
+    /// today: a file read back later, or on another site, leads to the page.
+    fn entity(self) -> ConfigEntity {
+        let mut link = self.link;
+        if link.follows_page
+            && let Some(page) = self.target_id
+        {
+            link.path = format!("/item/{page}");
+        }
+        ConfigEntity::MenuLink(link)
+    }
+}
 
 /// What [`DirectConfigStorage`] knows of the items an import is saving.
 #[derive(Default)]
@@ -44,6 +68,11 @@ struct ComingItems {
     /// What was not stored as its file said
     /// ([`ConfigStorage::take_warnings`]).
     warnings: Vec<String>,
+    /// The names of the lenses it brings, which another of them may name. One set
+    /// for a storage: only the command imports, one set at a time. Two imports at
+    /// once on one storage would need a set each, or the first to end takes away
+    /// the names the other brings too.
+    lenses: std::collections::BTreeSet<String>,
 }
 
 /// Direct database implementation of ConfigStorage.
@@ -77,6 +106,9 @@ pub struct DirectConfigStorage {
     /// they are stored. Of one import, which forgets its own when it ends
     /// (`forget_items`). Shared by every clone.
     coming_items: Arc<std::sync::Mutex<ComingItems>>,
+    /// Whether a command's process holds this, where no server has loaded what the
+    /// plugins declare for the display ([`Self::for_command`]).
+    command: bool,
     /// Where the themes are, for what each one offers. Without them only the
     /// stock theme's settings are checked against its options.
     themes_dirs: Vec<std::path::PathBuf>,
@@ -259,6 +291,7 @@ impl DirectConfigStorage {
             plugins: None,
             field_kinds: Arc::new(std::sync::OnceLock::new()),
             host_mode: false,
+            command: false,
             lifecycle: None,
             file_alts: Arc::default(),
             coming_items: Arc::default(),
@@ -354,6 +387,14 @@ impl DirectConfigStorage {
         self
     }
 
+    /// The same storage, for a command: an import loads the looks and layouts the
+    /// enabled plugins declare before it checks a lens. A server has them. For one
+    /// import at a time (see `ComingItems::lenses`).
+    pub fn for_command(mut self) -> Self {
+        self.command = true;
+        self
+    }
+
     /// Hold the field kinds the loaded plugins declare, so an import can
     /// check a plugin kind's values. Set once, at startup.
     pub fn set_field_kinds(&self, kinds: crate::content::field_kinds::FieldKinds) {
@@ -365,13 +406,6 @@ impl DirectConfigStorage {
     pub fn with_plugins(mut self, plugins: PluginConfigSet) -> Self {
         self.plugins = Some(Arc::new(plugins));
         self
-    }
-
-    /// The site a gather this storage writes for the first time belongs to:
-    /// the `--site` site, `None` (shared) otherwise. A stored gather keeps
-    /// its owner. Config import checks feed paths by the same owner.
-    pub fn new_gather_owner() -> Option<Uuid> {
-        crate::tenant_scope::site_host_tenant()
     }
 
     /// Whether `entity_type` is a table a plugin on disk declares.
@@ -578,40 +612,37 @@ impl DirectConfigStorage {
     async fn save_lens(&self, lens: &super::ConfigLens) -> Result<()> {
         let item_type = ItemType::find_by_type(&self.pool, &lens.item_type)
             .await?
-            .with_context(|| {
-                format!(
-                    "lens.{}.{} names item type '{}', which does not exist",
-                    lens.item_type, lens.lens, lens.item_type
-                )
-            })?;
-        let fields: Vec<trovato_sdk::types::FieldDefinition> = item_type
-            .settings
-            .get("fields")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .context("the item type's field definitions do not parse")?
-            .unwrap_or_default();
-        match crate::display::store::save(
+            .with_context(|| lens.unknown_type())?;
+        let fields = super::field_definitions(&item_type)?;
+        // A file that says what the site draws already leaves a shipped lens
+        // shipped: importing a site's own export changes nothing.
+        let held = crate::display::store::find(&self.pool, &lens.item_type, &lens.lens).await?;
+        if held.is_some_and(|held| held.config == lens.config()) {
+            return Ok(());
+        }
+        let coming = self.coming().lenses.clone();
+        match crate::display::store::save_beside(
             &self.pool,
             &lens.item_type,
             &lens.lens,
             &lens.config(),
             &fields,
+            &coming,
         )
         .await?
         {
-            Ok(()) => Ok(()),
-            Err(errors) => anyhow::bail!(
-                "invalid lens.{}.{}: {}",
-                lens.item_type,
-                lens.lens,
-                errors
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ),
+            Ok(()) => {
+                let id = format!("{}.{}", lens.item_type, lens.lens);
+                self.record(
+                    "update",
+                    crate::display::store::AUDIT_ENTITY,
+                    &id,
+                    serde_json::json!({}),
+                )
+                .await;
+                Ok(())
+            }
+            Err(errors) => anyhow::bail!(lens.refusal(&errors)),
         }
     }
 
@@ -725,11 +756,15 @@ impl DirectConfigStorage {
             ItemType::list(&self.pool).await?
         };
 
-        // The comment, tag, menu link and translation types are the kernel's
-        // own, seeded on every site.
+        // The tag, menu link and translation types are the kernel's own, seeded
+        // on every site. The profile type and the comment types are the site's too:
+        // it gives them fields, and says who sees those of a profile.
         let mut entities: Vec<ConfigEntity> = types
             .into_iter()
-            .filter(|t| !crate::content::kind::is_kernels_own(&t.kind))
+            .filter(|t| {
+                use crate::content::kind::{COMMENT_KIND, PROFILE_KIND, is_kernels_own};
+                [PROFILE_KIND, COMMENT_KIND].contains(&t.kind.as_str()) || !is_kernels_own(&t.kind)
+            })
             .map(config_item_type)
             .map(ConfigEntity::ItemType)
             .collect();
@@ -749,83 +784,70 @@ impl DirectConfigStorage {
 
     // ---- SearchFieldConfig helpers ----
 
-    async fn load_search_field_config(&self, id: &str) -> Result<Option<ConfigEntity>> {
-        let uuid = id
-            .parse::<Uuid>()
-            .map_err(|e| anyhow::anyhow!("invalid search field config ID '{id}': {e}"))?;
-
-        let config = sqlx::query_as::<_, SearchFieldConfig>(
-            "SELECT id, bundle, field_name, weight FROM search_field_config WHERE id = $1",
+    /// Record on the site's audit log what was changed there: config storage is
+    /// the command line's, which has no server's trail and acts on a site from
+    /// outside it, though the import runs in the site's scope.
+    async fn record(&self, action: &str, entity: &str, id: &str, details: serde_json::Value) {
+        let site = crate::tenant_scope::write_tenant();
+        let trail = crate::services::audit::AuditTrail::offline(self.pool.clone()).await;
+        let outside = crate::tenant_scope::Scope {
+            tenant: crate::models::tenant::DEFAULT_TENANT_ID,
+            network_host: true,
+        };
+        crate::tenant_scope::scope(
+            outside,
+            trail.record_on(site, action, entity, id, None, details),
         )
-        .bind(uuid)
-        .fetch_optional(&self.pool)
-        .await
-        .context("failed to fetch search field config")?;
-
-        Ok(config.map(ConfigEntity::SearchFieldConfig))
+        .await;
     }
 
-    async fn save_search_field_config(&self, config: &SearchFieldConfig) -> Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO search_field_config (id, bundle, field_name, weight)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (id) DO UPDATE SET
-                bundle = EXCLUDED.bundle,
-                field_name = EXCLUDED.field_name,
-                weight = EXCLUDED.weight
-            "#,
-        )
-        .bind(config.id)
-        .bind(&config.bundle)
-        .bind(&config.field_name)
-        .bind(&config.weight)
-        .execute(&self.pool)
-        .await
-        .context("failed to save search field config")?;
-
+    async fn save_search_field_config(&self, config: &super::SearchFieldConfig) -> Result<()> {
+        let site = crate::tenant_scope::write_tenant();
+        if weights::configure(&self.pool, site, config).await? {
+            let details =
+                serde_json::json!({ "field": config.field_name, "weight": config.weight });
+            self.record("update", weights::AUDIT_ENTITY, &config.bundle, details)
+                .await;
+        }
         Ok(())
     }
 
+    /// A weight's id as its config file names it.
+    fn search_config_id(id: &str) -> Result<Uuid> {
+        id.parse()
+            .map_err(|e| anyhow::anyhow!("invalid search field config ID '{id}': {e}"))
+    }
+
+    async fn load_search_field_config(&self, id: &str) -> Result<Option<ConfigEntity>> {
+        let site = crate::tenant_scope::write_tenant();
+        let mut held =
+            weights::configured(&self.pool, site, None, Some(Self::search_config_id(id)?)).await?;
+        Ok(held.pop().map(ConfigEntity::SearchFieldConfig))
+    }
+
     async fn delete_search_field_config(&self, id: &str) -> Result<bool> {
-        let uuid = id
-            .parse::<Uuid>()
-            .map_err(|e| anyhow::anyhow!("invalid search field config ID '{id}': {e}"))?;
-
-        let result = sqlx::query("DELETE FROM search_field_config WHERE id = $1")
-            .bind(uuid)
-            .execute(&self.pool)
-            .await
-            .context("failed to delete search field config")?;
-
-        Ok(result.rows_affected() > 0)
+        let site = crate::tenant_scope::write_tenant();
+        let id = Self::search_config_id(id)?;
+        let Some(removed) = weights::unconfigure(&self.pool, site, id).await? else {
+            return Ok(false);
+        };
+        let details =
+            serde_json::json!({ "field": removed.field_name, "weight": weights::REMOVED });
+        self.record("update", weights::AUDIT_ENTITY, &removed.bundle, details)
+            .await;
+        Ok(true)
     }
 
     async fn list_search_field_configs(
         &self,
         filter: Option<&ConfigFilter>,
     ) -> Result<Vec<ConfigEntity>> {
-        let configs = if let Some(f) = filter {
-            if f.field.as_deref() == Some("bundle") {
-                if let Some(ref bundle) = f.value {
-                    sqlx::query_as::<_, SearchFieldConfig>(
-                        "SELECT id, bundle, field_name, weight FROM search_field_config WHERE bundle = $1 ORDER BY field_name",
-                    )
-                    .bind(bundle)
-                    .fetch_all(&self.pool)
-                    .await
-                    .context("failed to list search field configs by bundle")?
-                } else {
-                    self.fetch_all_search_field_configs().await?
-                }
-            } else {
-                self.fetch_all_search_field_configs().await?
-            }
-        } else {
-            self.fetch_all_search_field_configs().await?
-        };
-
-        let mut entities: Vec<ConfigEntity> = configs
+        let bundle = filter
+            .filter(|f| f.field.as_deref() == Some("bundle"))
+            .and_then(|f| f.value.as_deref());
+        let site = crate::tenant_scope::write_tenant();
+        let mut entities: Vec<ConfigEntity> = weights::configured(&self.pool, site, bundle, None)
+            .await?
             .into_iter()
             .map(ConfigEntity::SearchFieldConfig)
             .collect();
@@ -841,15 +863,6 @@ impl DirectConfigStorage {
         }
 
         Ok(entities)
-    }
-
-    async fn fetch_all_search_field_configs(&self) -> Result<Vec<SearchFieldConfig>> {
-        sqlx::query_as::<_, SearchFieldConfig>(
-            "SELECT id, bundle, field_name, weight FROM search_field_config ORDER BY bundle, field_name",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to list all search field configs")
     }
 
     // ---- Category helpers ----
@@ -1002,9 +1015,13 @@ impl DirectConfigStorage {
     }
 
     async fn fetch_all_tags(&self) -> Result<Vec<Tag>> {
-        sqlx::query_as::<_, Tag>(
-            "SELECT id, category_id, label, description, slug, weight, created, changed FROM category_tag_rows ORDER BY category_id, weight, label, id"
-        )
+        // Of one site, as the categories: outside a site's import or export the
+        // main site's, whose tags name its categories.
+        sqlx::query_as::<_, Tag>(sqlx::AssertSqlSafe(format!(
+            "SELECT id, category_id, label, description, slug, weight, created, changed \
+             FROM category_tag_rows WHERE TRUE{} ORDER BY category_id, weight, label, id",
+            crate::tenant_scope::sql_filter_tag_of_category("")
+        )))
         .fetch_all(&self.pool)
         .await
         .context("failed to list all tags")
@@ -1174,19 +1191,19 @@ impl DirectConfigStorage {
 
     // ---- GatherQuery helpers ----
 
+    /// The gather `id` as the current site is served it: its own, else the
+    /// catalogue's.
     async fn load_gather_query(&self, id: &str) -> Result<Option<ConfigEntity>> {
-        let row = sqlx::query_as::<_, GatherQueryRow>(
-            "SELECT query_id, label, description, definition, display, plugin, created, changed \
-             FROM gather_query WHERE query_id = $1",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .context("failed to fetch gather query")?;
-
-        row.map(|r| r.into_config_entity()).transpose()
+        let site = crate::tenant_scope::write_tenant();
+        let query = match store::find_own(&self.pool, site, id).await? {
+            Some(own) => Some(own.query),
+            None => store::find_shipped(&self.pool, id).await?,
+        };
+        Ok(query.map(|query| ConfigEntity::GatherQuery(Box::new(query))))
     }
 
+    /// Write `query` as the current site's own, unless the site is served just that
+    /// from the catalogue.
     async fn save_gather_query(&self, query: &GatherQuery) -> Result<()> {
         // An imported gather is written straight to the table, past
         // `register_query`, so it is checked here. Execution checks it again.
@@ -1210,85 +1227,42 @@ impl DirectConfigStorage {
             );
         }
 
-        let now = Utc::now().timestamp();
-        let definition_json =
-            serde_json::to_value(&query.definition).context("failed to serialize definition")?;
-        let display_json =
-            serde_json::to_value(&query.display).context("failed to serialize display")?;
-
-        // Under `--site`, a row another site or the network holds is never
-        // updated here or below (the import checks first; this holds against
-        // a concurrent import too). Outside a site each upsert is as it was.
-        let saved = sqlx::query(
-            r#"
-            INSERT INTO gather_query (query_id, label, description, definition, display, plugin, created, changed, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            ON CONFLICT (query_id) DO UPDATE SET
-                label = EXCLUDED.label,
-                description = EXCLUDED.description,
-                definition = EXCLUDED.definition,
-                display = EXCLUDED.display,
-                plugin = EXCLUDED.plugin,
-                changed = EXCLUDED.changed
-            WHERE NOT $10 OR gather_query.tenant_id IS NOT DISTINCT FROM EXCLUDED.tenant_id
-            "#,
-        )
-        .bind(&query.query_id)
-        .bind(&query.label)
-        .bind(&query.description)
-        .bind(&definition_json)
-        .bind(&display_json)
-        .bind(&query.plugin)
-        .bind(now)
-        .bind(now)
-        // A site's own gather under `--site`; shared (`NULL`) otherwise.
-        .bind(Self::new_gather_owner())
-        .bind(Self::new_gather_owner().is_some())
-        .execute(&self.pool)
-        .await
-        .context("failed to save gather query")?;
-        held_elsewhere(saved, "gather query", &query.query_id)
+        let site = crate::tenant_scope::write_tenant();
+        let mut tx = self.pool.begin().await.context("failed to begin")?;
+        if store::find_own(&mut *tx, site, &query.query_id)
+            .await?
+            .is_none()
+            && store::find_shipped(&mut *tx, &query.query_id)
+                .await?
+                .is_some_and(|shipped| {
+                    store::definition_of(&shipped) == store::definition_of(query)
+                })
+        {
+            return Ok(());
+        }
+        store::save_own_in(&mut tx, site, query, None, true).await?;
+        tx.commit().await.context("failed to save gather query")
     }
 
+    /// Delete the current site's own gather `id`; the catalogue's stays.
     async fn delete_gather_query(&self, id: &str) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .context("failed to delete gather query")?;
-
-        Ok(result.rows_affected() > 0)
+        store::delete_own(&self.pool, crate::tenant_scope::write_tenant(), id).await
     }
 
+    /// The gathers the current site is served, its own in place of the catalogue's.
     async fn list_gather_queries(
         &self,
         filter: Option<&ConfigFilter>,
     ) -> Result<Vec<ConfigEntity>> {
-        let rows = if let Some(f) = filter
-            && f.field.as_deref() == Some("plugin")
-            && let Some(ref plugin) = f.value
-        {
-            sqlx::query_as::<_, GatherQueryRow>(
-                "SELECT query_id, label, description, definition, display, plugin, created, changed \
-                 FROM gather_query WHERE plugin = $1 ORDER BY query_id",
-            )
-            .bind(plugin)
-            .fetch_all(&self.pool)
-            .await
-            .context("failed to list gather queries by plugin")?
-        } else {
-            sqlx::query_as::<_, GatherQueryRow>(
-                "SELECT query_id, label, description, definition, display, plugin, created, changed \
-                 FROM gather_query ORDER BY query_id",
-            )
-            .fetch_all(&self.pool)
-            .await
-            .context("failed to list all gather queries")?
-        };
-
+        let plugin = filter
+            .filter(|f| f.field.as_deref() == Some("plugin"))
+            .and_then(|f| f.value.as_deref());
+        let rows =
+            store::served_to(&self.pool, crate::tenant_scope::write_tenant(), plugin).await?;
         let mut entities: Vec<ConfigEntity> = rows
             .into_iter()
-            .filter_map(|r| r.into_config_entity().ok())
+            .filter_map(|r| r.parse().ok())
+            .map(|query| ConfigEntity::GatherQuery(Box::new(query)))
             .collect();
 
         if let Some(f) = filter {
@@ -1329,6 +1303,13 @@ impl DirectConfigStorage {
     /// own site (an export lists every site's aliases); a new one goes to the
     /// writing site.
     async fn save_url_alias(&self, alias: &UrlAlias) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("failed to start saving a url alias")?;
+        // The menus of the links written with the address, before its row.
+        UrlAlias::hold_menus_in(&mut tx, alias.id, None, &[&alias.alias]).await?;
         sqlx::query(
             r#"
             INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed, tenant_id)
@@ -1349,9 +1330,10 @@ impl DirectConfigStorage {
         .bind(alias.created)
         .bind(alias.changed)
         .bind(crate::tenant_scope::write_tenant())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .context("failed to save url alias")?;
+        tx.commit().await.context("failed to save url alias")?;
 
         Ok(())
     }
@@ -1361,11 +1343,18 @@ impl DirectConfigStorage {
             .parse::<Uuid>()
             .map_err(|e| anyhow::anyhow!("invalid url_alias ID '{id}': {e}"))?;
 
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("failed to start deleting a url alias")?;
+        UrlAlias::hold_menus_in(&mut tx, uuid, None, &[]).await?;
         let result = sqlx::query("DELETE FROM url_alias WHERE id = $1")
             .bind(uuid)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .context("failed to delete url alias")?;
+        tx.commit().await.context("failed to delete url alias")?;
 
         Ok(result.rows_affected() > 0)
     }
@@ -1536,7 +1525,8 @@ impl DirectConfigStorage {
     }
 
     /// Every stored translation, for export: those taken off the site too, with
-    /// a `status` of 0.
+    /// a `status` of 0, but none of a profile, which is its account's as the
+    /// profile is.
     async fn list_item_translations(
         &self,
         _filter: Option<&ConfigFilter>,
@@ -1545,7 +1535,7 @@ impl DirectConfigStorage {
             "SELECT t.host_id AS item_id, t.language, t.title, t.fields, t.status, \
                     o.fields AS original \
              FROM item t JOIN item o ON o.id = t.host_id \
-             WHERE t.kind = 8 ORDER BY t.host_id, t.language",
+             WHERE t.kind = 8 AND o.kind <> 4 ORDER BY t.host_id, t.language",
         )
         .fetch_all(&self.pool)
         .await
@@ -1972,7 +1962,8 @@ impl DirectConfigStorage {
     async fn load_role(&self, id: &str) -> Result<Option<ConfigEntity>> {
         let uuid = id.parse::<Uuid>().context("invalid role UUID")?;
         let row = sqlx::query_as::<_, crate::models::Role>(
-            "SELECT id, machine_name, name, created, is_admin, requires_second_factor FROM roles \
+            "SELECT id, machine_name, name, created, is_admin, requires_second_factor, \
+             second_factor_by_default FROM roles \
              WHERE id = $1 AND tenant_id IS NULL",
         )
         .bind(uuid)
@@ -2090,9 +2081,9 @@ impl DirectConfigStorage {
             role.id,
             role.name
         );
-        let old: Option<(Uuid, String, bool)> = sqlx::query_as(
-            "SELECT id, name, requires_second_factor FROM roles WHERE machine_name = $1 AND id <> $2 \
-             AND tenant_id IS NULL FOR UPDATE",
+        let old: Option<(Uuid, String, bool, bool)> = sqlx::query_as(
+            "SELECT id, name, requires_second_factor, second_factor_by_default FROM roles \
+             WHERE machine_name = $1 AND id <> $2 AND tenant_id IS NULL FOR UPDATE",
         )
         .bind(&machine_name)
         .bind(role.id)
@@ -2100,9 +2091,20 @@ impl DirectConfigStorage {
         .await
         .context("failed to look up the role by machine name")?;
         let mut moved: (Vec<String>, Vec<Uuid>) = (Vec::new(), Vec::new());
+        // A file that does not say leaves the stored role as it is. A role the
+        // import makes gets what any new role gets, and a requirement it is
+        // made with is one by default (B676), as is one carried over unchanged
+        // from the row it replaces. A file that turns it on turns it on as if
+        // by hand.
         let mut requires_factor = role.requires_second_factor;
-        if let Some((old, old_label, old_requires)) = old {
+        let mut new_requires = requires_factor.unwrap_or_else(|| {
+            crate::models::role::requires_factor_by_default(&machine_name, role.is_admin, false)
+        });
+        let mut new_by_default = new_requires;
+        if let Some((old, old_label, old_requires, old_by_default)) = old {
             requires_factor = requires_factor.or(Some(old_requires));
+            new_requires = requires_factor.unwrap_or(old_requires);
+            new_by_default = new_requires && old_requires && old_by_default;
             // A file from before machine names derives its machine name from
             // the label; two labels can derive the same one, and the second
             // is a different role, not the first under a new id.
@@ -2137,11 +2139,13 @@ impl DirectConfigStorage {
                 .await?;
         }
         sqlx::query(
-            "INSERT INTO roles (id, machine_name, name, created, is_admin, requires_second_factor) \
-             VALUES ($1, $2, $3, $4, $5, COALESCE($6, FALSE)) \
+            "INSERT INTO roles (id, machine_name, name, created, is_admin, requires_second_factor, \
+             second_factor_by_default) VALUES ($1, $2, $3, $4, $5, $7, $8) \
              ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, created = EXCLUDED.created, \
              is_admin = EXCLUDED.is_admin, \
-             requires_second_factor = COALESCE($6, roles.requires_second_factor) \
+             requires_second_factor = COALESCE($6, roles.requires_second_factor), \
+             second_factor_by_default = roles.second_factor_by_default \
+               AND COALESCE($6, roles.requires_second_factor) = roles.requires_second_factor \
              WHERE roles.tenant_id IS NULL",
         )
         .bind(role.id)
@@ -2150,6 +2154,8 @@ impl DirectConfigStorage {
         .bind(role.created)
         .bind(role.is_admin)
         .bind(requires_factor)
+        .bind(new_requires)
+        .bind(new_by_default)
         .execute(&mut *tx)
         .await
         .context("failed to save role")?;
@@ -2193,7 +2199,8 @@ impl DirectConfigStorage {
 
     async fn list_roles(&self, _filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
         let rows: Vec<crate::models::Role> = sqlx::query_as(
-            "SELECT id, machine_name, name, created, is_admin, requires_second_factor FROM roles \
+            "SELECT id, machine_name, name, created, is_admin, requires_second_factor, \
+             second_factor_by_default FROM roles \
              WHERE tenant_id IS NULL ORDER BY name",
         )
         .fetch_all(&self.pool)
@@ -2426,79 +2433,165 @@ impl DirectConfigStorage {
 
     async fn load_menu_link(&self, id: &str) -> Result<Option<ConfigEntity>> {
         let uuid = id.parse::<Uuid>().context("invalid menu_link UUID")?;
-        let row =
-            sqlx::query_as::<_, crate::models::MenuLink>("SELECT * FROM menu_link WHERE id = $1")
-                .bind(uuid)
-                .fetch_optional(&self.pool)
-                .await
-                .context("failed to load menu link")?;
-        Ok(row.map(ConfigEntity::MenuLink))
+        let row = sqlx::query_as::<_, FiledLink>(concat!(
+            "SELECT *, ",
+            follows_page!(),
+            " FROM ",
+            links!(),
+            " menu_link WHERE id = $1"
+        ))
+        .bind(uuid)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to load menu link")?;
+        Ok(row.map(FiledLink::entity))
     }
 
+    /// Store one link of a set, whose menus are held. Everything its file
+    /// declares is written, but for `created` of a link that is there and a
+    /// parent on another site, which is no parent; `said` gets what a person is
+    /// told of it. A link whose file says that it follows its page does so when the
+    /// page is there, and is written with the page's id when it is not.
     async fn save_menu_link(
         conn: &mut sqlx::PgConnection,
         link: &crate::models::MenuLink,
+        set: &std::collections::HashSet<Uuid>,
+        said: &mut Vec<String>,
     ) -> Result<()> {
-        // Every column the config file declares is bound. The four that used to
-        // be left to their defaults — `parent_id`, `hidden`, `plugin` and
-        // `stage_id` — are what a menu is made of: without `parent_id` a tree
-        // imports as a flat list, and without `stage_id` every link lands on
-        // Live whatever it declared.
-        //
-        // `parent_id` is a foreign key onto this same table, so the caller has
-        // to save ancestors first; `config_storage::yaml` orders the menu-link
-        // group for exactly that reason.
-        let saved = sqlx::query(
-            "INSERT INTO menu_link (id, menu_name, path, title, parent_id, weight, hidden, \
-             plugin, stage_id, created, changed, tenant_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
-             ON CONFLICT (id) DO UPDATE SET \
-             menu_name = EXCLUDED.menu_name, path = EXCLUDED.path, \
-             title = EXCLUDED.title, parent_id = EXCLUDED.parent_id, \
-             weight = EXCLUDED.weight, hidden = EXCLUDED.hidden, \
-             plugin = EXCLUDED.plugin, stage_id = EXCLUDED.stage_id, \
-             changed = EXCLUDED.changed \
-             WHERE NOT $13 OR menu_link.tenant_id = EXCLUDED.tenant_id",
+        let before =
+            menu_link_store::lock(&mut *conn, link.id, None, &[link.menu_name.as_str()]).await?;
+        let tenant = match &before {
+            Some(before) => before.tenant_id,
+            None => crate::tenant_scope::write_tenant(),
+        };
+        if crate::tenant_scope::site_host_tenant().is_some()
+            && tenant != crate::tenant_scope::write_tenant()
+        {
+            return Err(menu_link_store::HeldElsewhere(link.id).into());
+        }
+        let mut link = link.clone();
+        let mut parent_menu = None;
+        if let Some(parent) = link.parent_id {
+            let of: Option<(Uuid, String)> =
+                sqlx::query_as("SELECT tenant_id, menu_name FROM item WHERE id = $1 AND kind = 7")
+                    .bind(parent)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .context("failed to look up a menu link's parent")?;
+            match of {
+                Some((site, _)) if site != tenant => {
+                    said.push(format!(
+                        "menu link {} \"{}\": its parent {parent} is on another site, so it is \
+                         at the top of its menu",
+                        link.id, link.title
+                    ));
+                    link.parent_id = None;
+                }
+                Some((_, menu)) => {
+                    if menu != link.menu_name {
+                        said.push(format!(
+                            "menu link {} \"{}\": its parent {parent} is in the menu \"{menu}\", \
+                             so it is drawn at the top of its own menu, \"{}\"",
+                            link.id, link.title, link.menu_name
+                        ));
+                    }
+                    parent_menu = Some(menu);
+                }
+                None => {}
+            }
+        }
+        let checks = Checks::OfASet {
+            set,
+            parent_menu: parent_menu.as_deref(),
+        };
+        let mut leads = None;
+        if link.follows_page
+            && let Some(page) = menu_link_store::targets_of(&mut *conn, tenant, &[&link.path])
+                .await?
+                .remove(&link.path)
+        {
+            match &before {
+                // It does so already: the address it has now is no change.
+                Some(before) if before.link.follows_page && before.target() == Some(page) => {
+                    link.path.clone_from(&before.link.path);
+                }
+                _ => {
+                    leads = Some(menu_link_store::LeadsTo {
+                        target: Some(page),
+                        written: None,
+                    });
+                }
+            }
+        }
+        let led = leads.is_some();
+        match before {
+            Some(before) => {
+                link.created = before.link.created;
+                menu_link_store::store(&mut *conn, &before, &link, leads, checks).await?;
+            }
+            None => menu_link_store::insert(&mut *conn, tenant, &link, leads, checks).await?,
+        }
+        if led {
+            menu_link_store::refuse_drawn_path(conn, link.id, checks).await?;
+        }
+        Ok(())
+    }
+
+    /// Lock the menus the `links` of a set go to and those they are in now, site
+    /// by site, and answer the menus of each site.
+    async fn hold_menus_of(
+        conn: &mut sqlx::PgConnection,
+        links: &[&crate::models::MenuLink],
+    ) -> Result<std::collections::BTreeMap<Uuid, std::collections::BTreeSet<String>>> {
+        let ids: Vec<Uuid> = links.iter().map(|link| link.id).collect();
+        let stored: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+            "SELECT id, tenant_id, menu_name FROM item WHERE id = ANY($1) AND kind = 7",
         )
-        .bind(link.id)
-        .bind(&link.menu_name)
-        .bind(&link.path)
-        .bind(&link.title)
-        .bind(link.parent_id)
-        .bind(link.weight)
-        .bind(link.hidden)
-        .bind(&link.plugin)
-        .bind(link.stage_id)
-        .bind(link.created)
-        .bind(link.changed)
-        .bind(crate::tenant_scope::write_tenant())
-        .bind(crate::tenant_scope::site_host_tenant().is_some())
-        .execute(&mut *conn)
+        .bind(&ids)
+        .fetch_all(&mut *conn)
         .await
-        .context("failed to save menu link")?;
-        held_elsewhere(saved, "menu link", &link.id.to_string())
+        .context("failed to read where the menu links are")?;
+        let mut menus: std::collections::BTreeMap<_, std::collections::BTreeSet<String>> =
+            Default::default();
+        let mut sites = std::collections::HashMap::new();
+        for (id, site, menu) in stored {
+            sites.insert(id, site);
+            menus.entry(site).or_default().insert(menu);
+        }
+        let here = crate::tenant_scope::write_tenant();
+        for link in links {
+            let site = sites.get(&link.id).copied().unwrap_or(here);
+            menus
+                .entry(site)
+                .or_default()
+                .insert(link.menu_name.clone());
+        }
+        for (site, names) in &menus {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            menu_link_store::hold_menus(&mut *conn, *site, &names).await?;
+        }
+        Ok(menus)
     }
 
     async fn delete_menu_link(&self, id: &str) -> Result<bool> {
         let uuid = id.parse::<Uuid>().context("invalid menu_link UUID")?;
-        let r = sqlx::query("DELETE FROM menu_link WHERE id = $1")
-            .bind(uuid)
-            .execute(&self.pool)
-            .await
-            .context("failed to delete menu link")?;
-        Ok(r.rows_affected() > 0)
+        crate::models::MenuLink::delete(&self.pool, uuid).await
     }
 
     async fn list_menu_links(&self, _filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
-        let rows: Vec<crate::models::MenuLink> = sqlx::query_as(sqlx::AssertSqlSafe(
-            crate::services::site_menu::without_seeded_links(
-                "SELECT * FROM menu_link WHERE true /*SEEDED*/ ORDER BY menu_name, weight",
-            ),
+        let rows: Vec<FiledLink> = sqlx::query_as(sqlx::AssertSqlSafe(
+            crate::services::site_menu::without_seeded_links(concat!(
+                "SELECT *, ",
+                follows_page!(),
+                " FROM ",
+                links!(),
+                " menu_link WHERE true /*SEEDED*/ ORDER BY menu_name, weight, title, id",
+            )),
         ))
         .fetch_all(&self.pool)
         .await
         .context("failed to list menu links")?;
-        Ok(rows.into_iter().map(ConfigEntity::MenuLink).collect())
+        Ok(rows.into_iter().map(FiledLink::entity).collect())
     }
 
     /// What [`ConfigStorage::load`] does.
@@ -2586,10 +2679,12 @@ impl DirectConfigStorage {
             ConfigEntity::Role(r) => self.save_role(r).await,
             ConfigEntity::Stage(s) => self.save_stage(s).await,
             ConfigEntity::Tile(t) => self.save_tile(t).await,
-            ConfigEntity::Menu(m) => m.save(&self.pool).await,
-            ConfigEntity::MenuLink(m) => match self.pool.acquire().await {
-                Ok(mut conn) => Self::save_menu_link(&mut conn, m).await,
-                Err(e) => Err(e).context("failed to save menu link"),
+            ConfigEntity::Menu(m) => m.save_imported(&self.pool).await.map(|said| {
+                self.coming().warnings.extend(said);
+            }),
+            ConfigEntity::MenuLink(m) => match ConfigStorage::save_menu_links(self, &[m]).await {
+                Ok(saved) => saved.into_iter().collect(),
+                Err(e) => Err(e),
             },
             ConfigEntity::TextFormat(f) => {
                 let saved = crate::content::text_format::save(&self.pool, f).await;
@@ -2604,7 +2699,9 @@ impl DirectConfigStorage {
             ConfigEntity::PluginStatus(p) => self.save_plugin_status(p).await,
             ConfigEntity::PluginRow(r) => plugin_config::save_row(&self.pool, r).await,
         };
-        if navigation {
+        if matches!(entity, ConfigEntity::UrlAlias(_)) {
+            crate::models::MenuLink::led();
+        } else if navigation {
             crate::menu::invalidate_config_menus();
         }
         saved
@@ -2650,7 +2747,13 @@ impl DirectConfigStorage {
             entity_types::FILE => self.delete_file(id).await,
             entity_types::LENS => match crate::display::store::split_id(id) {
                 Some((item_type, lens)) => {
-                    crate::display::store::delete(&self.pool, item_type, lens).await
+                    let gone = crate::display::store::delete(&self.pool, item_type, lens).await?;
+                    if gone {
+                        let entity = crate::display::store::AUDIT_ENTITY;
+                        self.record("delete", entity, id, serde_json::json!({}))
+                            .await;
+                    }
+                    Ok(gone)
                 }
                 None => Ok(false),
             },
@@ -2658,7 +2761,9 @@ impl DirectConfigStorage {
             entity_types::PLUGIN_STATUS => plugin_config::delete_status(&self.pool, id).await,
             _ => Err(anyhow::anyhow!("unknown entity type: {entity_type}")),
         };
-        if navigation {
+        if entity_type == entity_types::URL_ALIAS {
+            crate::models::MenuLink::led();
+        } else if navigation {
             crate::menu::invalidate_config_menus();
         }
         deleted
@@ -2733,15 +2838,32 @@ impl ConfigStorage for DirectConfigStorage {
             .begin()
             .await
             .context("failed to start saving menu links")?;
+        let menus = Self::hold_menus_of(&mut tx, links).await?;
+        // Those of the import's whole set too, which has left out what is stored
+        // as it is.
+        let mut set = self.coming().ids.as_ref().clone();
+        set.extend(links.iter().map(|link| link.id));
+        let mut said = Vec::new();
+        let mut stored = Vec::with_capacity(links.len());
         let mut saved = Vec::with_capacity(links.len());
         for link in links {
             // A savepoint each, so a refused link leaves the others.
             let mut one = sqlx::Acquire::begin(&mut tx)
                 .await
                 .context("failed to start saving a menu link")?;
-            let result = Self::save_menu_link(&mut one, link).await;
+            let result = Self::save_menu_link(&mut one, link, &set, &mut said)
+                .await
+                .context("failed to save menu link");
             match result {
-                Ok(()) => one.commit().await.context("failed to save a menu link")?,
+                Ok(()) => {
+                    one.commit().await.context("failed to save a menu link")?;
+                    stored.push(link.id);
+                    // Once, and as soon as they are many: the rest look for theirs
+                    // among them.
+                    if stored.len() == menu_link_store::MANY {
+                        menu_link_store::told_of(&mut tx, stored.len()).await?;
+                    }
+                }
                 Err(_) => one
                     .rollback()
                     .await
@@ -2749,8 +2871,17 @@ impl ConfigStorage for DirectConfigStorage {
             }
             saved.push(result);
         }
+        menu_link_store::write_references(&mut tx, &stored).await?;
+        for (site, names) in &menus {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            said.extend(menu_link_store::settle_menus(&mut tx, *site, &names).await?);
+            said.extend(menu_link_store::drawn_alike(&mut tx, *site, &names, &stored).await?);
+        }
         tx.commit().await.context("failed to save the menu links")?;
-        crate::menu::invalidate_config_menus();
+        for site in menus.keys() {
+            crate::models::MenuLink::written(*site);
+        }
+        self.coming().warnings.extend(said);
         Ok(saved)
     }
 
@@ -2876,6 +3007,25 @@ impl ConfigStorage for DirectConfigStorage {
         coming.unchecked.retain(|(item, _)| !items.contains(item));
     }
 
+    async fn expect_lenses(
+        &self,
+        coming: &std::collections::BTreeSet<String>,
+        enabled: &std::collections::BTreeMap<String, bool>,
+    ) -> Result<()> {
+        crate::display::store::reload(&self.pool).await?;
+        if self.command
+            && let Some(plugins) = &self.plugins
+        {
+            crate::display::plugin_defs::load_for_command(&plugins.dirs_of(enabled));
+        }
+        self.coming().lenses.extend(coming.iter().cloned());
+        Ok(())
+    }
+
+    fn forget_lenses(&self, coming: &std::collections::BTreeSet<String>) {
+        self.coming().lenses.retain(|name| !coming.contains(name));
+    }
+
     // Not an `async fn`: see `crate::shallow`.
     fn prepare_taps<'life0, 'life1, 'async_trait>(
         &'life0 self,
@@ -2936,41 +3086,6 @@ impl TranslationRow {
 struct VariableRow {
     key: String,
     value: serde_json::Value,
-}
-
-/// Row type for gather_query queries.
-#[derive(sqlx::FromRow)]
-struct GatherQueryRow {
-    query_id: String,
-    label: String,
-    description: Option<String>,
-    definition: serde_json::Value,
-    display: serde_json::Value,
-    plugin: String,
-    created: i64,
-    changed: i64,
-}
-
-impl GatherQueryRow {
-    /// Convert a database row into a [`ConfigEntity::GatherQuery`].
-    fn into_config_entity(self) -> Result<ConfigEntity> {
-        let definition: QueryDefinition = serde_json::from_value(self.definition).context(
-            format!("failed to parse definition for '{}'", self.query_id),
-        )?;
-        let display: QueryDisplay = serde_json::from_value(self.display)
-            .context(format!("failed to parse display for '{}'", self.query_id))?;
-
-        Ok(ConfigEntity::GatherQuery(Box::new(GatherQuery {
-            query_id: self.query_id,
-            label: self.label,
-            description: self.description,
-            definition,
-            display,
-            plugin: self.plugin,
-            created: self.created,
-            changed: self.changed,
-        })))
-    }
 }
 
 #[cfg(test)]

@@ -188,6 +188,12 @@ pub struct ItemFacts {
     /// Absent from a fact file, and left out of one when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_permission: Option<String>,
+    /// The account this profile is of is active (BG11 part 14). Read for a
+    /// profile item alone, by its rule's view; the caller fills it only when the
+    /// rule gets that far. Absent from a fact file, and left out of one when
+    /// false, as `used_by_viewable` is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_active: bool,
 }
 
 /// What the translation rule ([`super::translation`]) reads of a translation's
@@ -381,8 +387,8 @@ pub enum AccessStep {
     /// Step 1: the administrator.
     Bypass,
     /// The Kind step, right after step 1: an item of a kind other than
-    /// content, media, comment, tag, menu link, tile and translation, which
-    /// no kind's rule allows yet.
+    /// content, media, comment, tag, menu link, tile, translation and profile,
+    /// which no kind's rule allows yet.
     KindDeny,
     /// Step 2: the stage could not be found.
     StageMissing,
@@ -479,6 +485,14 @@ pub enum AccessStep {
     TranslationDelete,
     /// The translation rule: nothing granted it.
     TranslationDeny,
+    /// The profile rule: the person whose profile it is.
+    ProfileOwn,
+    /// The profile rule: `administer users`.
+    ProfileAdminister,
+    /// The profile rule: `access user profiles`, of an active account.
+    ProfileView,
+    /// The profile rule: nothing granted it.
+    ProfileDeny,
 }
 
 /// The rule's answer.
@@ -554,9 +568,11 @@ pub fn step_bypass(facts: &AccessFacts) -> Option<AccessDecision> {
 /// ([`crate::content::kind::MENU_LINK_CODE`]) by the menu link rule,
 /// [`super::menu_link::step_link`] (BG15 part 18), a tile item
 /// ([`crate::content::kind::TILE_CODE`]) by the tile rule,
-/// [`super::tile::step_tile`] (BG15 part 13), and a translation item
+/// [`super::tile::step_tile`] (BG15 part 13), a translation item
 /// ([`crate::content::kind::TRANSLATION_CODE`]) by the translation rule,
-/// [`super::translation::step_translation`] (BG167). No other kind but content has
+/// [`super::translation::step_translation`] (BG167), and a profile item
+/// ([`crate::content::kind::PROFILE_CODE`]) by the profile rule,
+/// [`super::profile::step_profile`] (BG11 part 14). No other kind but content has
 /// a rule yet, so each is denied, to every viewer the bypass does not admit,
 /// the background principal included. Content is known by its code alone
 /// ([`crate::content::kind::CONTENT_CODE`]); every other row of the
@@ -570,6 +586,7 @@ pub fn step_kind(facts: &AccessFacts) -> Option<AccessDecision> {
         crate::content::kind::MENU_LINK_CODE => Some(super::menu_link::step_link(facts)),
         crate::content::kind::TILE_CODE => Some(super::tile::step_tile(facts)),
         crate::content::kind::TRANSLATION_CODE => Some(super::translation::step_translation(facts)),
+        crate::content::kind::PROFILE_CODE => Some(super::profile::step_profile(facts)),
         _ => Some(AccessDecision::deny(AccessStep::KindDeny)),
     }
 }
@@ -1210,12 +1227,29 @@ impl ViewerFacts {
 impl ItemFacts {
     /// The item facts of `item`.
     pub fn of(item: &crate::models::Item) -> Self {
+        Self::stored(
+            item.id,
+            item.item_type.clone(),
+            item.author_id,
+            item.is_published(),
+            item.kind,
+        )
+    }
+
+    /// The item facts of a row that was read in part: those every item has.
+    pub(crate) fn stored(
+        id: Uuid,
+        item_type: String,
+        author_id: Uuid,
+        published: bool,
+        kind: i16,
+    ) -> Self {
         Self {
-            id: item.id,
-            item_type: item.item_type.clone(),
-            author_id: item.author_id,
-            published: item.is_published(),
-            kind: item.kind,
+            id,
+            item_type,
+            author_id,
+            published,
+            kind,
             used_by_viewable: false,
             host_viewable: false,
             tag_owned: false,
@@ -1224,6 +1258,7 @@ impl ItemFacts {
             target_viewable: false,
             original: None,
             tile_permission: None,
+            account_active: false,
         }
     }
 }
@@ -1235,6 +1270,11 @@ impl StageFacts {
             machine_name: "live".to_string(),
             visibility: StageVisibilityFact::Public,
         }
+    }
+
+    /// Whether it is the Live stage, by its machine name, which no other stage has.
+    pub fn is_live(&self) -> bool {
+        self.machine_name() == Some("live")
     }
 
     /// The facts of a stage row.
@@ -1302,6 +1342,7 @@ mod tests {
                 target_viewable: false,
                 original: None,
                 tile_permission: None,
+                account_active: false,
             },
             stage,
             groups: GroupAccessFacts::none(),

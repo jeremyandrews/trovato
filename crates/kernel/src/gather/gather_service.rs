@@ -13,14 +13,17 @@ use super::extension::GatherExtensionRegistry;
 use super::facet::{FacetAccess, OptionValues};
 use super::field_sql::{self, FieldKind};
 use super::handlers::is_safe_identifier;
+use super::item_links::{ItemLinkFields, MayHold};
 use super::paging;
-use super::query_builder::GatherQueryBuilder;
+use super::query_builder::{GatherQueryBuilder, SteeredBy, Withheld};
 use super::ranked;
+use super::registry::Registry;
+use super::store::{self, Own};
 use super::types::{
     AggregateFunction, ContextualValue, FilterOperator, FilterValue, GatherQuery, GatherResult,
     MAX_GROUP_DEPTH, QueryContext, QueryDefinition, QueryDisplay, QueryFilter,
 };
-use crate::cache::generation::{CacheKind, bump};
+use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::content::{
     CATEGORY_TERM_RECORD_TYPE, ContentTypeRegistry, ItemService, RecordTypeRegistry,
 };
@@ -36,7 +39,7 @@ use moka::sync::Cache;
 use sqlx::{AssertSqlSafe, PgPool};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 mod export;
@@ -53,9 +56,6 @@ pub use export::{ExportPlan, ExportRefusal, ExportWindow};
 /// override this in the future.
 const MAX_INCLUDE_DEPTH: u8 = 3;
 
-/// Maximum entries in the gather query cache.
-const MAX_CAPACITY: u64 = 1_000;
-
 /// TTL for the distinct-values cache (5 minutes).
 const DISTINCT_VALUES_TTL: Duration = Duration::from_secs(300);
 
@@ -66,8 +66,57 @@ const SITE_PAGE_SIZE_TTL: Duration = Duration::from_secs(60);
 /// Items per page for a gather that names none, on a site that set none.
 const DEFAULT_SITE_PAGE_SIZE: u32 = 10;
 
-/// Maximum entries in the distinct-values cache.
+/// How long a list of choices is not asked for after a view ran out of time on it
+/// ([`Refusals`]): each would hold a database connection until it did too.
+const REFUSALS_PAUSE: Duration = Duration::from_secs(30);
+
+/// The same after a view that found out more refusals than were known: the next one gets
+/// further, and there are few until all are known.
+const REFUSALS_SHORT_PAUSE: Duration = Duration::from_secs(5);
+
+/// Maximum entries in the distinct-values cache, and in that of the refusals.
 const DISTINCT_VALUES_CAPACITY: u64 = 500;
+
+/// The time for the choices of a page is over ([`FacetAccess::time_left`]).
+#[derive(Debug, thiserror::Error)]
+#[error("the time for the choices of this page is over")]
+struct OutOfTime;
+
+/// What is known of the values of one field under one rule: those no comment holds under
+/// it. It can only hide a value a little longer, never show one. An entry is filled in
+/// place and never stored again, so nothing in it outlives the entry, nor does an answer
+/// that began before the cache was cleared come back after.
+#[derive(Debug, Default)]
+struct Refusals {
+    values: parking_lot::Mutex<HashSet<String>>,
+    /// Until when nothing is asked, as a view ran out of time: without another filter
+    /// active, and with one, so that no choice of filters empties the list for the rest.
+    pause: parking_lot::Mutex<[Option<Instant>; 2]>,
+}
+
+impl Refusals {
+    fn pausing(&self, filtered: bool) -> bool {
+        self.pause.lock()[usize::from(filtered)].is_some_and(|until| Instant::now() < until)
+    }
+
+    fn pause(&self, filtered: bool, pause: Duration) {
+        self.pause.lock()[usize::from(filtered)] = Some(Instant::now() + pause);
+    }
+
+    fn leave_out(&self, values: &mut Vec<String>) {
+        let refused = self.values.lock();
+        values.retain(|value| !refused.contains(value));
+    }
+
+    /// Remember `refused`, up to `limit` in all; whether any was not known.
+    fn refuse(&self, refused: Vec<String>, limit: usize) -> bool {
+        let mut values = self.values.lock();
+        let before = values.len();
+        let room = limit.saturating_sub(values.len());
+        values.extend(refused.into_iter().take(room));
+        values.len() > before
+    }
+}
 
 /// TTL for [`GatherService::outbound_alias_cache`], a safety net: the cache is
 /// also cleared at once when a `url_alias` write bumps `CacheKind::Menus`
@@ -98,38 +147,15 @@ struct AccessPaging {
     page_at: std::collections::BTreeMap<u32, String>,
 }
 
-/// One refusal [`GatherService::feed_path_refusals`] found: the collision,
-/// and who owns each side, so the message can say where the other gather
-/// lives.
-#[derive(Debug, Clone)]
-pub struct FeedPathRefusal<'a> {
-    /// The colliding paths and the other gather.
-    pub collision: crate::routes::feed::FeedPathCollision<'a>,
-    /// The site that owns the other gather, `None` when it is shared.
-    pub other_owner: Option<Uuid>,
-    /// The site the saved gather will belong to, `None` when shared.
-    pub owner: Option<Uuid>,
-}
-
-impl FeedPathRefusal<'_> {
-    /// The site the message must name: the other gather's owner when it is
-    /// another site than the saved gather's. Only a shared gather (or any
-    /// gather outside `host` mode) can meet one.
-    pub fn other_site(&self) -> Option<Uuid> {
-        self.other_owner.filter(|site| Some(*site) != self.owner)
-    }
-
-    /// The refusal text: as it always read for a shared other gather, with
-    /// `on this site` for one of the same site, and `on site '<name>'`
-    /// (`site_name` of its id) for another site's.
-    pub fn message(&self, site_name: &dyn Fn(Uuid) -> String) -> String {
-        let place = match (self.other_owner, self.other_site()) {
-            (None, _) => String::new(),
-            (Some(_), None) => " on this site".to_string(),
-            (Some(_), Some(site)) => format!(" on site '{}'", site_name(site)),
-        };
-        self.collision.message(&place)
-    }
+/// What a gather a site is served is, beside what the code ships.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// The catalogue's, which the site has not changed.
+    Shipped,
+    /// The site's copy of a catalogue gather, which can be put back.
+    Changed,
+    /// The site's own, of an id no catalogue gather has.
+    Own,
 }
 
 /// Service for executing Gather queries.
@@ -137,26 +163,24 @@ pub struct GatherService {
     pool: PgPool,
     categories: Arc<CategoryService>,
     extensions: Arc<GatherExtensionRegistry>,
-    /// Registered queries by query_id.
+    /// Every gather, by site and id ([`super::registry`]).
     ///
-    /// Not time-to-live bounded: freshness comes from the periodic background
-    /// reload (`AppState::new`'s spawned task, which calls
+    /// Nothing leaves it on a clock: freshness comes from the periodic
+    /// background reload (`AppState::new`'s spawned task, which calls
     /// [`Self::reload_from_db`] every [`Self::reload_interval`]) and from the
-    /// explicit insert/invalidate every write already does, not from expiring
-    /// entries on a clock. A query is registered at startup and read on every
-    /// request to its route; a cache that could momentarily forget it between
-    /// two deliberate updates would 404 a page that is still there (B349). The
-    /// reload removes an entry once it confirms the row is gone from the
-    /// database (`load_queries`). The one other way out is `MAX_CAPACITY`
-    /// eviction, which a site with fewer registered queries than that never
-    /// reaches.
-    queries: Cache<String, GatherQuery>,
+    /// change every write already makes here. A gather is read on every request
+    /// to its route; a cache that could momentarily forget it between two
+    /// deliberate updates would 404 a page that is still there (B349).
+    registry: parking_lot::RwLock<Registry>,
     /// Cache of the values exposed filters offer (a field's distinct values,
     /// a tag field's tags) per site, item type, field and access rule
     /// ([`FacetAccess`]: the stages and the viewer's grants), so a list is
     /// only ever shared by viewers the same items are open to. The site is
     /// [`crate::tenant_scope::tenant`], `None` outside a `host` mode request.
     distinct_values_cache: Cache<(Option<Uuid>, String), Arc<OptionValues>>,
+    /// What is known of the values asked for one by one, by site, type, field and the
+    /// viewer's whole rule ([`Self::values_shown`]). Cleared with `distinct_values_cache`.
+    refusals_cache: Cache<(Option<Uuid>, String), Arc<Refusals>>,
     /// The outbound URL alias of `/gather/{query_id}`, with the alias row's
     /// own `changed`, per query id, for a feed with no argument home path and
     /// no `canonical_url` ([`Self::outbound_alias_for_gather`]). `None` is
@@ -220,7 +244,7 @@ pub struct GatherService {
     /// `field_index::served` last reported.
     served: std::sync::RwLock<HashMap<String, super::field_index::ServedFields>>,
     /// Serializes this server's query writes with its reloads. A write holds it
-    /// from its database write until `queries` is updated; a reload holds it
+    /// from its database write until `registry` is updated; a reload holds it
     /// from reading the rows until it has applied them. Without it a reload
     /// could read the rows just before a write, then put the old query back
     /// over the new one, or drop a query registered meanwhile.
@@ -234,17 +258,12 @@ pub struct GatherService {
     /// (`site_config.gather_show_all_cap`), kept as `site_page_size` is.
     /// Read only for a gather that offers page sizes.
     site_show_all_cap: parking_lot::RwLock<Option<(u32, std::time::Instant)>>,
-    /// Counts hits and misses in `queries` and `distinct_values_cache`.
+    /// Counts hits and misses in `registry` and `distinct_values_cache`.
     metrics: Arc<Metrics>,
     /// The `(record type, field)` pairs a stored gather named without the
     /// record type declaring them, already warned about: the field is dropped
     /// on every run, and logged on the first.
     undeclared_warned: parking_lot::Mutex<HashSet<(String, String)>>,
-    /// The site that owns each site's own gather, by query id (hosted tenancy
-    /// part 5): `gather_query.tenant_id`, kept beside `queries` rather than in
-    /// [`GatherQuery`] so the definition every plugin and config file shares
-    /// is unchanged. A query id absent here is shared, served on every site.
-    owners: parking_lot::RwLock<HashMap<String, Uuid>>,
     /// Called after this server's registry changed (a write, a reload), so the
     /// routes built from it (`routes::live`) are rebuilt at once. Unset until
     /// the server installs its live routes, and in a narrow test harness.
@@ -366,17 +385,20 @@ struct RunScope<'a> {
     by_cursor: bool,
     /// The rows before the first page, which no page shows.
     skip: u32,
+    /// How many includes this run is inside of.
+    depth: u8,
 }
 
 impl RunScope<'static> {
     /// A site's gather: the 10 second timeout it has always had, content base,
     /// the kernel's join tables only.
     const SITE: Self = Self {
-        timeout: "10s",
+        timeout: super::SITE_STATEMENT_TIMEOUT,
         own_base: false,
         own_tables: &[],
         by_cursor: true,
         skip: 0,
+        depth: 0,
     };
 }
 
@@ -437,11 +459,12 @@ impl GatherService {
             pool,
             categories,
             extensions,
-            // No `time_to_live` here (deliberately, see the field doc above):
-            // a TTL on this cache raced the very background reload meant to
-            // refresh it (B349).
-            queries: Cache::builder().max_capacity(MAX_CAPACITY).build(),
+            registry: parking_lot::RwLock::default(),
             distinct_values_cache: Cache::builder()
+                .max_capacity(DISTINCT_VALUES_CAPACITY)
+                .time_to_live(DISTINCT_VALUES_TTL)
+                .build(),
+            refusals_cache: Cache::builder()
                 .max_capacity(DISTINCT_VALUES_CAPACITY)
                 .time_to_live(DISTINCT_VALUES_TTL)
                 .build(),
@@ -469,7 +492,6 @@ impl GatherService {
             served: std::sync::RwLock::new(HashMap::new()),
             metrics,
             undeclared_warned: parking_lot::Mutex::new(HashSet::new()),
-            owners: parking_lot::RwLock::new(HashMap::new()),
             on_change: OnceLock::new(),
         })
     }
@@ -493,87 +515,62 @@ impl GatherService {
         }
     }
 
-    /// The site that owns `query_id`, `None` for a shared gather.
-    pub fn owner_of(&self, query_id: &str) -> Option<Uuid> {
-        self.owners.read().get(query_id).copied()
-    }
-
-    /// The site a gather first saved now belongs to (`None` for shared): the
-    /// site whose host the save is made on, shared anywhere else. What
-    /// [`Self::register_query`] stores for a new gather.
-    pub fn new_query_owner() -> Option<Uuid> {
-        crate::tenant_scope::job_tenant()
-    }
-
-    /// The site `query_id` belongs to once saved here: what
-    /// [`Self::register_query`] stores. Inside a request's scope that is
-    /// [`Self::new_query_owner`] (a write to a gather another owner holds is
-    /// refused); outside one, a stored gather's own owner, since a save never
-    /// moves a gather. The owner the checks run before a save compare by
-    /// ([`Self::feed_path_refusals`]).
-    pub fn owner_on_save(&self, query_id: &str) -> Option<Uuid> {
-        // Inside a request's scope the write stores the scope's owner or is
-        // refused, whatever owns the id now (`register_query`'s update
-        // guard); only an unscoped write keeps a stored gather's owner. So a
-        // site's form never compares by another site's audience.
-        if crate::tenant_scope::current().is_some() {
-            return Self::new_query_owner();
-        }
-        if self.queries.contains_key(query_id) {
-            self.owner_of(query_id)
-        } else {
-            Self::new_query_owner()
+    /// What the gather `query_id` is on the request's site, `None` when the site
+    /// has none of the id.
+    pub fn standing(&self, query_id: &str) -> Option<Standing> {
+        let registry = self.registry.read();
+        let own = registry.own(crate::tenant_scope::write_tenant(), query_id);
+        match (own, registry.shipped(query_id)) {
+            (Some(_), Some(_)) => Some(Standing::Changed),
+            (Some(_), None) => Some(Standing::Own),
+            (None, Some(_)) => Some(Standing::Shipped),
+            (None, None) => None,
         }
     }
 
-    /// Every registered query split by owner, whatever the current request's
-    /// host: the audiences the live routes are built from, and what a save is
-    /// checked against.
+    /// Whether the request's site gives a copy of its gather `query_id` to each
+    /// new site: the main site's choice, false on any other.
+    pub fn is_template(&self, query_id: &str) -> bool {
+        self.registry
+            .read()
+            .own(crate::tenant_scope::write_tenant(), query_id)
+            .is_some_and(|own| own.template)
+    }
+
+    /// The catalogue's gather `query_id`, whatever the request's site has.
+    pub fn shipped_query(&self, query_id: &str) -> Option<GatherQuery> {
+        self.registry.read().shipped(query_id).cloned()
+    }
+
+    /// Every gather split by who is served it: what the live routes are built
+    /// from, and what a save is checked against.
     pub fn audiences(&self) -> super::GatherAudiences {
-        super::GatherAudiences::split(self.all_queries_with_owners())
+        self.registry.read().audiences()
     }
 
-    /// Every registered query with the site that owns it (`None` when shared),
-    /// whatever the current request's host: what the routes are built from.
-    pub fn all_queries_with_owners(&self) -> Vec<(GatherQuery, Option<Uuid>)> {
-        let owners = self.owners.read();
-        self.queries
-            .iter()
-            .map(|(_k, v)| {
-                let owner = owners.get(&v.query_id).copied();
-                (v, owner)
-            })
+    /// Every gather of every site, the catalogue's among them: what an index
+    /// every site's listings use is decided by.
+    pub fn every_query(&self) -> Vec<GatherQuery> {
+        self.registry.read().every().cloned().collect()
+    }
+
+    /// The gathers the request's site has, each served there or not.
+    fn of_this_site(&self, keep: impl Fn(&GatherQuery) -> bool) -> Vec<GatherQuery> {
+        self.registry
+            .read()
+            .of(crate::tenant_scope::write_tenant())
+            .filter(|query| keep(query))
+            .cloned()
             .collect()
     }
 
-    /// Whether `query` is served on the current request's host: see
-    /// [`served_here`], and a site's own gather only on that site (and
-    /// outside a `host` scope, where nothing is filtered).
+    /// Whether `query`, one of the request's site, is served on its host: see
+    /// [`served_here`].
     fn serves(&self, query: &GatherQuery) -> bool {
         served_here(query)
-            && self.owner_admits(&query.query_id)
-            // A gather a plugin seeded is absent on a site that does not run
-            // the plugin (hosted tenancy part 10).
+            // A gather of a plugin is absent on a site that does not run the
+            // plugin (hosted tenancy part 10), the site's copy of it too.
             && crate::plugin::site_plugins::active_here(&query.plugin)
-    }
-
-    /// Whether `query_id` is `site`'s own gather (not a shared one, not another
-    /// site's).
-    pub fn owned_by(&self, query_id: &str, site: Uuid) -> bool {
-        self.owners.read().get(query_id) == Some(&site)
-    }
-
-    /// Whether the current scope sees `query_id`'s owner: always for a
-    /// shared gather and outside a scope; otherwise only on the owning site.
-    fn owner_admits(&self, query_id: &str) -> bool {
-        match crate::tenant_scope::tenant() {
-            None => true,
-            Some(tenant) => self
-                .owners
-                .read()
-                .get(query_id)
-                .is_none_or(|owner| *owner == tenant),
-        }
     }
 
     /// The site's items per page, for a gather that names none of its own.
@@ -834,8 +831,21 @@ impl GatherService {
         field_sql::read("item", field, kind, served)
     }
 
-    /// Register a query definition.
-    pub async fn register_query(&self, mut query: GatherQuery) -> Result<()> {
+    /// Save `query` as the request's site's own gather: its own row of the id, or a
+    /// new one, which a catalogue gather of the id gives way to on that site
+    /// alone. Outside a site's scope it is the main site's.
+    pub async fn register_query(&self, query: GatherQuery) -> Result<()> {
+        self.register_query_as(query, None).await
+    }
+
+    /// [`Self::register_query`], with whether each new site is given a copy
+    /// (`template`, the main site's choice). `None` keeps what the row says, and
+    /// gives a new gather of the main site to new sites.
+    pub async fn register_query_as(
+        &self,
+        mut query: GatherQuery,
+        template: Option<bool>,
+    ) -> Result<()> {
         let query_id = query.query_id.clone();
 
         // Execution refuses an invalid definition wherever it came from; this
@@ -859,93 +869,69 @@ impl GatherService {
 
         // Held from the write to the cache update; see `writes`.
         let _write = self.writes.lock().await;
-        // Persist to database
-        let now = chrono::Utc::now().timestamp();
-        let definition_json = serde_json::to_value(&query.definition)?;
-        let display_json = serde_json::to_value(&query.display)?;
-
-        // A gather first saved on a site's own host is that site's (hosted
-        // tenancy part 5); one saved anywhere else is shared, as every gather
-        // was before. An existing gather keeps its owner, and another site's
-        // own gather is never overwritten from a host that does not see it.
-        let stored = sqlx::query_as::<_, (Option<Uuid>, i64, i64, String)>(
-            r#"
-            INSERT INTO gather_query (query_id, label, description, definition, display, plugin, created, changed, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::uuid)
-            ON CONFLICT (query_id) DO UPDATE SET
-                label = EXCLUDED.label,
-                description = EXCLUDED.description,
-                definition = EXCLUDED.definition,
-                display = EXCLUDED.display,
-                changed = EXCLUDED.changed
-            WHERE $10 OR gather_query.tenant_id = $9
-                OR (gather_query.tenant_id IS NULL AND $9 IS NULL)
-            RETURNING tenant_id, created, changed, plugin
-            "#,
-        )
-        .bind(&query.query_id)
-        .bind(&query.label)
-        .bind(&query.description)
-        .bind(&definition_json)
-        .bind(&display_json)
-        .bind(&query.plugin)
-        .bind(now)
-        .bind(now)
-        .bind(Self::new_query_owner())
-        .bind(crate::tenant_scope::current().is_none())
-        .fetch_optional(&self.pool)
-        .await
-        .context("failed to register query")?;
-        let Some((owner, created, changed, plugin)) = stored else {
-            anyhow::bail!("gather query '{query_id}' belongs to another site");
-        };
+        let site = crate::tenant_scope::write_tenant();
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .context("failed to register query")?;
+        let saved = store::save_own_in(&mut conn, site, &query, template, false).await?;
+        drop(conn);
         // The copy kept in memory is the row as stored (an update keeps the
         // row's `created` and `plugin`), so the reload this save's bump starts
         // on every server, this one included, reads back the same query: the
         // live routes see nothing changed and build nothing again (BG66a),
         // and a feed's `changed` is the save's from the first build.
-        query.created = created;
-        query.changed = changed;
-        query.plugin = plugin;
+        query.created = saved.created;
+        query.changed = saved.changed;
+        query.plugin = saved.plugin;
 
         // A canonical URL saved here redirects at once, not at the next reload.
-        if self.sync_canonical_redirect(&query).await {
+        if self.sync_canonical_redirect(site, &query).await {
             bump(CacheKind::Redirects);
         }
 
-        // Cache in memory, and tell every other server to read the queries again.
-        {
-            let mut owners = self.owners.write();
-            match owner {
-                Some(owner) => owners.insert(query_id.clone(), owner),
-                None => owners.remove(&query_id),
-            };
-        }
-        self.queries.insert(query_id, query);
-        self.changed();
-        bump(CacheKind::Gather);
-        crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
+        // Kept in memory, and every other server told to read the site's again.
+        self.registry.write().put_own(
+            site,
+            Own {
+                query,
+                template: saved.template,
+                given: false,
+            },
+        );
+        self.site_changed(site);
 
         Ok(())
     }
 
-    /// Get a query by ID.
+    /// The gathers of `site` changed, here: its routes are built again, every
+    /// other server reads them again, and the pages kept for it go.
+    fn site_changed(&self, site: Uuid) {
+        self.changed();
+        bump_tenant(CacheKind::Gather, site);
+        crate::edge_cache::purge_of_site(site);
+    }
+
+    /// The gather `query_id` as the request's site is served it: its own, else the
+    /// catalogue's.
     ///
     /// A network wide gather does not exist on a site's own host in `host`
     /// mode (see [`QueryDefinition::network_wide`]).
     pub fn get_query(&self, query_id: &str) -> Option<GatherQuery> {
+        let found = self
+            .registry
+            .read()
+            .get(crate::tenant_scope::write_tenant(), query_id)
+            .cloned();
         self.metrics
-            .cache_lookup(CacheName::GatherQuery, self.queries.get(query_id))
+            .cache_lookup(CacheName::GatherQuery, found)
             .filter(|query| self.serves(query))
     }
 
     /// List all registered queries (those served on this request's host).
     pub fn list_queries(&self) -> Vec<GatherQuery> {
-        self.queries
-            .iter()
-            .map(|(_k, v)| v)
-            .filter(|query| self.serves(query))
-            .collect()
+        self.of_this_site(|query| self.serves(query))
     }
 
     /// The outbound URL alias of `/gather/{query_id}`, with its row's
@@ -1034,9 +1020,9 @@ impl GatherService {
         {
             return Some(query);
         }
-        self.queries
-            .iter()
-            .map(|(_k, v)| v)
+        let registry = self.registry.read();
+        registry
+            .of(crate::tenant_scope::write_tenant())
             .filter(|query| self.serves(query))
             .find(|query| {
                 query.display.canonical_url.as_deref() == Some(path)
@@ -1051,6 +1037,7 @@ impl GatherService {
                         .iter()
                         .any(|route| route_pattern_matches(&route.path, path))
             })
+            .cloned()
     }
 
     /// The registered gather the kernel serves at exactly `path`: its
@@ -1066,9 +1053,9 @@ impl GatherService {
         {
             return Some(query);
         }
-        self.queries
-            .iter()
-            .map(|(_k, v)| v)
+        let registry = self.registry.read();
+        registry
+            .of(crate::tenant_scope::write_tenant())
             .filter(|query| self.serves(query))
             .find(|query| {
                 query
@@ -1077,6 +1064,7 @@ impl GatherService {
                     .iter()
                     .any(|route| route.params.is_empty() && route.path == path)
             })
+            .cloned()
     }
 
     /// The URL of the page that lists items tagged `slug` in `category`: the
@@ -1122,10 +1110,10 @@ impl GatherService {
     /// of `category` ([`Self::tag_url`] without the slug substituted), so a
     /// listing of many terms searches the cached routes once.
     fn tag_route(&self, category: &str) -> Option<(String, String)> {
-        self.queries
-            .iter()
-            .filter(|(_k, query)| self.owner_admits(&query.query_id))
-            .flat_map(|(_k, query)| {
+        let registry = self.registry.read();
+        registry
+            .of(crate::tenant_scope::write_tenant())
+            .flat_map(|query| {
                 query
                     .display
                     .routes
@@ -1159,6 +1147,10 @@ impl GatherService {
     /// Maximum number of distinct values returned by [`Self::fetch_distinct_values`].
     pub const DISTINCT_VALUES_LIMIT: usize = 200;
 
+    /// The most values that are asked for one by one, in order, for a list whose viewer may
+    /// not be shown all of them ([`FacetAccess`]).
+    const CANDIDATES_LIMIT: usize = 1_000;
+
     /// `values`, read one past [`Self::DISTINCT_VALUES_LIMIT`], cut to it.
     fn option_values(mut values: Vec<String>) -> OptionValues {
         let more = values.len() > Self::DISTINCT_VALUES_LIMIT;
@@ -1176,12 +1168,329 @@ impl GatherService {
         field: &str,
         access: &FacetAccess,
     ) -> Option<(Option<Uuid>, String)> {
-        access.shareable().then(|| {
-            (
-                crate::tenant_scope::tenant(),
-                format!("{what}::{item_type}::{field}::{}", access.rows()),
+        let (rows, shareable) = access.rows_by([field.strip_prefix("fields.").unwrap_or(field)]);
+        shareable.then(|| Self::cache_key_of(what, item_type, field, &rows))
+    }
+
+    /// The key of a list read by `rows` on the request's site.
+    fn cache_key_of(
+        what: &str,
+        item_type: &str,
+        field: &str,
+        rows: &str,
+    ) -> (Option<Uuid>, String) {
+        (
+            crate::tenant_scope::tenant(),
+            format!("{what}::{item_type}::{field}::{rows}"),
+        )
+    }
+
+    /// Of the values comments hold in `key`, those one comment the viewer is shown holds,
+    /// under `access` and the other active filters (`eq_scope`, `tag_scope`): at most
+    /// `limit` and one more, in order. `tags` reads the elements of a list and not one
+    /// value.
+    ///
+    /// The values are read over the comments of the type and the site, which the viewer
+    /// need not be shown, and kept as a shareable list is when no filter is active. Each
+    /// is then asked for under the whole rule, and the first comment that holds it ends
+    /// the question. A value no comment holds costs a read of them all, so it is remembered
+    /// ([`Refusals`]) and not asked for again; that one may be seen never is. What is read first leaves this function in no answer, error or log.
+    #[allow(clippy::too_many_arguments)] // each is a distinct input of one question
+    async fn values_shown(
+        &self,
+        item_type: &str,
+        key: &str,
+        tags: bool,
+        eq_scope: &[(String, String)],
+        tag_scope: &[(String, Vec<String>)],
+        access: &FacetAccess,
+        limit: Option<usize>,
+    ) -> Result<Vec<String>> {
+        let of_type = if item_type.is_empty() {
+            "TRUE".to_string()
+        } else {
+            format!("type = '{item_type}'")
+        };
+        // (`scope` has the site's filter too.)
+        let (scope, binds) = self.facet_scope_sql(item_type, eq_scope, tag_scope);
+        let fields: Vec<&str> = Self::facet_fields(key, eq_scope, tag_scope).collect();
+        let (list, text) = (
+            self.item_reader(item_type, key, FieldKind::List),
+            self.item_reader(item_type, key, FieldKind::Text),
+        );
+        let values_of = |rows: &str| {
+            if tags {
+                Self::tags_sql(&list, &of_type, &format!("{rows}{scope}"))
+            } else {
+                let rows = format!("{rows}{scope}");
+                self.distinct_sql(item_type, key, &rows, Self::CANDIDATES_LIMIT + 1)
+            }
+        };
+
+        if access.time_left().is_some_and(|left| left.is_zero()) {
+            return Err(OutOfTime.into());
+        }
+        let filtered = !(eq_scope.is_empty() && tag_scope.is_empty());
+        // Of the rule without the other filters, which only narrow it: what nothing holds
+        // under it, nothing holds under them.
+        let what = if tags {
+            "tags refused"
+        } else {
+            "values refused"
+        };
+        let known_key = Self::cache_key_of(what, item_type, key, &access.option_rows([key]));
+        let known = self.refusals_cache.get_with(known_key, Arc::default);
+        if known.pausing(filtered) {
+            return Ok(Vec::new());
+        }
+
+        let asked = async {
+            let rows = access.candidate_rows(fields.iter().copied());
+            // The filters are the request's: lists under them would fill the cache.
+            let cache_key = (!filtered).then(|| {
+                let what = if tags { "tags asked" } else { "values asked" };
+                Self::cache_key_of(what, item_type, key, &rows)
+            });
+            let candidates = match self.cached_options(cache_key.as_ref()) {
+                Some(cached) => cached,
+                None => {
+                    let read = self.read_options(access, values_of(&rows), &binds);
+                    let mut values = read.await?;
+                    if !tags && values.len() > Self::CANDIDATES_LIMIT {
+                        values.truncate(Self::CANDIDATES_LIMIT);
+                        tracing::warn!(
+                            item_type,
+                            field = key,
+                            limit = Self::CANDIDATES_LIMIT,
+                            "a filter's field has more values than are asked for; \
+                             those after the limit are offered to nobody"
+                        );
+                    }
+                    let read = Arc::new(OptionValues {
+                        values,
+                        more: false,
+                    });
+                    if let Some(cache_key) = cache_key {
+                        self.distinct_values_cache.insert(cache_key, read.clone());
+                    }
+                    read
+                }
+            };
+            // The viewer's own, which nobody else is told of, are kept nowhere.
+            let mut asked = candidates.values.clone();
+            if let Some(own) = access.own_rows(fields.iter().copied()) {
+                let own = self.read_options(access, values_of(&own), &binds).await?;
+                let before = asked.len();
+                asked.extend(own.into_iter().filter(|v| !candidates.values.contains(v)));
+                if asked.len() > before {
+                    let mut tx = self.begin_options(access).await?;
+                    asked = sqlx::query_scalar("SELECT v FROM unnest($1::text[]) AS v ORDER BY 1")
+                        .bind(&asked)
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(Self::options_error)?;
+                }
+            }
+            anyhow::Ok(asked)
+        };
+        let mut asked = match asked.await {
+            Ok(asked) => asked,
+            Err(e) => {
+                if e.is::<OutOfTime>() {
+                    known.pause(filtered, REFUSALS_PAUSE);
+                }
+                return Err(e);
+            }
+        };
+        known.leave_out(&mut asked);
+
+        let holds = if tags {
+            format!("{list} ? o.v")
+        } else {
+            format!("{text} = o.v")
+        };
+        let rows = access.option_rows(fields);
+        let (time, values) = (binds.len() + 1, binds.len() + 2);
+        // The statement looks at the clock before each question, which a `CASE` asks only
+        // then: one that the database cancels tells nothing of the values before.
+        let sql = format!(
+            "SELECT o.v, CASE WHEN clock_timestamp() < \
+                statement_timestamp() + ${time}::bigint * interval '1 millisecond' \
+             THEN (SELECT 1 FROM item WHERE {of_type} AND {holds}{rows}{scope} LIMIT 1) \
+               IS NOT NULL END \
+             FROM unnest(${values}::text[]) AS o(v)"
+        );
+        let most = limit.map_or(Self::CANDIDATES_LIMIT, |limit| limit + 1);
+        let mut shown = Vec::new();
+        let (mut over, mut further) = (false, false);
+        for part in asked.chunks(most) {
+            let answers = match self.ask_options(access, &sql, &binds, part).await {
+                Ok(answers) => answers,
+                Err(e) if e.is::<OutOfTime>() => {
+                    over = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            let mut refused = Vec::new();
+            for (value, answer) in answers {
+                match answer {
+                    Some(true) => shown.push(value),
+                    Some(false) => refused.push(value),
+                    None => over = true,
+                }
+            }
+            if !filtered {
+                further |= known.refuse(refused, Self::CANDIDATES_LIMIT);
+            }
+            if over || limit.is_some_and(|limit| shown.len() > limit) {
+                break;
+            }
+        }
+        if let Some(limit) = limit {
+            shown.truncate(limit + 1);
+        }
+        if over {
+            known.pause(
+                filtered,
+                if further {
+                    REFUSALS_SHORT_PAUSE
+                } else {
+                    REFUSALS_PAUSE
+                },
+            );
+            tracing::warn!(
+                item_type,
+                field = key,
+                "the time for a filter's choices is over; it offers those found before"
+            );
+        }
+        Ok(shown)
+    }
+
+    /// For each of `values`, in order, whether `sql` finds it, or nothing for those the
+    /// time of `access`'s lists was too short for. The last third of it is for the question
+    /// being asked when the rest is over.
+    async fn ask_options(
+        &self,
+        access: &FacetAccess,
+        sql: &str,
+        binds: &[String],
+        values: &[String],
+    ) -> Result<Vec<(String, Option<bool>)>> {
+        let mut tx = self.begin_options(access).await?;
+        let left = access.time_left().unwrap_or(super::facet::EACH_RULE_TIME);
+        let mut query = sqlx::query_as(AssertSqlSafe(sql.to_string()));
+        for value in binds {
+            query = query.bind(value);
+        }
+        query
+            .bind(i64::try_from(left.as_millis() * 2 / 3)?)
+            .bind(values)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(Self::options_error)
+    }
+
+    /// A transaction whose statements end when the time of `access`'s lists does. No
+    /// connection is taken, nor waited for, past it.
+    async fn begin_options(
+        &self,
+        access: &FacetAccess,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+        let Some(left) = access.time_left() else {
+            return self.pool.begin().await.context("failed to begin");
+        };
+        if left.is_zero() {
+            return Err(OutOfTime.into());
+        }
+        let mut tx = tokio::time::timeout(left, self.pool.begin())
+            .await
+            .map_err(|_| OutOfTime)?
+            .context("failed to begin")?;
+        // Zero is no limit to the database.
+        let left = access.time_left().map_or(0, |left| left.as_millis());
+        if left == 0 {
+            return Err(OutOfTime.into());
+        }
+        sqlx::query(AssertSqlSafe(format!(
+            "SET LOCAL statement_timeout = '{left}ms'"
+        )))
+        .execute(&mut *tx)
+        .await
+        .context("failed to set the time limit")?;
+        Ok(tx)
+    }
+
+    /// The values `sql` reads with `binds`, in the time of `access`'s lists.
+    async fn read_options(
+        &self,
+        access: &FacetAccess,
+        sql: String,
+        binds: &[String],
+    ) -> Result<Vec<String>> {
+        let mut tx = self.begin_options(access).await?;
+        let mut query = sqlx::query_scalar(AssertSqlSafe(sql));
+        for value in binds {
+            query = query.bind(value);
+        }
+        query.fetch_all(&mut *tx).await.map_err(Self::options_error)
+    }
+
+    /// What a statement of an option list failed by, in words for the log, which the
+    /// database's own could bring a value into.
+    fn options_error(error: sqlx::Error) -> anyhow::Error {
+        let code = error.as_database_error().and_then(|e| e.code());
+        match code.as_deref() {
+            Some("57014") => OutOfTime.into(),
+            Some(code) => anyhow::anyhow!("failed to read the choices ({code})"),
+            None => anyhow::anyhow!("failed to read the choices"),
+        }
+    }
+
+    /// The distinct values of `key` of the items of `item_type` that `rows` admits, in
+    /// order, at most `limit`.
+    fn distinct_sql(&self, item_type: &str, key: &str, rows: &str, limit: usize) -> String {
+        let reader = self.item_reader(item_type, key, FieldKind::Text);
+        if self.field_served(item_type, key, FieldKind::Text) {
+            // A walk down the field's index, one step per distinct value: each
+            // step finds the next value above the last that an item the viewer
+            // may open holds, so a field with 12 values costs 12 index probes,
+            // not a read of every item.
+            format!(
+                "WITH RECURSIVE o(v) AS ( \
+                   (SELECT {reader} FROM item WHERE type = '{item_type}'{rows} \
+                      AND {reader} > '' ORDER BY 1 LIMIT 1) \
+                   UNION ALL \
+                   SELECT (SELECT {reader} FROM item WHERE type = '{item_type}'{rows} \
+                             AND {reader} > o.v ORDER BY 1 LIMIT 1) \
+                   FROM o WHERE o.v IS NOT NULL) \
+                 SELECT v FROM o WHERE v IS NOT NULL LIMIT {limit}"
             )
-        })
+        } else {
+            format!(
+                "SELECT DISTINCT {reader} \
+                 FROM item \
+                 WHERE type = '{item_type}'{rows} \
+                   AND {reader} IS NOT NULL \
+                   AND {reader} <> '' \
+                 ORDER BY 1 \
+                 LIMIT {limit}"
+            )
+        }
+    }
+
+    /// The distinct elements of `list`, a reader of `item`, over the items `of_type`
+    /// that `rows` admits.
+    fn tags_sql(list: &str, of_type: &str, rows: &str) -> String {
+        format!(
+            "SELECT DISTINCT t.value \
+             FROM item \
+             CROSS JOIN LATERAL jsonb_array_elements_text(\
+                CASE WHEN jsonb_typeof({list}) = 'array' THEN {list} ELSE '[]'::jsonb END\
+             ) AS t(value) \
+             WHERE {of_type}{rows}"
+        )
     }
 
     /// The cached options under `key`, when there is a key and an entry.
@@ -1244,37 +1553,16 @@ impl GatherService {
             return Ok(Arc::default());
         }
 
-        let reader = self.item_reader(item_type, jsonb_key, FieldKind::Text);
-        let indexed = self.field_served(item_type, jsonb_key, FieldKind::Text);
-        let rows = access.rows();
-        let sql = if indexed {
-            // A walk down the field's index, one step per distinct value: each
-            // step finds the next value above the last that an item the viewer
-            // may open holds, so a field with 12 values costs 12 index probes,
-            // not a read of every item.
-            format!(
-                "WITH RECURSIVE o(v) AS ( \
-                   (SELECT {reader} FROM item WHERE type = '{item_type}'{tenant}{rows} \
-                      AND {reader} > '' ORDER BY 1 LIMIT 1) \
-                   UNION ALL \
-                   SELECT (SELECT {reader} FROM item WHERE type = '{item_type}'{tenant}{rows} \
-                             AND {reader} > o.v ORDER BY 1 LIMIT 1) \
-                   FROM o WHERE o.v IS NOT NULL) \
-                 SELECT v FROM o WHERE v IS NOT NULL LIMIT $1"
-            )
-        } else {
-            format!(
-                "SELECT DISTINCT {reader} \
-                 FROM item \
-                 WHERE type = '{item_type}'{tenant}{rows} \
-                   AND {reader} IS NOT NULL \
-                   AND {reader} <> '' \
-                 ORDER BY 1 \
-                 LIMIT $1"
-            )
-        };
+        if access.asks_each() {
+            let limit = Some(Self::DISTINCT_VALUES_LIMIT);
+            let shown = self.values_shown(item_type, jsonb_key, false, &[], &[], access, limit);
+            return Ok(Arc::new(Self::option_values(shown.await?)));
+        }
+
+        let rows = access.option_rows([jsonb_key]);
+        let limit = Self::DISTINCT_VALUES_LIMIT + 1;
+        let sql = self.distinct_sql(item_type, jsonb_key, &format!("{tenant}{rows}"), limit);
         let values: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sql))
-            .bind(Self::DISTINCT_VALUES_LIMIT as i64 + 1)
             .fetch_all(&self.pool)
             .await
             .context("failed to fetch distinct field values")?;
@@ -1382,12 +1670,21 @@ impl GatherService {
             return Ok(Arc::default());
         }
 
+        if access.asks_each() {
+            let limit = Some(Self::DISTINCT_VALUES_LIMIT);
+            let shown = self.values_shown(
+                item_type, jsonb_key, false, &eq_scope, &tag_scope, access, limit,
+            );
+            return Ok(Arc::new(Self::option_values(shown.await?)));
+        }
+
         // Every key is validated by is_valid_field_name and the type by
         // is_safe_identifier, so both are written in as literals: the readers
         // are then the expressions the fields' indexes cover.
         let reader = self.item_reader(item_type, jsonb_key, FieldKind::Text);
         let (scope, binds) = self.facet_scope_sql(item_type, &eq_scope, &tag_scope);
-        let rows = access.rows();
+        let read = Self::facet_fields(jsonb_key, &eq_scope, &tag_scope);
+        let rows = access.option_rows(read);
 
         // With the field indexed and its whole option list known (no
         // more values than the cap), ask once per option whether any item in scope
@@ -1439,6 +1736,18 @@ impl GatherService {
             .await
             .context("failed to fetch faceted distinct values")?;
         Ok(Arc::new(Self::option_values(values)))
+    }
+
+    /// Every field a faceted option list reads: its `source`, and those its scope
+    /// narrows it by.
+    fn facet_fields<'a>(
+        source: &'a str,
+        eq_scope: &'a [(String, String)],
+        tag_scope: &'a [(String, Vec<String>)],
+    ) -> impl Iterator<Item = &'a str> {
+        let scoped = eq_scope.iter().map(|(key, _)| key.as_str());
+        let tagged = tag_scope.iter().map(|(key, _)| key.as_str());
+        std::iter::once(source).chain(scoped).chain(tagged)
     }
 
     /// The `AND …` conditions of a facet's scope, and the values bound to
@@ -1538,6 +1847,13 @@ impl GatherService {
             .build_facet_scope(all_exposed, exclude_field, active)
             .await?;
 
+        if access.asks_each() {
+            let shown = self.values_shown(
+                item_type, jsonb_key, true, &eq_scope, &tag_scope, access, None,
+            );
+            return Ok(parse(&shown.await?));
+        }
+
         let cache_key = (eq_scope.is_empty() && tag_scope.is_empty())
             .then(|| Self::options_cache_key("tags", item_type, jsonb_key, access))
             .flatten();
@@ -1546,7 +1862,8 @@ impl GatherService {
         }
 
         let (scope, binds) = self.facet_scope_sql(item_type, &eq_scope, &tag_scope);
-        let rows = access.rows();
+        let read = Self::facet_fields(jsonb_key, &eq_scope, &tag_scope);
+        let rows = access.option_rows(read);
         let of_type = if item_type.is_empty() {
             "TRUE".to_string()
         } else {
@@ -1554,14 +1871,7 @@ impl GatherService {
         };
         // key validated by is_valid_field_name above
         let list = self.item_reader(item_type, jsonb_key, FieldKind::List);
-        let sql = format!(
-            "SELECT DISTINCT t.value \
-             FROM item \
-             CROSS JOIN LATERAL jsonb_array_elements_text(\
-                CASE WHEN jsonb_typeof({list}) = 'array' THEN {list} ELSE '[]'::jsonb END\
-             ) AS t(value) \
-             WHERE {of_type}{rows}{scope}"
-        );
+        let sql = Self::tags_sql(&list, &of_type, &format!("{rows}{scope}"));
 
         let mut q = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql));
         for value in binds {
@@ -1585,84 +1895,54 @@ impl GatherService {
         Ok(tag_ids)
     }
 
-    /// Load queries from database into memory cache.
+    /// Load every gather from the database: the catalogue's and each site's.
+    ///
+    /// # Errors
+    ///
+    /// When the rows cannot be read, or one does not parse: it is the only one
+    /// left out.
     pub async fn load_queries(&self) -> Result<()> {
-        #[derive(sqlx::FromRow)]
-        struct QueryRow {
-            query_id: String,
-            label: String,
-            description: Option<String>,
-            definition: serde_json::Value,
-            display: serde_json::Value,
-            plugin: String,
-            created: i64,
-            changed: i64,
-            tenant_id: Option<Uuid>,
-        }
-
         let _reload = self.writes.lock().await;
-        let rows = sqlx::query_as::<_, QueryRow>(
-            "SELECT query_id, label, description, definition, display, plugin, created, changed, \
-             tenant_id FROM gather_query",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to load queries")?;
+        // Of one moment: a copy a site makes between two reads would be read
+        // with the catalogue's gather missing, or the other way round.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .await
+            .context("failed to load queries")?;
+        let catalogue = store::catalogue(&mut *tx).await?;
+        let sites = store::of_sites(&mut *tx, None).await?;
+        tx.commit().await.context("failed to load queries")?;
 
-        // A query deleted on another server, or by an import, leaves this one.
-        // Swept before any row is parsed: a stored row that fails to parse
-        // returns early below, and with no clock expiring entries a deleted
-        // query skipped here would be served until that row is fixed.
-        let stored: std::collections::HashSet<&str> =
-            rows.iter().map(|r| r.query_id.as_str()).collect();
-        let gone: Vec<String> = self
-            .queries
-            .iter()
-            .map(|(k, _)| (*k).clone())
-            .filter(|k| !stored.contains(k.as_str()))
-            .collect();
-        for query_id in gone {
-            self.queries.invalidate(&query_id);
-        }
-        *self.owners.write() = rows
-            .iter()
-            .filter_map(|r| r.tenant_id.map(|t| (r.query_id.clone(), t)))
-            .collect();
-
-        fn parse(row: QueryRow) -> Result<GatherQuery> {
-            let definition: QueryDefinition = serde_json::from_value(row.definition).context(
-                format!("failed to parse query definition for '{}'", row.query_id),
-            )?;
-            let display: QueryDisplay = serde_json::from_value(row.display).context(format!(
-                "failed to parse query display for '{}'",
-                row.query_id
-            ))?;
-            Ok(GatherQuery {
-                query_id: row.query_id,
-                label: row.label,
-                description: row.description,
-                definition,
-                display,
-                plugin: row.plugin,
-                created: row.created,
-                changed: row.changed,
-            })
-        }
-
-        // The routes are rebuilt from whatever was applied, even when a row
-        // fails to parse and the rest are not read.
-        let mut applied = Ok(());
-        for row in rows {
-            match parse(row) {
-                Ok(query) => self.queries.insert(query.query_id.clone(), query),
-                Err(e) => {
-                    applied = Err(e);
-                    break;
-                }
-            }
-        }
+        let mut failed = Ok(());
+        let catalogue = parsed(catalogue.into_iter().map(store::Row::parse), &mut failed);
+        let sites = parsed(sites.into_iter().map(store::OwnRow::parse), &mut failed);
+        self.registry.write().replace(catalogue, sites);
         self.changed();
-        applied
+        failed
+    }
+
+    /// Read `site`'s own gathers again and no other's: what a change of them on
+    /// another server does here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load_queries`].
+    pub async fn reload_site(&self, site: Uuid) -> Result<()> {
+        self.distinct_values_cache.invalidate_all();
+        {
+            let _reload = self.writes.lock().await;
+            let rows = store::of_sites(&self.pool, Some(site)).await?;
+            let mut failed = Ok(());
+            let own = parsed(rows.into_iter().map(store::OwnRow::parse), &mut failed);
+            self.registry
+                .write()
+                .replace_site(site, own.into_iter().map(|(_, own)| own));
+            self.changed();
+            failed?;
+        }
+        self.sync_canonical_redirects(Some(site)).await;
+        Ok(())
     }
 
     /// Reload all queries from the database into cache.
@@ -1673,7 +1953,7 @@ impl GatherService {
     /// redirects exist for queries with a `canonical_url`.
     pub async fn reload_from_db(&self) -> Result<()> {
         self.load_queries().await?;
-        self.sync_canonical_redirects().await;
+        self.sync_canonical_redirects(None).await;
         Ok(())
     }
 
@@ -1687,19 +1967,42 @@ impl GatherService {
     /// another server's `Gather` bump does here.
     pub async fn refresh_local(&self) -> Result<()> {
         self.distinct_values_cache.invalidate_all();
+        self.refusals_cache.invalidate_all();
         self.reload_from_db().await
     }
 
     /// Ensure 301 redirects exist from `/gather/{query_id}` to `canonical_url`
     /// for every query that has one set.
     ///
-    /// Idempotent — uses `ON CONFLICT DO NOTHING` so existing or manually
-    /// edited redirects are preserved. Silently skips if the `redirect`
-    /// table does not exist (plugin not installed).
-    async fn sync_canonical_redirects(&self) {
+    /// Idempotent: a redirect that is there, an edited one too, stays. Silently
+    /// skips if the `redirect` table does not exist (plugin not installed).
+    ///
+    /// Of the sites' own gathers, or `site`'s alone; the catalogue's go to the
+    /// main site, which alone ever had them. A gather a site was given at the
+    /// upgrade and has not saved gets none ([`Own::given`]).
+    async fn sync_canonical_redirects(&self, site: Option<Uuid>) {
+        let wanted: Vec<(Uuid, GatherQuery)> = {
+            let registry = self.registry.read();
+            let main = crate::models::tenant::DEFAULT_TENANT_ID;
+            let catalogue = registry
+                .of(main)
+                .filter(|query| registry.own(main, &query.query_id).is_none())
+                .map(|query| (main, query));
+            let own = registry
+                .owned()
+                .filter(|(_, own)| !own.given)
+                .map(|(site, own)| (site, &own.query));
+            catalogue
+                .chain(own)
+                .filter(|(of, query)| {
+                    site.is_none_or(|site| site == *of) && query.display.canonical_url.is_some()
+                })
+                .map(|(of, query)| (of, query.clone()))
+                .collect()
+        };
         let mut added = false;
-        for (_key, query) in &self.queries {
-            added |= self.sync_canonical_redirect(&query).await;
+        for (site, query) in wanted {
+            added |= self.sync_canonical_redirect(site, &query).await;
         }
         if added {
             bump(CacheKind::Redirects);
@@ -1707,26 +2010,23 @@ impl GatherService {
     }
 
     /// The redirect for one query's `canonical_url`, as above. True if a row
-    /// was added, so the caller can tell the servers' redirect caches.
-    async fn sync_canonical_redirect(&self, query: &GatherQuery) -> bool {
+    /// was added, so the caller can tell the servers' redirect caches. None is
+    /// added for a site that is gone: the lock waits for one being removed.
+    async fn sync_canonical_redirect(&self, site: Uuid, query: &GatherQuery) -> bool {
         let Some(ref canonical) = query.display.canonical_url else {
             return false;
         };
         let source = format!("/gather/{}", query.query_id);
         let result = sqlx::query(
             "INSERT INTO redirect (id, source, destination, status_code, language, created, tenant_id) \
-                 SELECT gen_random_uuid(), $1, $2, 301, 'en', EXTRACT(EPOCH FROM NOW())::bigint, $3 \
-                 WHERE NOT EXISTS ( \
+                 SELECT gen_random_uuid(), $1, $2, 301, 'en', EXTRACT(EPOCH FROM NOW())::bigint, t.id \
+                 FROM tenant t WHERE t.id = $3 AND NOT EXISTS ( \
                      SELECT 1 FROM redirect WHERE source = $1 AND language = 'en' AND tenant_id = $3 \
-                 )",
+                 ) FOR KEY SHARE OF t",
         )
         .bind(&source)
         .bind(canonical)
-        // A site's own gather redirects on its site, wherever this runs.
-        .bind(
-            self.owner_of(&query.query_id)
-                .unwrap_or_else(crate::tenant_scope::write_tenant),
-        )
+        .bind(site)
         .execute(&self.pool)
         .await;
 
@@ -1887,6 +2187,7 @@ impl GatherService {
             own_tables: &scope.own_tables,
             by_cursor: false,
             skip: 0,
+            depth: 0,
         };
         self.run_definition(
             definition,
@@ -1937,6 +2238,10 @@ impl GatherService {
         // The telemetry gather choke point: every `execute*` lands here.
         crate::telemetry::profile::count_gather();
         crate::edge_cache::tags::record_items();
+        let lists = access::ListedKinds::of(definition);
+        if lists.profiles || lists.translations {
+            crate::edge_cache::tags::record_profiles();
+        }
         let span = tracing::trace_span!(
             target: crate::telemetry::TARGET,
             "gather.execute",
@@ -2036,6 +2341,21 @@ impl GatherService {
         let mut resolved_definition = self
             .resolve_exposed_filters(definition.clone(), exposed_filters)
             .await?;
+        // While a plugin that guards fields is missing, a hidden field steers
+        // nothing either (B663).
+        let fields_closed =
+            !scope.own_base && self.fields_closed(&resolved_definition, &viewer).await?;
+        if fields_closed {
+            // An include's own includes stay, and find nothing by a field its rows
+            // are without: the rows have a key for each.
+            let nested = (scope.depth > 0).then(|| resolved_definition.includes.clone());
+            if self.drop_field_steering(&mut resolved_definition, context) {
+                return Ok(GatherResult::empty(page, requested.min(max_page)));
+            }
+            if let Some(nested) = nested {
+                resolved_definition.includes = nested;
+            }
+        }
         // A table with no stages is read whole, as a plugin's own table is
         // (`host::query`): its definition need not say `"stage_aware": false`.
         if entity.is_some_and(|entity| !entity.staged) {
@@ -2082,18 +2402,43 @@ impl GatherService {
             && !plain_rows
             && let (Some(items), Some(item_type)) = (
                 self.item_access.get(),
-                resolved_definition.item_type.clone(),
+                // A listing of profiles alone need not name their one type. What
+                // may list others beside them is held by the builder, row by row
+                // (`GatherQueryBuilder::add_profile_field_rule`).
+                resolved_definition.item_type.clone().or_else(|| {
+                    let kinds = &resolved_definition.kinds;
+                    (!kinds.is_empty()
+                        && kinds
+                            .iter()
+                            .all(|k| k == crate::content::kind::PROFILE_KIND))
+                    .then(|| crate::content::kind::PROFILE_TYPE.to_string())
+                }),
             )
         {
             let named = |field: &str| {
                 let path = field.strip_prefix("fields.")?;
                 Some(access::governing_field(path).to_string())
             };
+            // A tag or a plugin's operator reads the field of the name, with
+            // `fields.` before it or not. (A search or a ranked filter reads
+            // none by its name.)
+            let filtered = |filter: &QueryFilter| match filter.operator {
+                FilterOperator::HasTag
+                | FilterOperator::HasAnyTag
+                | FilterOperator::HasAllTags
+                | FilterOperator::HasTagOrDescendants
+                | FilterOperator::Custom(_) => {
+                    let path = filter.field.strip_prefix("fields.");
+                    let path = path.unwrap_or(&filter.field);
+                    Some(access::governing_field(path).to_string())
+                }
+                _ => named(&filter.field),
+            };
             let asked: Vec<String> = resolved_definition
                 .filters
                 .iter()
                 .filter(|f| f.exposed)
-                .filter_map(|f| named(&f.field))
+                .filter_map(filtered)
                 .chain(
                     resolved_definition
                         .sorts
@@ -2106,12 +2451,42 @@ impl GatherService {
                     .field_access_decisions(&viewer, &item_type, &asked, "view")
                     .await;
                 let denied =
-                    |field: &str| named(field).is_some_and(|n| decisions.get(&n) == Some(&false));
+                    |name: Option<String>| name.is_some_and(|n| decisions.get(&n) == Some(&false));
                 resolved_definition
                     .filters
-                    .retain(|f| !(f.exposed && denied(&f.field)));
-                resolved_definition.sorts.retain(|s| !denied(&s.field));
+                    .retain(|f| !(f.exposed && denied(filtered(f))));
+                resolved_definition
+                    .sorts
+                    .retain(|s| !denied(named(&s.field)));
             }
+        }
+        // As above for a listing of comments, by every name an operator or an
+        // order reads a field by. One that names no type may hold comments of a
+        // type that keeps the field from the viewer beside others that do not:
+        // the builder leaves those out once a filter chooses by it
+        // (`GatherQueryBuilder::add_comment_field_rule`), so only the order,
+        // which is the gather's and not the visitor's, is dropped here.
+        if record_ctx.is_none() && !plain_rows && lists_comments(&resolved_definition) {
+            let hidden: Vec<String> = self
+                .hidden_comment_fields(&viewer, crosses_sites(&resolved_definition))
+                .await?
+                .into_iter()
+                .filter(|(name, _)| {
+                    let only = resolved_definition.item_type.as_ref();
+                    only.is_none_or(|only| only == name)
+                })
+                .flat_map(|(_, fields)| fields)
+                .collect();
+            if resolved_definition.item_type.is_some() {
+                resolved_definition.filters.retain(|f| {
+                    !(f.exposed
+                        && f.table_alias.is_none()
+                        && access::Reads::of_filter(f).any_of(&hidden))
+                });
+            }
+            resolved_definition.sorts.retain(|s| {
+                s.table_alias.is_some() || !access::Reads::of(&s.field).any_of(&hidden)
+            });
         }
         // An owned vocabulary's terms are not for a viewer who may not read it
         // (B189): no rows and no total, the same answer as a missing one.
@@ -2197,6 +2572,7 @@ impl GatherService {
                 &viewer,
                 stage_ids,
                 context,
+                fields_closed,
             )
         })
         .await?;
@@ -2352,6 +2728,7 @@ impl GatherService {
                     &mut tx,
                     items,
                     &viewer,
+                    &builder,
                     &mut rows,
                     is_star,
                     &field_map,
@@ -2395,9 +2772,11 @@ impl GatherService {
             .context("failed to commit query transaction")?;
 
         // Execute includes (batched sub-queries). Child gathers inherit the
-        // viewer via the cloned context, so they are access-filtered too.
-        if !includes.is_empty() {
-            self.execute_includes(&mut rows, &includes, stage_ids, context, 0)
+        // viewer via the cloned context, so they are access-filtered too. Those of
+        // an include wait until its rows are as they are given (below).
+        if !includes.is_empty() && scope.depth == 0 {
+            let rows = (rows.as_mut_slice(), row_items.as_slice(), &builder);
+            self.execute_includes(rows, &includes, stage_ids, context, 0)
                 .await?;
         }
 
@@ -2419,7 +2798,8 @@ impl GatherService {
                         context.language.as_deref(),
                     )
                     .await;
-                    self.drop_hidden_links(&mut rows, &row_items, &viewer).await;
+                    self.drop_hidden_links(&mut rows, &row_items, &field_map, &viewer)
+                        .await;
                 }
                 Some(rc) if rc.name == CATEGORY_TERM_RECORD_TYPE => {
                     self.resolve_term_row_urls(&mut rows, &term_projection, stage_ids, context)
@@ -2427,6 +2807,12 @@ impl GatherService {
                 }
                 Some(_) => {}
             }
+        }
+
+        if !includes.is_empty() && scope.depth > 0 {
+            let rows = (rows.as_mut_slice(), row_items.as_slice(), &builder);
+            self.execute_includes(rows, &includes, stage_ids, context, scope.depth)
+                .await?;
         }
 
         let item_ids: Vec<Uuid> = row_items.iter().map(|item| item.id).collect();
@@ -2717,38 +3103,60 @@ impl GatherService {
     /// calls it. The others stay
     /// as they are stored; whatever draws the row gives them their address
     /// ([`crate::display::link_targets`]). No statement when no row has one.
+    ///
+    /// The columns of a comment or a profile are read by the fields `field_map` says they are:
+    /// a list of links loses the hidden ones, and what is no `Link` stays, whatever
+    /// it looks like ([`link_columns`]).
     async fn drop_hidden_links(
         &self,
         rows: &mut [serde_json::Value],
         row_items: &[access::RowItem],
+        field_map: &[(String, String)],
         viewer: &UserContext,
     ) {
+        use crate::content::field_value::{form_values, link_target};
         use crate::display::link_targets;
 
         let (Some(items), Some(types)) = (self.item_access.get(), self.content_types.get()) else {
             return;
+        };
+        // The rows whose columns are read by the field each is of.
+        let by_field = |item: &access::RowItem| {
+            item.holds_a_profile() || item.kind == crate::content::kind::COMMENT_CODE
         };
         let mut link_fields: HashMap<&str, Vec<trovato_sdk::types::FieldDefinition>> =
             HashMap::new();
         let mut named = std::collections::BTreeSet::new();
         for (row, item) in rows.iter().zip(row_items) {
             // Most rows have none, which their type need not be asked about.
-            if !holds_item_link(row) {
+            if !holds_item_link(row)
+                && !(by_field(item) && !link_columns(row, field_map, &[]).is_empty())
+            {
                 continue;
             }
-            if !link_fields.contains_key(item.item_type.as_str()) {
+            if !link_fields.contains_key(item.fields_of()) {
                 let mut fields = types
-                    .get_or_load(&item.item_type)
+                    .get_or_load(item.fields_of())
                     .await
                     .ok()
                     .flatten()
                     .map(|def| def.fields)
                     .unwrap_or_default();
-                fields.retain(|f| matches!(f.field_type, trovato_sdk::types::FieldType::Link));
-                link_fields.insert(&item.item_type, fields);
+                if !by_field(item) {
+                    fields.retain(|f| matches!(f.field_type, trovato_sdk::types::FieldType::Link));
+                }
+                link_fields.insert(item.fields_of(), fields);
             }
-            let fields = &link_fields[item.item_type.as_str()];
-            if !fields.is_empty()
+            let fields = &link_fields[item.fields_of()];
+            if by_field(item) {
+                for (_, column) in link_columns(row, field_map, fields) {
+                    named.extend(
+                        form_values(Some(&column))
+                            .into_iter()
+                            .filter_map(link_target),
+                    );
+                }
+            } else if !fields.is_empty()
                 && let Some(columns) = row.as_object()
             {
                 named.extend(columns.values().filter_map(link_column));
@@ -2762,10 +3170,30 @@ impl GatherService {
         }
         let shown = link_targets::viewable(items, viewer, &named).await;
         for (row, item) in rows.iter_mut().zip(row_items) {
-            let Some(fields) = link_fields.get(item.item_type.as_str()) else {
+            let Some(fields) = link_fields.get(item.fields_of()) else {
                 continue;
             };
-            if !fields.is_empty()
+            if by_field(item) {
+                for (key, mut column) in link_columns(row, field_map, fields) {
+                    let hidden = |v: &serde_json::Value| {
+                        link_target(v).is_some_and(|id| !shown.contains(&id))
+                    };
+                    if !form_values(Some(&column)).into_iter().any(hidden) {
+                        continue;
+                    }
+                    if let Some(values) = column.as_array_mut() {
+                        values.retain(|value| !hidden(value));
+                    }
+                    let left = column.as_array().is_some_and(|values| !values.is_empty());
+                    if let Some(columns) = row.as_object_mut() {
+                        if left {
+                            columns.insert(key, serde_json::Value::String(column.to_string()));
+                        } else {
+                            columns.remove(&key);
+                        }
+                    }
+                }
+            } else if !fields.is_empty()
                 && let Some(columns) = row.as_object_mut()
             {
                 columns.retain(|_, value| link_column(value).is_none_or(|id| shown.contains(&id)));
@@ -3005,9 +3433,30 @@ impl GatherService {
         Ok(definition)
     }
 
+    /// Whether every field is hidden from `viewer` ([`ItemService::hides_every_field`]).
+    /// Of a gather that reaches comments the guards are asked about those first, before
+    /// a filter gets its reader's value: one that fails while it answers is then as one
+    /// that is missing.
+    async fn fields_closed(
+        &self,
+        definition: &QueryDefinition,
+        viewer: &UserContext,
+    ) -> Result<bool> {
+        let Some(items) = self.item_access.get().filter(|_| !viewer.is_admin()) else {
+            return Ok(false);
+        };
+        if reaches_comments(definition) && !items.hides_every_field(viewer) {
+            self.hidden_comment_fields(viewer, false).await?;
+        }
+        Ok(items.hides_every_field(viewer))
+    }
+
     /// The query builder for `builder_def`, with everything a read of it as
     /// `viewer` needs: the field kinds and indexes, the group rules and the
     /// site's walls. A page reads through it and so does a background export.
+    /// `closed` says that every field is hidden from the viewer and
+    /// [`Self::drop_field_steering`] took out what they could steer by.
+    #[allow(clippy::too_many_arguments)] // One read's every input; a struct would only rename them.
     async fn query_builder(
         &self,
         builder_def: QueryDefinition,
@@ -3016,6 +3465,7 @@ impl GatherService {
         viewer: &UserContext,
         stage_ids: &[Uuid],
         context: &QueryContext,
+        closed: bool,
     ) -> Result<(GatherQueryBuilder, HashSet<String>)> {
         // Each field read through its kind's reader, the expression its index
         // covers (B207). A record gather's fields are its own columns.
@@ -3061,9 +3511,7 @@ impl GatherService {
                 // site's rows, but the rules it reads are the network's
                 // types alone: a row a site's own group type governs is left
                 // out, failing closed (hosted tenancy part 7).
-                let crosses_sites = builder_def.network_wide
-                    && crate::tenant_scope::current().is_some_and(|scope| scope.network_host);
-                if crosses_sites && !crate::group::skips_group_facts(viewer) {
+                if crosses_sites(&builder_def) && !crate::group::skips_group_facts(viewer) {
                     Some(crate::group::GroupPredicate::outside_site_types(predicate))
                 } else {
                     predicate
@@ -3095,8 +3543,43 @@ impl GatherService {
         // lead to another site's tag or item.
         let join_filter = crate::tenant_scope::current()
             .filter(|scope| !(builder_def.network_wide && scope.network_host));
+        // The fields of a joined item are decided by no pass over the rows, and
+        // which comments a listing chooses by a field tells what it holds.
+        // A plugin's own table joined to `item` too, whose rows no pass filters.
+        let every_site = crosses_sites(&builder_def);
+        let hidden_comment_fields = if reaches_comments(&builder_def) {
+            let nobody = UserContext::anonymous();
+            let viewer = context.viewer.as_ref().unwrap_or(&nobody);
+            self.hidden_comment_fields(viewer, every_site).await?
+        } else {
+            Default::default()
+        };
+        let comment_types = self.comment_type_fields(&builder_def, every_site).await?;
+        let item_link_fields = self
+            .item_link_fields(&builder_def, &comment_types, every_site)
+            .await?;
+        // While every field is hidden the comments' own choose rows for the gather's
+        // maker, but for one that is hidden by a limit too.
+        let mut unchosen = hidden_comment_fields.clone();
+        if closed && let Some(items) = self.item_access.get() {
+            for (name, fields) in &mut unchosen {
+                let limited = items.limited_from(viewer, name, fields, "view").await;
+                fields.retain(|f| !is_a_comments_own(f) || limited.contains(f));
+            }
+        }
+        let (searches, comments_read) = self.searches_of(&builder_def, viewer).await?;
         let mut builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec());
-        if let Some(scope) = tenant_filter {
+        // Outside a request a category's machine name means the main site's, so
+        // a list of categories or of tags is the main site's there.
+        let main_site = crate::tenant_scope::current().is_none()
+            && matches!(
+                builder.base_table(),
+                "category" | "category_tag" | "category_tag_rows"
+            )
+            && !builder.network_wide();
+        if main_site {
+            builder = builder.with_tenant(crate::models::tenant::DEFAULT_TENANT_ID);
+        } else if let Some(scope) = tenant_filter {
             builder = builder.with_tenant(scope.tenant);
         } else if let Some(scope) = join_filter {
             builder = builder.with_join_tenant(scope.tenant);
@@ -3107,6 +3590,10 @@ impl GatherService {
             .with_language(context.language.clone())
             .with_translated_parts(parts)
             .with_viewer(context.viewer.clone())
+            .with_hidden_comment_fields(hidden_comment_fields, unchosen)
+            .with_added_comment_fields(added_comment_fields(&comment_types))
+            .with_item_link_fields(item_link_fields)
+            .with_searches(searches, comments_read)
             .with_record_published(record_ctx.and_then(|c| c.published_column.clone()))
             .with_field_kinds(field_kinds)
             .with_served(served, type_gin)
@@ -3116,7 +3603,117 @@ impl GatherService {
                     .map(|items| items.access_field_declarations())
                     .unwrap_or_default(),
             );
+        let mut steered = builder.reads_a_profiles_fields();
+        let everywhere = tenant_filter.is_none();
+        // One that lists no profile asks nobody about them, unless it may list a
+        // translation of one: a plugin that fails about profiles would hide the fields of
+        // everything else on the page.
+        if let (Some(items), Some(_)) = (self.item_access.get(), &steered)
+            && !super::access::ListedKinds::of(builder.definition()).profiles
+            && !items.lists_translated_profiles(viewer, everywhere).await
+        {
+            steered = None;
+        }
+        let builder = match (self.item_access.get(), steered) {
+            (Some(items), Some(by)) => {
+                let (shown, refused, those) = match by {
+                    SteeredBy::Fields(names) => {
+                        let names: HashSet<String> = names.into_iter().collect();
+                        (
+                            items.shown_profile_fields(viewer).await,
+                            items.refused_profile_fields(viewer, Some(&names)).await,
+                            Withheld::Everybodys,
+                        )
+                    }
+                    SteeredBy::Anything => {
+                        let refused = items.refused_profile_fields(viewer, None).await;
+                        (None, refused, Withheld::Others)
+                    }
+                };
+                let withheld = match refused {
+                    None => Withheld::Everybodys,
+                    Some(refused) if refused.is_empty() => Withheld::Nobodys,
+                    Some(_) => those,
+                };
+                builder
+                    .with_shown_profile_fields(shown.unwrap_or_default())
+                    .with_profiles_withheld(withheld)
+            }
+            _ => builder,
+        };
         Ok((builder, tag_fields))
+    }
+
+    /// What the full text filters of `definition` ask for, by the text of each, and what
+    /// they may read of the comments for `viewer`: a listing of items finds one by the
+    /// words of its comments, as the site's search does. No statement without such a
+    /// filter.
+    ///
+    /// # Errors
+    ///
+    /// The comment fields of every site cannot be read.
+    async fn searches_of(
+        &self,
+        definition: &QueryDefinition,
+        viewer: &UserContext,
+    ) -> Result<(
+        HashMap<String, Vec<crate::search::entries::Asked>>,
+        crate::search::CommentsRead,
+    )> {
+        let mut searches = HashMap::new();
+        let mut comments = crate::search::CommentsRead::default();
+        if definition.base_table != "item" {
+            return Ok((searches, comments));
+        }
+        let every_site = crosses_sites(definition);
+        for filter in definition.all_filters() {
+            if filter.operator != FilterOperator::FullTextSearch || filter.table_alias.is_some() {
+                continue;
+            }
+            let value = filter.value.as_string().unwrap_or_default();
+            let Some(text) = super::full_text_query(&value) else {
+                continue;
+            };
+            if searches.contains_key(&text) {
+                continue;
+            }
+            if searches.is_empty()
+                && let Some(items) = self.item_access.get()
+            {
+                comments = items.comments_read(viewer, every_site).await;
+                // A listing over every site shows nobody else what the types of other
+                // sites add, and finds nothing by it.
+                if every_site
+                    && !viewer.is_network_admin()
+                    && let crate::search::CommentsRead::Without(hidden) = &mut comments
+                {
+                    for (name, fields) in
+                        added_comment_fields(&self.comment_types_of_every_site().await?)
+                    {
+                        hidden.entry(name).or_default().extend(fields);
+                    }
+                }
+            }
+            // All of them are asked for, so more than one search takes are asked for by
+            // several, each of which has to find the item.
+            let words: std::collections::BTreeSet<&str> =
+                super::full_text_words(&value).into_iter().collect();
+            let words: Vec<&str> = words.into_iter().collect();
+            let asked = words
+                .chunks(crate::search::MAX_WORDS)
+                .map(|words| {
+                    let pieces = words.iter().map(|w| (w.to_string(), false)).collect();
+                    let asked = crate::search::entries::Asked::new(text.clone(), vec![pieces]);
+                    if every_site {
+                        asked.of_every_site()
+                    } else {
+                        asked
+                    }
+                })
+                .collect();
+            searches.insert(text, asked);
+        }
+        Ok((searches, comments))
     }
 
     /// Item-access enforcement with the D-26 over-fetch/geometric-backfill loop.
@@ -3273,6 +3870,7 @@ impl GatherService {
             tx,
             items,
             viewer,
+            builder,
             &mut visible,
             is_star,
             field_map,
@@ -3451,6 +4049,7 @@ impl GatherService {
                 tx,
                 items,
                 viewer,
+                builder,
                 &mut visible,
                 is_star,
                 field_map,
@@ -3613,6 +4212,131 @@ impl GatherService {
         Ok(visible)
     }
 
+    /// The fields of each comment type that `viewer` may not see; a comment type
+    /// with none is not in it.
+    ///
+    /// Of a gather that lists the comments of every site (`every_site`,
+    /// [`crosses_sites`]) those are all the fields any site's comment types add,
+    /// for everyone but an administrator of the network: the types this request
+    /// reads are the main site's, which say nothing of another site's own. What
+    /// those types decide of the fields every comment has holds too: a limit on
+    /// the text from a release that offered one, and a plugin's answer.
+    ///
+    /// # Errors
+    ///
+    /// When a comment type cannot be read: what it hides is not known then, and
+    /// no row is told.
+    async fn hidden_comment_fields(
+        &self,
+        viewer: &UserContext,
+        every_site: bool,
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+        let mut hidden = std::collections::BTreeMap::<String, Vec<String>>::new();
+        if every_site {
+            if viewer.is_network_admin() {
+                return Ok(hidden);
+            }
+            hidden = added_comment_fields(&self.comment_types_of_every_site().await?);
+            hidden.retain(|_, fields| !fields.is_empty());
+        }
+        let (Some(items), Some(types)) = (self.item_access.get(), self.content_types.get()) else {
+            return Ok(hidden);
+        };
+        for comment_type in types.comment_types().await? {
+            let names: Vec<String> = comment_type
+                .fields
+                .into_iter()
+                .map(|f| f.field_name)
+                .filter(|name| !every_site || is_a_comments_own(name))
+                .collect();
+            let of_type: Vec<String> = items
+                .field_access_decisions(viewer, &comment_type.machine_name, &names, "view")
+                .await
+                .into_iter()
+                .filter(|(_, seen)| !seen)
+                .map(|(name, _)| name)
+                .collect();
+            if !of_type.is_empty() {
+                let hidden = hidden.entry(comment_type.machine_name).or_default();
+                hidden.extend(of_type);
+            }
+        }
+        Ok(hidden)
+    }
+
+    /// The comment types `definition` may read a field of, with their fields: those this
+    /// request reads, or every site's (`every_site`), where one name may be the type of
+    /// several. None when it reaches no comment.
+    ///
+    /// # Errors
+    ///
+    /// When a comment type cannot be read.
+    pub(super) async fn comment_type_fields(
+        &self,
+        definition: &QueryDefinition,
+        every_site: bool,
+    ) -> Result<CommentTypes> {
+        if !reaches_comments(definition) {
+            return Ok(Vec::new());
+        }
+        if every_site {
+            return self.comment_types_of_every_site().await;
+        }
+        let Some(types) = self.content_types.get() else {
+            return Ok(Vec::new());
+        };
+        let types = types.comment_types().await?.into_iter();
+        Ok(types.map(|t| (t.machine_name, t.fields)).collect())
+    }
+
+    /// Every site's comment types, with their fields.
+    async fn comment_types_of_every_site(&self) -> Result<CommentTypes> {
+        use crate::content::type_registry::definitions_of;
+        let kind = crate::content::kind::COMMENT_KIND;
+        let types = crate::models::ItemType::types_of_every_site(&self.pool, kind).await?;
+        let types = types.into_iter();
+        Ok(types
+            .map(|(_, name, settings)| (name, definitions_of(&settings)))
+            .collect())
+    }
+
+    /// The `Link` fields of the comments of `comment_types`, and of the profiles
+    /// `definition` lists or whose translations it may: of this request's type, or of
+    /// every site's (`every_site`).
+    ///
+    /// # Errors
+    ///
+    /// When the type of a profile cannot be read: which of its fields are links is not
+    /// known then, and no row is told.
+    pub(super) async fn item_link_fields(
+        &self,
+        definition: &QueryDefinition,
+        comment_types: &CommentTypes,
+        every_site: bool,
+    ) -> Result<ItemLinkFields> {
+        use crate::content::kind::{PROFILE_KIND, PROFILE_TYPE};
+        let mut links = ItemLinkFields::default();
+        for (name, fields) in comment_types {
+            links.of_comments(name, fields);
+        }
+        let may = MayHold::base_of(definition);
+        if !(may.profiles || may.translations) {
+            return Ok(links);
+        }
+        if every_site {
+            let types = crate::models::ItemType::types_of_every_site(&self.pool, PROFILE_KIND);
+            for (owner, _, settings) in types.await? {
+                let fields = crate::content::type_registry::definitions_of(&settings);
+                links.of_profiles(owner, &fields);
+            }
+        } else if let Some(types) = self.content_types.get()
+            && let Some(profile) = types.get_or_load(PROFILE_TYPE).await?
+        {
+            links.of_profiles(None, &profile.fields);
+        }
+        Ok(links)
+    }
+
     /// Tier-2 field-level filtering over the visible page (Story 3.4 AC-2).
     ///
     /// The group facts of the page are read once and the tap is dispatched
@@ -3626,12 +4350,17 @@ impl GatherService {
     /// originally-requested output keys minus denied dynamic fields. A
     /// projection of the whole `fields` column is filtered like `item.*`: its
     /// nested object loses the denied keys.
+    ///
+    /// Of a comment in a listing of every site no field but its own is shown to
+    /// anyone but an administrator of the network
+    /// ([`Self::hidden_comment_fields`]).
     #[allow(clippy::too_many_arguments)] // Threaded query state; a struct would only obscure it.
     async fn apply_field_filtering(
         &self,
         db: &mut sqlx::PgConnection,
         items: &ItemService,
         viewer: &UserContext,
+        builder: &GatherQueryBuilder,
         page: &mut access::ItemRows,
         is_star: bool,
         field_map: &[(String, String)],
@@ -3654,10 +4383,57 @@ impl GatherService {
             })
             .collect();
 
+        let rows = page
+            .items
+            .iter()
+            .map(|item| (item.id, item.item_type.as_str(), item.author_id));
+        let every_site = builder.definition().network_wide;
+        let profiles = ItemService::profile_rows(&mut *db, rows, viewer, every_site).await;
+        for item in &mut page.items {
+            item.of_profile = profiles.is_translated(item.id);
+        }
         // A `false` decision means "drop this field".
-        let decisions = items
-            .field_access_decisions_page_on(db, viewer, &asked, "view")
+        let mut decisions = items
+            .field_access_decisions_page_on(&mut *db, viewer, &asked, "view", &profiles)
             .await;
+        if crosses_sites(builder.definition()) {
+            // An administrator of the network is shown the fields the site's own
+            // type of the name may have, which the types of this request do not.
+            // The builder has them: they are not read again, which would take a
+            // second connection while this one is held.
+            let sees_all = viewer.is_network_admin();
+            let comments = page
+                .items
+                .iter()
+                .map(|i| i.kind == crate::content::kind::COMMENT_CODE);
+            for ((decided, (_, item_type, names)), comment) in
+                decisions.iter_mut().zip(&asked).zip(comments)
+            {
+                for name in names.iter().filter(|n| comment && !is_a_comments_own(n)) {
+                    let shown = sees_all && builder.a_comment_type_adds(item_type, name);
+                    decided.insert(name.clone(), shown);
+                }
+            }
+            // The same of profiles and their translations, by the site each is of.
+            for (decided, (id, _, names)) in decisions.iter_mut().zip(&asked) {
+                if let Some(site) = profiles.site_of(*id) {
+                    let shown = |name: &String| (name.clone(), builder.a_profile_has(site, name));
+                    decided.extend(names.iter().map(shown));
+                }
+            }
+        }
+
+        // The search vector is the words of every field in one column, which no
+        // decision about one of them can take apart. A comment's is never given: it is
+        // the site's search that reads it.
+        let hides = items.fields_may_be_hidden(viewer);
+        for (row, item) in page.rows.iter_mut().zip(&page.items) {
+            if (hides || item.kind == crate::content::kind::COMMENT_CODE)
+                && let Some(row) = row.as_object_mut()
+            {
+                row.remove("search_vector");
+            }
+        }
 
         for (row, decisions) in page.rows.iter_mut().zip(&decisions) {
             access::filter_row_fields(
@@ -4292,6 +5068,78 @@ impl GatherService {
         Ok(definition)
     }
 
+    /// Take out of `definition` what would let its reader steer by a field of an
+    /// item or record: an exposed filter, a sort, and an include matched on one.
+    /// Rows would otherwise tell its values by which are listed and in what
+    /// order. Used while every field is hidden from the reader
+    /// ([`crate::plugin::field_guards`]); a field a plugin denies is judged by
+    /// its own decision later.
+    ///
+    /// `true` when a filter compares a field with an address argument the reader
+    /// gave, or with a field of the item on the page: nothing may be listed,
+    /// as when there is no such item.
+    fn drop_field_steering(
+        &self,
+        definition: &mut QueryDefinition,
+        context: &QueryContext,
+    ) -> bool {
+        let record = definition
+            .record_type
+            .as_deref()
+            .and_then(|name| self.record_types.get()?.get(name).cloned());
+        let of_field = |field: &str| {
+            field == "fields"
+                || field.starts_with("fields.")
+                || field == "search_vector"
+                || field == super::field_sql::COPY_COLUMN
+                || record
+                    .as_ref()
+                    .is_some_and(|record| record.logical_field(field).is_some())
+        };
+        let reads = |filter: &QueryFilter| {
+            of_field(&filter.field)
+                || matches!(
+                    filter.operator,
+                    FilterOperator::HasTag
+                        | FilterOperator::HasAnyTag
+                        | FilterOperator::HasAllTags
+                        | FilterOperator::HasTagOrDescendants
+                        | FilterOperator::FullTextSearch
+                        | FilterOperator::SemanticSimilarity
+                        | FilterOperator::Ranked(_)
+                        | FilterOperator::Custom(_)
+                )
+        };
+        let given = |filter: &QueryFilter| match &filter.value {
+            FilterValue::Contextual(ContextualValue::UrlArg(name)) => {
+                reads(filter)
+                    && context
+                        .url_args
+                        .get(name)
+                        .is_some_and(|value| !value.trim().is_empty())
+            }
+            FilterValue::Contextual(ContextualValue::CurrentItemField(_)) => true,
+            _ => false,
+        };
+        if definition
+            .filters_and_conditions_mut()
+            .into_iter()
+            .any(|filter| given(filter))
+        {
+            return true;
+        }
+        let steers = |filter: &QueryFilter| filter.exposed && reads(filter);
+        definition.filters.retain(|filter| !steers(filter));
+        for group in &mut definition.filter_groups {
+            group.retain(&|filter| !steers(filter));
+        }
+        definition.sorts.retain(|sort| !of_field(&sort.field));
+        definition.includes.retain(|_, include| {
+            !of_field(&include.parent_field) && !include.child_field.starts_with("fields.")
+        });
+        false
+    }
+
     /// Resolve contextual values in filters, replacing `ContextualValue` variants
     /// with concrete `FilterValue`s based on the runtime context.
     ///
@@ -4382,11 +5230,20 @@ impl GatherService {
 
     /// Execute batched include sub-queries and distribute results into parent items.
     ///
+    /// The parents are the rows a gather gave, the item of each (none for rows that
+    /// are no items) and the builder it was read with, which says what of a row reads
+    /// as empty ([`GatherQueryBuilder::row_reads_empty`]). The rows of an include are
+    /// chosen by its child field in a statement, which has that rule.
+    ///
     /// `depth` tracks recursion level; includes within includes are supported up to
     /// `MAX_INCLUDE_DEPTH` levels. Child contextual values are resolved per-include.
     fn execute_includes<'a>(
         &'a self,
-        parent_items: &'a mut [serde_json::Value],
+        (parent_items, row_items, builder): (
+            &'a mut [serde_json::Value],
+            &'a [access::RowItem],
+            &'a GatherQueryBuilder,
+        ),
         includes: &'a HashMap<String, super::types::IncludeDefinition>,
         stage_ids: &'a [Uuid],
         context: &'a QueryContext,
@@ -4404,11 +5261,27 @@ impl GatherService {
 
             for (include_name, include_def) in includes {
                 // 1. Collect and deduplicate parent binding values
-                let mut seen = HashSet::new();
-                let parent_values: Vec<String> = parent_items
+                let path = include_def.parent_field.as_str();
+                let parents: Vec<Option<String>> = parent_items
                     .iter()
-                    .filter_map(|item| extract_field_value(item, &include_def.parent_field))
-                    .filter(|v| seen.insert(v.clone()))
+                    .enumerate()
+                    .map(|(at, row)| {
+                        let empty = row_items
+                            .get(at)
+                            .is_some_and(|item| builder.row_reads_empty(row, item, path));
+                        if empty {
+                            None
+                        } else {
+                            extract_field_value(row, path)
+                        }
+                    })
+                    .collect();
+                let mut seen = HashSet::new();
+                let parent_values: Vec<String> = parents
+                    .iter()
+                    .flatten()
+                    .filter(|v| seen.insert((*v).clone()))
+                    .cloned()
                     .collect();
 
                 if parent_values.is_empty() {
@@ -4470,13 +5343,6 @@ impl GatherService {
                     continue;
                 }
 
-                // Split child includes before executing (they recurse separately)
-                let child_includes = child_def.includes.clone();
-                let child_def_for_query = QueryDefinition {
-                    includes: HashMap::new(),
-                    ..child_def
-                };
-
                 // Default limit for child queries; warn if results may be truncated
                 let default_child_limit: u32 = 1000;
                 let child_display = include_def.display.clone().unwrap_or(QueryDisplay {
@@ -4484,15 +5350,19 @@ impl GatherService {
                     ..Default::default()
                 });
 
-                // 3. Execute child query (single batched query)
+                // 3. Execute child query (single batched query), and its own includes
                 let child_result = self
-                    .execute_definition_with_stages(
-                        &child_def_for_query,
+                    .run_definition(
+                        &child_def,
                         &child_display,
                         1,
                         HashMap::new(),
                         stage_ids,
                         context,
+                        &RunScope {
+                            depth: depth + 1,
+                            ..RunScope::SITE
+                        },
                     )
                     .await
                     .context(format!("failed to execute include '{include_name}'"))?;
@@ -4507,23 +5377,9 @@ impl GatherService {
                 }
 
                 // 4. Distribute child results into parent items
-                let mut child_items: Vec<serde_json::Value> = child_result.items;
+                let child_items: Vec<serde_json::Value> = child_result.items;
 
-                // Recursively execute nested includes on child items
-                if !child_includes.is_empty() {
-                    self.execute_includes(
-                        &mut child_items,
-                        &child_includes,
-                        stage_ids,
-                        context,
-                        depth + 1,
-                    )
-                    .await?;
-                }
-
-                for item in parent_items.iter_mut() {
-                    let parent_val = extract_field_value(item, &include_def.parent_field);
-
+                for (item, parent_val) in parent_items.iter_mut().zip(parents) {
                     let matching: Vec<&serde_json::Value> = child_items
                         .iter()
                         .filter(|child| {
@@ -4555,7 +5411,10 @@ impl GatherService {
         })
     }
 
-    /// Clone a query with a new ID.
+    /// Clone a query with a new ID. The clone has none of the source's addresses
+    /// (its canonical URL, its routes and its feeds), which the source keeps: a
+    /// site's own gather is served before a shipped one, so a clone that had them
+    /// would take the page. It answers at `/gather/{new_id}`.
     pub async fn clone_query(&self, source_id: &str, new_id: &str) -> Result<GatherQuery> {
         let source = self
             .get_query(source_id)
@@ -4567,7 +5426,12 @@ impl GatherService {
             label: format!("{} (copy)", source.label),
             description: source.description.clone(),
             definition: source.definition.clone(),
-            display: source.display.clone(),
+            display: QueryDisplay {
+                canonical_url: None,
+                routes: Vec::new(),
+                feed: None,
+                ..source.display.clone()
+            },
             plugin: crate::plugin::names::ADMIN.to_string(),
             created: 0, // will be set by register_query
             changed: 0,
@@ -4577,52 +5441,112 @@ impl GatherService {
         Ok(cloned)
     }
 
-    /// Delete a query.
+    /// Delete the request's site's own gather `query_id`: whether it had one. Where
+    /// it was a copy of a catalogue gather, the site is served that again
+    /// ([`Self::restore_query`] also settles the addresses). A catalogue gather the
+    /// site has not changed is not its to delete.
     pub async fn delete_query(&self, query_id: &str) -> Result<bool> {
         // Held from the write to the cache update; see `writes`.
         let _write = self.writes.lock().await;
-        // Another site's own gather is not this host's to delete (hosted
-        // tenancy part 5): the same rule as `register_query`'s update.
-        let result = sqlx::query(
-            "DELETE FROM gather_query WHERE query_id = $1 \
-             AND ($3 OR tenant_id = $2::uuid OR (tenant_id IS NULL AND $2::uuid IS NULL))",
-        )
-        .bind(query_id)
-        .bind(crate::tenant_scope::job_tenant())
-        .bind(crate::tenant_scope::current().is_none())
-        .execute(&self.pool)
-        .await
-        .context("failed to delete query")?;
-        if result.rows_affected() == 0
-            && (!self.owner_admits(query_id) || crate::tenant_scope::site_host_tenant().is_some())
-        {
+        let site = crate::tenant_scope::write_tenant();
+        if !store::delete_own(&self.pool, site, query_id).await? {
             return Ok(false);
         }
-
-        self.queries.invalidate(query_id);
-        self.owners.write().remove(query_id);
-        self.changed();
-        bump(CacheKind::Gather);
-        crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
-
-        Ok(result.rows_affected() > 0)
+        self.registry.write().remove_own(site, query_id);
+        self.site_changed(site);
+        Ok(true)
     }
 
-    /// Register core default gather queries.
+    /// Put the request's site's copy of the catalogue gather `query_id` back as
+    /// shipped: the copy goes, and the redirect from `/gather/{id}` to the
+    /// copy's own address with it. What is served now; `None` when there is
+    /// nothing to put back.
+    ///
+    /// # Errors
+    ///
+    /// When a statement fails, or a gather of the site has an address of the
+    /// shipped one ([`AddressTaken`]).
+    pub async fn restore_query(&self, query_id: &str) -> Result<Option<GatherQuery>> {
+        let site = crate::tenant_scope::write_tenant();
+        let Some((own, shipped)) = self.copy_and_shipped(query_id) else {
+            return Ok(None);
+        };
+        if let Some(taken) = self.address_taken(site, &shipped) {
+            return Err(taken.into());
+        }
+        if !self.delete_query(query_id).await? {
+            return Ok(None);
+        }
+        if own.display.canonical_url != shipped.display.canonical_url
+            && let Some(address) = &own.display.canonical_url
+        {
+            // The one this service added. Without the redirects plugin there is
+            // no table, and nothing to take away.
+            let gone = sqlx::query(
+                "DELETE FROM redirect WHERE source = $1 AND destination = $2 \
+                   AND language = 'en' AND tenant_id = $3",
+            )
+            .bind(format!("/gather/{query_id}"))
+            .bind(address)
+            .bind(site)
+            .execute(&self.pool)
+            .await;
+            match gone {
+                Ok(_) => bump(CacheKind::Redirects),
+                Err(e) => tracing::debug!(error = %e, query_id, "no redirect taken away"),
+            }
+        }
+        Ok(Some(shipped))
+    }
+
+    /// The request's site's copy of the catalogue gather `query_id`, and that
+    /// gather; `None` when the site has not changed it.
+    pub fn copy_and_shipped(&self, query_id: &str) -> Option<(GatherQuery, GatherQuery)> {
+        let registry = self.registry.read();
+        let own = registry.own(crate::tenant_scope::write_tenant(), query_id)?;
+        Some((own.query.clone(), registry.shipped(query_id)?.clone()))
+    }
+
+    /// The address of `query` that another gather `site` is served has, if any.
+    pub fn address_taken(&self, site: Uuid, query: &GatherQuery) -> Option<AddressTaken> {
+        let registry = self.registry.read();
+        registry
+            .of(site)
+            .filter(|other| other.query_id != query.query_id)
+            .find_map(|other| AddressTaken::between(query, other))
+    }
+
+    /// Store the kernel's stock gathers in the catalogue.
     ///
     /// These provide standard queries that can replace hardcoded SQL
     /// throughout the admin interface and front-end.
     pub async fn register_default_views(&self) -> Result<()> {
         for query in Self::default_views() {
-            let query_id = query.query_id.clone();
-            // Only register if not already in the database (don't overwrite customizations)
-            if self.get_query(&query_id).is_none() {
-                self.register_query(query)
-                    .await
-                    .context(format!("failed to register default view '{query_id}'"))?;
+            // One that is there stays as it is: the first start of an upgrade
+            // has yet to ask whether somebody changed it.
+            if self.shipped_query(&query.query_id).is_none() {
+                self.ship_query(query).await?;
             }
         }
+        Ok(())
+    }
 
+    /// Store `query` in the catalogue, as a plugin's migration does, and serve it
+    /// here at once.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be stored.
+    pub async fn ship_query(&self, mut query: GatherQuery) -> Result<()> {
+        let _write = self.writes.lock().await;
+        store::ship(&self.pool, &query).await?;
+        if let Some(stored) = store::find_shipped(&self.pool, &query.query_id).await? {
+            query = stored;
+        }
+        self.registry.write().put_shipped(query);
+        self.changed();
+        bump(CacheKind::Gather);
+        crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
         Ok(())
     }
 
@@ -4908,13 +5832,10 @@ impl GatherService {
         ]
     }
 
-    /// Why `display`'s feed cannot be saved as gather `query_id`, owned by
-    /// `owner` (`None` for shared): each feed path whose RSS path, or derived
-    /// Atom path, another gather's feed already declares or derives, against
-    /// only the gathers of `audiences` it is served beside
-    /// ([`super::GatherAudiences::beside`], the split the live routes are
-    /// built from). In `host` mode two sites may each declare one feed path,
-    /// and a shared gather's path is held on every site.
+    /// Why `display`'s feed cannot be saved as gather `query_id`: each feed path
+    /// whose RSS path, or derived Atom path, the feed of another gather of
+    /// `beside` already declares or derives. `beside` is what one site is served
+    /// ([`super::GatherAudiences::of`]): two sites may each declare one feed path.
     ///
     /// The one check the admin form and `trovato config import` both run before
     /// a gather is written, so a second feed on a taken path is refused when it
@@ -4925,33 +5846,15 @@ impl GatherService {
     pub fn feed_path_refusals<'a>(
         query_id: &str,
         display: &QueryDisplay,
-        owner: Option<Uuid>,
-        audiences: &'a super::GatherAudiences,
-        host_mode: bool,
-    ) -> Vec<FeedPathRefusal<'a>> {
+        beside: impl IntoIterator<Item = &'a GatherQuery>,
+    ) -> Vec<String> {
         if display.feed.is_none() {
             return Vec::new();
         }
-        let beside = audiences.beside(owner, host_mode);
-        let owners: HashMap<&str, Option<Uuid>> = beside
+        crate::routes::feed::feed_path_collisions(query_id, display, beside)
             .iter()
-            .map(|(query, theirs)| (query.query_id.as_str(), *theirs))
-            .collect();
-        crate::routes::feed::feed_path_collisions(
-            query_id,
-            display,
-            beside.iter().map(|(query, _)| *query),
-        )
-        .into_iter()
-        .map(|collision| FeedPathRefusal {
-            other_owner: owners
-                .get(collision.other.query_id.as_str())
-                .copied()
-                .flatten(),
-            owner,
-            collision,
-        })
-        .collect()
+            .map(crate::routes::feed::FeedPathCollision::message)
+            .collect()
     }
 
     /// Validate a query definition for safety and correctness.
@@ -5712,6 +6615,36 @@ fn route_pattern_matches(pattern: &str, path: &str) -> bool {
         })
 }
 
+/// Whether `definition` lists the rows of every site: a network wide one, on the
+/// network's own host.
+fn crosses_sites(definition: &QueryDefinition) -> bool {
+    definition.network_wide
+        && crate::tenant_scope::current().is_some_and(|scope| scope.network_host)
+}
+
+/// Whether `field` is one every comment has, and no comment type adds.
+fn is_a_comments_own(field: &str) -> bool {
+    crate::content::comment_fields::OWN.contains(&field)
+}
+
+/// Whether `definition` lists comment items, beside others or not.
+fn lists_comments(definition: &QueryDefinition) -> bool {
+    definition.base_table == "item"
+        && definition
+            .kinds
+            .iter()
+            .any(|k| k == crate::content::kind::COMMENT_KIND)
+}
+
+/// Whether `definition` lists comments or may join them.
+fn reaches_comments(definition: &QueryDefinition) -> bool {
+    lists_comments(definition)
+        || definition
+            .relationships
+            .iter()
+            .any(|rel| rel.target_table.eq_ignore_ascii_case("item"))
+}
+
 /// Whether `table` is on the gather denylist.
 pub(crate) fn is_denied_gather_table(table: &str) -> bool {
     GATHER_DENIED_TABLES.contains(&table)
@@ -6088,18 +7021,56 @@ fn json_value_to_string(v: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// Names of fields by the comment type that has them.
+type CommentFieldNames = std::collections::BTreeMap<String, Vec<String>>;
+
+/// Comment types by name, each with its fields; of several sites a name may come twice.
+type CommentTypes = Vec<(String, Vec<trovato_sdk::types::FieldDefinition>)>;
+
+/// The fields `types` add to those every comment has, by the type's name.
+fn added_comment_fields(types: &CommentTypes) -> CommentFieldNames {
+    let mut added = CommentFieldNames::new();
+    for (name, fields) in types {
+        let names = fields.iter().map(|f| f.field_name.clone());
+        let names = names.filter(|f| !is_a_comments_own(f));
+        added.entry(name.clone()).or_default().extend(names);
+    }
+    added
+}
+
 /// Whether anything in `row` may be a link to an item: a value of its `fields`,
 /// or a column on its own ([`link_column`]).
 fn holds_item_link(row: &serde_json::Value) -> bool {
-    let names_item = |value: &serde_json::Value| value.get("target_item").is_some();
     let whole = row.get("fields").and_then(serde_json::Value::as_object);
-    whole.is_some_and(|fields| {
-        fields.values().any(|value| {
-            names_item(value) || value.as_array().is_some_and(|v| v.iter().any(names_item))
+    whole.is_some_and(|fields| fields.values().any(super::item_links::names_an_item))
+        || row
+            .as_object()
+            .is_some_and(|columns| columns.values().any(|value| link_column(value).is_some()))
+}
+
+/// The columns of a comment's or a profile's `row` that hold a link to an item, by their
+/// name in the row, each read back from the text a column gives it as: of those
+/// `field_map` ([`access::field_projection_map`]) says a field is in, without the ones
+/// that `fields`, the type's, say are no `Link`.
+fn link_columns(
+    row: &serde_json::Value,
+    field_map: &[(String, String)],
+    fields: &[trovato_sdk::types::FieldDefinition],
+) -> Vec<(String, serde_json::Value)> {
+    let is_link = |name: &str| {
+        let field = fields.iter().find(|f| f.field_name == name);
+        field.is_none_or(|f| matches!(f.field_type, trovato_sdk::types::FieldType::Link))
+    };
+    field_map
+        .iter()
+        .filter(|(_, field)| is_link(field))
+        .filter_map(|(key, _)| {
+            let text = row.get(key)?.as_str()?;
+            let holds = text.contains("\"target_item\"");
+            let value = holds.then(|| serde_json::from_str(text))?.ok()?;
+            Some((key.clone(), value))
         })
-    }) || row
-        .as_object()
-        .is_some_and(|columns| columns.values().any(|value| link_column(value).is_some()))
+        .collect()
 }
 
 /// The item a column of a row names that is one `Link` value on its own, the
@@ -6133,6 +7104,49 @@ fn shows_author(row: &serde_json::Value) -> bool {
 /// Each File or Media field of a row that names something: its name, whether it
 /// is a Media field, and the files or the media items it names.
 type NamedFiles = Vec<(String, bool, Vec<Uuid>)>;
+
+/// The rows of `rows` that parse; the first that does not is kept in `failed`.
+fn parsed<T>(rows: impl Iterator<Item = Result<T>>, failed: &mut Result<()>) -> Vec<T> {
+    rows.filter_map(|row| match row {
+        Ok(row) => Some(row),
+        Err(e) => {
+            if failed.is_ok() {
+                *failed = Err(e);
+            } else {
+                tracing::error!(error = format!("{e:#}"), "a stored gather is not served");
+            }
+            None
+        }
+    })
+    .collect()
+}
+
+/// An address a gather asks for that another gather of the site has.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{path} is an address of the gather '{other}'. Give that one another address first.")]
+pub struct AddressTaken {
+    /// The address, as the gather that asks writes it.
+    pub path: String,
+    /// The gather that has it.
+    pub other: String,
+}
+
+impl AddressTaken {
+    /// The first address of `query` that `other` asks for too.
+    pub fn between(query: &GatherQuery, other: &GatherQuery) -> Option<Self> {
+        let theirs: HashSet<String> = crate::routes::live::claimed_paths(other)
+            .iter()
+            .map(|path| crate::routes::live::shape_of(path))
+            .collect();
+        crate::routes::live::claimed_paths(query)
+            .into_iter()
+            .find(|path| theirs.contains(&crate::routes::live::shape_of(path)))
+            .map(|path| Self {
+                path,
+                other: other.query_id.clone(),
+            })
+    }
+}
 
 /// Whether `query` is served on the current request's host: everywhere,
 /// except a network wide gather on a site's own host in `host` mode (see

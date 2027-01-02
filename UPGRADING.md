@@ -71,8 +71,8 @@ hand, at the place in the tree you meant, if you want it.
 
 **What to do:** stop every server of the site, back up the database, and start
 the new version, which migrates before it serves. 100,000 tags, with 99,000
-links to their parents, took two minutes on an eight core workstation (four
-seconds to prepare, a minute and a half to move, twenty seconds to check). Tags
+links to their parents, took two minutes on an eight core machine (five seconds
+to prepare, a minute and forty seconds to move, fifteen seconds to check). Tags
 move 10,000 at a time, then their links 10,000 at a time, and an upgrade that is
 interrupted goes on where it stopped when you start it again. Leave free disk
 space of about ten times the size of the `category_tag` table, for the items,
@@ -923,14 +923,45 @@ release does not start until the rest have run. No content is lost, but the site
 is down until you have renamed the type.
 
 ```sql
-SELECT 'network' AS owner, type, label FROM item_type WHERE type = 'translation'
+SELECT 'network' AS owner, i.type, i.label FROM item_type i
+WHERE i.type = 'translation' AND COALESCE(to_jsonb(i) ->> 'kind', 'content') = 'content'
 UNION ALL
 SELECT t.machine_name, s.type, s.label FROM site_item_type s
-JOIN tenant t ON t.id = s.tenant_id WHERE s.type = 'translation';
+JOIN tenant t ON t.id = s.tenant_id
+WHERE s.type = 'translation' AND COALESCE(to_jsonb(s) ->> 'kind', 'content') = 'content'
+UNION ALL
+SELECT COALESCE(t.machine_name, 'network'), g.machine_name, 'group type: ' || g.label
+FROM group_type g LEFT JOIN tenant t ON t.id = g.tenant_id
+WHERE g.machine_name = 'translation'
+   OR g.config -> 'content_types' @> '[{"item_type": "translation"}]'
+UNION ALL
+SELECT DISTINCT t.machine_name, i.type, 'groups with no group type'
+FROM item i JOIN tenant t ON t.id = i.tenant_id
+WHERE EXISTS (SELECT 1 FROM group_relationship r WHERE r.group_id = i.id)
+  AND NOT EXISTS (SELECT 1 FROM group_type g WHERE g.machine_name = i.type
+                  AND (g.tenant_id IS NULL OR g.tenant_id = i.tenant_id))
+UNION ALL
+SELECT DISTINCT t.machine_name, i.type, 'items not listed by the group type: ' || g.machine_name
+FROM group_relationship r JOIN item i ON i.id = r.target_id JOIN tenant t ON t.id = i.tenant_id
+JOIN item o ON o.id = r.group_id
+JOIN group_type g ON g.machine_name = o.type AND (g.tenant_id IS NULL OR g.tenant_id = o.tenant_id)
+WHERE r.kind = 'content' AND NOT COALESCE(g.config -> 'content_types', '[]')
+      @> jsonb_build_array(jsonb_build_object('item_type', i.type));
 ```
 
 When this prints nothing, you have nothing to do. Otherwise rename the type, as
-below, before you upgrade.
+below, before you upgrade. A group type and the item type of its groups have one
+name, and one run of the script renames both. A group type with another name is
+printed when its groups hold items of the type, and the same run changes its list.
+
+**If you renamed such a type with a copy of the script from before it knew of group
+types**, and the query prints a group type and no item type, the groups of that name,
+or the renamed items in groups that list the old one, follow no group's rules now, so
+what is private is open to everybody with `access content`. Run the script of this
+release with the same names, also after the upgrade: it puts the group types right and
+leaves the rest alone. Where a group type of the network was for several sites, read
+this **first**, also when the query prints an item type:
+[Types renamed to several names](#types-renamed-to-several-names).
 
 **What changed:** the kernel adds the item kind and the item type `translation`,
 where the words of an item in another language will be kept. No translation has
@@ -950,12 +981,18 @@ their translations and their addresses are kept.
 1. Back up the database. Where the site has many items of the type, choose a quiet
    hour: each of them is written once, and searched anew.
 2. Take [`scripts/upgrade/rename-translation-type.sql`](scripts/upgrade/rename-translation-type.sql)
-   from the new release, put the new name and the site in its two `SET LOCAL`
+   from the new release, put the new name and the site in its `SET LOCAL`
    lines, and run it, once for each line the query above printed:
    `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f rename-translation-type.sql`. It is
    one transaction, and also renames what else holds the type's name: its unique
    values, search weights, lenses, permissions, the fields that refer to it,
-   gathers, tiles, group types, address patterns and document ingest mappings.
+   gathers, tiles, the group type of the name, the group types that hold it,
+   address patterns and document ingest mappings. Two sites may give their types one
+   new name: search weights, lenses and ingest mappings are kept once for all sites,
+   and stay as the first run wrote them. Where a group type of the network governs
+   groups of the old name on another site too, or would govern those of a type with
+   the new name there, or was for types that have several new names already, or the new
+   name is taken by a group type, it stops, says so and changes nothing.
 3. Run `trovato cache clear`, when the site is running.
 4. Ask what still names the type, and correct it by hand: a listing that filters on
    it, a block on a page, a change waiting in a stage. A line may also be the same
@@ -966,7 +1003,8 @@ SELECT 'gather ' || query_id AS what FROM gather_query
     WHERE definition::text || display::text LIKE '%"translation"%'
 UNION ALL SELECT 'tile ' || machine_name FROM tile
     WHERE config::text || visibility::text LIKE '%"translation"%'
-UNION ALL SELECT 'group type ' || machine_name FROM group_type WHERE config::text LIKE '%"translation"%'
+UNION ALL SELECT 'group type ' || machine_name FROM group_type
+    WHERE machine_name = 'translation' OR config::text LIKE '%"translation"%'
 UNION ALL SELECT 'setting ' || key FROM site_config WHERE value::text LIKE '%"translation"%'
 UNION ALL SELECT 'item type ' || type FROM item_type WHERE settings::text LIKE '%"translation"%'
 UNION ALL SELECT 'item type ' || type FROM site_item_type WHERE settings::text LIKE '%"translation"%'
@@ -1017,6 +1055,35 @@ replacement is ready.
 wants still answers the same, but no longer uses the indexes that serve listings
 (by date, title, fields, search text or author), because those leave translations
 out. Say `kind = 0`, which is content, as in `WHERE type = 'blog' AND kind = 0`.
+
+### Types renamed to several names
+
+The script of an earlier build of this release renamed a type `translation` and left the
+group types behind. Where one group type of the network was for the types of several
+sites, do this before you run any script again, **also when a site still has its type
+`translation`**:
+
+1. Write down the new name on each site where the script was run. The query of this
+   entry, under "Check before you upgrade", does not print a site whose groups are
+   empty, so look at every one.
+2. One name is left for step 3: that of a site that still has a type `translation`, or
+   else any for which no site has a group type of its own. For **every other name**, take
+   [`scripts/upgrade/copy-group-type.sql`](scripts/upgrade/copy-group-type.sql) from the
+   new release, put the name in its second `SET LOCAL` line, and run it:
+   `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f copy-group-type.sql`. The type gets a copy
+   of the group type `translation`, and its place on every list that has `translation`.
+   It says on which sites. A site that always had a type of that name is one of them.
+3. Run the rename script for the name that is left, with its site, or with none where
+   several sites have that name or still have a type `translation`: those get one name.
+   Where a group type of a site's own is still printed, run it for that site too. If no
+   name could be left, because a site has a group type of its own for each, leave out
+   the rename for the network: its group type `translation` stays, is printed, and
+   governs nothing.
+4. Run `trovato cache clear`, when the site is running, and that query again. A
+   group or an item that it still prints follows no group's rules.
+
+If you find another name after that, run the copy script for it with the name of step 3
+in its first `SET LOCAL` line, and clear the cache again.
 
 ## The development database role is not a superuser
 

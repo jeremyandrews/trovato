@@ -3,13 +3,15 @@
 //! The domain has not moved onto the invoker as a whole yet (the domain order
 //! is in `docs/design/tools-coverage.md`). Its tools land here one action at a
 //! time, as each new admin write needs one, so the domain's move later finds
-//! them in one place. Today there are two:
+//! them in one place. Today there are three:
 //!
 //! * `field_access_set`: who may see and who may change each field of a
 //!   content type, the save of the Field access tab
 //!   (`routes::admin_field_access`, B531).
 //! * `content_type_restore`: a type a site changed, put back as the kernel or
 //!   its plugin ships it (`routes::admin_content_type`, BG57 part S5).
+//! * `search_weights_restore`: the search weights a site set for a type, given up
+//!   for the shipped ones (`routes::admin_content_type`, BG57 part S11).
 //!
 //! This file is also the worked example of "Adding an admin write" in
 //! `docs/design/tools-coverage.md`: the tool holds the rules and the write,
@@ -27,8 +29,11 @@ use super::definition::{Description, Effect, Tool, ToolContext};
 use super::error::ToolError;
 use super::registry::{Registry, RegistryError};
 use super::role_ops::{as_caller, changed_here};
+use crate::content::comment_fields::used_for_links;
 use crate::content::field_limits::{self, FieldLimits};
+use crate::content::profile_kind;
 use crate::models::ItemType;
+use crate::search::{FieldConfig, weights};
 use crate::services::people;
 use crate::services::site_roles::{self, RoleRefused};
 use crate::services::type_admin::{ADMINISTER_SITE, ADMINISTER_SITE_ITEM_TYPES, administered_here};
@@ -41,6 +46,9 @@ pub const FIELD_ACCESS_SET: &str = "field_access_set";
 /// The name of the tool that puts a changed type back as shipped.
 pub const CONTENT_TYPE_RESTORE: &str = "content_type_restore";
 
+/// The name of the tool that goes back to a type's shipped search weights.
+pub const SEARCH_WEIGHTS_RESTORE: &str = "search_weights_restore";
+
 /// The two operations a field limit is about.
 pub const OPERATIONS: [&str; 2] = ["view", "edit"];
 
@@ -48,6 +56,7 @@ pub const OPERATIONS: [&str; 2] = ["view", "edit"];
 pub(super) fn register(registry: &mut Registry) -> Result<(), RegistryError> {
     registry.register(field_access_set())?;
     registry.register(content_type_restore())?;
+    registry.register(search_weights_restore())?;
     Ok(())
 }
 
@@ -143,6 +152,23 @@ pub fn stored_rules(
         }
     }
     out
+}
+
+/// The fields of `content_type` a limit can be set on: every one, or of a comment
+/// type those it adds. A comment's own text is shown and written by the rules of
+/// the comment, which no limit on a field changes.
+pub fn limited_fields(
+    state: &AppState,
+    content_type: &trovato_sdk::types::ContentTypeDefinition,
+) -> Vec<trovato_sdk::types::FieldDefinition> {
+    let of_comments = state.content_types().kind_of(&content_type.machine_name)
+        == crate::content::kind::COMMENT_KIND;
+    content_type
+        .fields
+        .iter()
+        .filter(|field| !of_comments || crate::content::comment_fields::is_extra(field))
+        .cloned()
+        .collect()
 }
 
 /// Why a set of rules cannot be saved.
@@ -357,7 +383,7 @@ async fn resolve(ctx: &ToolContext, input: &FieldAccessSetInput) -> Result<Resol
         .content_types()
         .get(&input.content_type)
         .ok_or_else(not_found)?;
-    let fields = content_type.fields.clone();
+    let fields = limited_fields(&ctx.state, &content_type);
     let roles = roles_with_grants(&ctx.state).await.map_err(internal)?;
     let stored = stored_rules(&input.content_type, &fields, &roles);
     let mut rules = stored.clone();
@@ -539,17 +565,6 @@ fn field_access_set() -> Tool {
                 return Err(ToolError::invalid("/rules", message));
             }
 
-            // The grants of every limited row come first: a field is limited
-            // only once the roles that may pass the limit hold their grants,
-            // and a failure leaves the limits as they were. An open row's
-            // grants are left alone.
-            match people::site() {
-                Some(site) => {
-                    write_site_grants(&ctx, site, &type_name, &roles, &stored, &rules).await?;
-                }
-                None => write_network_grants(&ctx, &type_name, &roles, &rules).await?,
-            }
-
             // The limits, one write for the type.
             let limits: Vec<(String, FieldLimits)> = fields
                 .iter()
@@ -568,6 +583,41 @@ fn field_access_set() -> Tool {
                     )
                 })
                 .collect();
+            if type_name == crate::content::kind::PROFILE_TYPE {
+                for (field, (_, limit)) in fields.iter().zip(&limits) {
+                    let mut next = field.settings.clone();
+                    limit.store(&mut next);
+                    if profile_kind::makes_closed_unique(Some(&field.settings), &next) {
+                        let why = profile_kind::UNIQUE_AND_CLOSED;
+                        return Err(ToolError::invalid(
+                            "/rules",
+                            format!("{}: {why}", field.label),
+                        ));
+                    }
+                }
+                // What the type's write would refuse, before a role is given anything.
+                let now = serde_json::json!({ "fields": fields });
+                let site = Some(crate::tenant_scope::write_tenant());
+                let mut conn = ctx.state.db().acquire().await.map_err(|e| internal(e.into()))?;
+                if let Some(left) = profile_kind::links_left(&mut conn, site, &now, &now)
+                    .await
+                    .map_err(internal)?
+                {
+                    return Err(ToolError::invalid("/rules", format!("{left}.")));
+                }
+            }
+
+            // The grants of every limited row come first: a field is limited
+            // only once the roles that may pass the limit hold their grants,
+            // and a failure leaves the limits as they were. An open row's
+            // grants are left alone.
+            match people::site() {
+                Some(site) => {
+                    write_site_grants(&ctx, site, &type_name, &roles, &stored, &rules).await?;
+                }
+                None => write_network_grants(&ctx, &type_name, &roles, &rules).await?,
+            }
+
             ctx.state
                 .content_types()
                 .set_field_limits(&type_name, &limits)
@@ -583,7 +633,10 @@ fn field_access_set() -> Tool {
             // once is repaired by saving again. Once no field is limited to see,
             // nothing marks a rebuild that failed: the index then leaves out
             // more than it should, never less.
-            let touches_view = limits.iter().any(|(_, l)| l.view)
+            // A comment's entry was made again with the limits, in their transaction.
+            let of_comments = ctx.state.content_types().kind_of(&type_name)
+                == crate::content::kind::COMMENT_KIND;
+            let touches_view = !of_comments && limits.iter().any(|(_, l)| l.view)
                 || fields
                     .iter()
                     .any(|f| FieldLimits::from_settings(&f.settings).view);
@@ -732,8 +785,8 @@ struct ContentTypeRestoreOutput {
     /// The fields the site had added, which the type no longer has. Items keep
     /// the values they hold in them.
     fields_removed: Vec<String>,
-    /// False when the type was put back but the search index could not be
-    /// rebuilt for its items.
+    /// Always true: the search index follows in the same write, which changes
+    /// nothing when that fails.
     reindexed: bool,
 }
 
@@ -765,43 +818,35 @@ fn content_type_restore() -> Tool {
         ADMINISTER_SITE,
         |ctx: ToolContext, input: ContentTypeRestoreInput| async move {
             let type_name = input.content_type.clone();
-            let changes = to_restore(&ctx, &input).await?;
-            // First, as a field's deletion does (B531): a field of the name made
-            // later never inherits a grant.
-            for field in &changes.fields_lost {
-                ctx.state
-                    .roles()
-                    .revoke_field_permissions(&type_name, Some(field))
-                    .await
-                    .map_err(internal)?;
-            }
-            if !ctx
+            let Some(fields_removed) = ctx
                 .state
                 .content_types()
                 .restore(&type_name)
                 .await
-                .map_err(internal)?
-            {
+                .map_err(|e| match used_for_links(&e) {
+                    Some(message) => ToolError::Conflict {
+                        message,
+                        detail: None,
+                    },
+                    None => internal(e),
+                })?
+            else {
                 return Err(ToolError::not_found(format!(
                     "this site has not changed a shipped content type named {type_name}"
                 )));
+            };
+            if !fields_removed.is_empty() {
+                ctx.state.permissions().invalidate_all();
             }
             // A decision cached under the site's limits goes now, everywhere.
             ctx.state.items().flush_field_access_cache();
             crate::cache::generation::bump(crate::cache::generation::CacheKind::FieldAccess);
             ctx.state.reconcile_field_indexes();
-            let reindexed = match ctx.state.search().reindex_own_type(&type_name).await {
-                Ok(_) => true,
-                Err(e) => {
-                    tracing::error!(error = %e, content_type = %type_name, "failed to reindex a type put back");
-                    false
-                }
-            };
             tracing::info!(log_type = "config", user_id = %ctx.user.id, content_type = %type_name, "content type put back as shipped");
             Ok(ContentTypeRestoreOutput {
                 content_type: type_name,
-                fields_removed: changes.fields_lost,
-                reindexed,
+                fields_removed,
+                reindexed: true,
             })
         },
     )
@@ -821,6 +866,123 @@ fn content_type_restore() -> Tool {
             details: serde_json::json!({
                 "content_type": input.content_type,
                 "fields_removed": changes.fields_lost,
+            }),
+        })
+    })
+}
+
+// =============================================================================
+// Going back to the shipped search weights
+// =============================================================================
+
+/// What the `search_weights_restore` tool takes.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchWeightsRestoreInput {
+    /// The machine name of the content type.
+    pub content_type: String,
+}
+
+/// What the `search_weights_restore` tool answers.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SearchWeightsRestoreOutput {
+    /// The machine name of the content type.
+    pub content_type: String,
+    /// The weight of each field that has one now, by field.
+    pub weights: std::collections::BTreeMap<String, String>,
+}
+
+/// The weights the request's site has for `type_name` once it gives up its own:
+/// the shipped ones. `None` when it has none of its own to give up.
+///
+/// # Errors
+///
+/// When a statement fails.
+pub async fn weights_restored(
+    state: &AppState,
+    type_name: &str,
+) -> anyhow::Result<Option<Vec<FieldConfig>>> {
+    let site = crate::tenant_scope::write_tenant();
+    if !weights::is_own(state.db(), site, type_name).await? {
+        return Ok(None);
+    }
+    Ok(Some(weights::shipped(state.db(), type_name).await?))
+}
+
+async fn weights_to_restore(
+    ctx: &ToolContext,
+    input: &SearchWeightsRestoreInput,
+) -> Result<Vec<FieldConfig>, ToolError> {
+    let missing = || {
+        ToolError::not_found(format!(
+            "this site has set no search weights for a content type named {}",
+            input.content_type
+        ))
+    };
+    if !administered_here(&ctx.state, &input.content_type).await {
+        return Err(missing());
+    }
+    weights_restored(&ctx.state, &input.content_type)
+        .await
+        .map_err(internal)?
+        .ok_or_else(missing)
+}
+
+fn search_weights_restore() -> Tool {
+    Tool::new(
+        SEARCH_WEIGHTS_RESTORE,
+        "Go back to the shipped search weights",
+        "Give up every search weight this site set or removed for a content type, so that its \
+         fields have the weights the system or a plugin ships again. The site's content of the \
+         type is indexed again at the next cron run.",
+        Effect::Destructive,
+        ADMINISTER_SITE,
+        |ctx: ToolContext, input: SearchWeightsRestoreInput| async move {
+            let shipped = weights_to_restore(&ctx, &input).await?;
+            let site = crate::tenant_scope::write_tenant();
+            weights::restore(ctx.state.db(), site, &input.content_type)
+                .await
+                .map_err(internal)?;
+            ctx.state
+                .audit_trail()
+                .record(
+                    "restore",
+                    weights::AUDIT_ENTITY,
+                    &input.content_type,
+                    Some(ctx.user.id),
+                    serde_json::json!({}),
+                )
+                .await;
+            tracing::info!(log_type = "config", user_id = %ctx.user.id, content_type = %input.content_type, "search weights put back as shipped");
+            Ok(SearchWeightsRestoreOutput {
+                content_type: input.content_type,
+                weights: shipped
+                    .into_iter()
+                    .map(|w| (w.field_name, w.weight.to_string()))
+                    .collect(),
+            })
+        },
+    )
+    .on_a_site(ADMINISTER_SITE_ITEM_TYPES)
+    .with_describe(|ctx: ToolContext, input: SearchWeightsRestoreInput| async move {
+        let shipped = weights_to_restore(&ctx, &input).await?;
+        let weights: Vec<String> = shipped
+            .iter()
+            .map(|w| format!("{} {}", w.field_name, w.weight))
+            .collect();
+        let then = if weights.is_empty() {
+            "no field has a weight of its own".to_string()
+        } else {
+            format!("the weights are {}", weights.join(", "))
+        };
+        Ok(Description {
+            summary: format!(
+                "Give up this site's own search weights of {}: {then}.",
+                input.content_type
+            ),
+            details: serde_json::json!({
+                "content_type": input.content_type,
+                "weights": weights,
             }),
         })
     })

@@ -81,16 +81,14 @@ async fn build_site() -> TestApp {
     .expect("the fixture plugin's table");
     let database_url = db.url();
     db.keep_until_exit().await;
-    // The writer alone: loading every plugin would be the slowest part.
-    let plugins = common::plugin_copy::copy_with_manifest("test_item_writer", str::to_string);
-    let dirs = plugins.clone();
+    // The plugins are there: one that decides who may see fields and did not load
+    // hides them all, and one that never loaded is taken for such a plugin.
     let app = TestApp::with_config(|config| {
         config.database_url = database_url;
-        config.plugins_dirs = vec![dirs];
+        config.plugins_dirs = vec![common::project_root().join("plugins")];
         common::without_jit(config);
     })
     .await;
-    let _ = std::fs::remove_dir_all(plugins);
     assert!(app.state.image_styles().is_some());
     common::ensure_plugin_tables(&app, "trovato_media");
     common::ensure_translation_table(&app);
@@ -1157,9 +1155,8 @@ fn a_page_reads_all_its_media_in_one_statement() {
 // The widget
 // =============================================================================
 
-/// The form offers the newest 50 media of the field's types, and always what
-/// is chosen, so a save that changes only the title keeps every choice
-/// whatever its age.
+/// The form lists what is chosen and nothing else until media are asked for, so a
+/// save that changes only the title keeps every choice whatever its age.
 #[test]
 fn an_old_choice_survives_a_save_that_changes_only_the_title() {
     run_test(async {
@@ -1167,22 +1164,7 @@ fn an_old_choice_survives_a_save_that_changes_only_the_title() {
         let chosen = image(app, Uuid::nil(), true, Some("Old and chosen")).await;
         let old = image(app, Uuid::nil(), true, Some("Old and not chosen")).await;
         let paper = document(app).await;
-        // Fifty newer ones, of the year 9999, so newer than any other test's
-        // whatever the clock says: rows alone, which the form lists by name.
-        let batch = own("newer");
-        sqlx::query(
-            "INSERT INTO item (id, type, kind, title, author_id, status, created, changed, fields, \
-                               item_group_id) \
-             SELECT t.id, 'image', (SELECT kind FROM item WHERE id = $1), $2 || ' ' || t.n, $3, 1, \
-                    253370764800 + t.n, 253370764800 + t.n, '{\"decorative\": true}', t.id \
-             FROM (SELECT gen_random_uuid() AS id, n FROM generate_series(1, 50) AS n) t",
-        )
-        .bind(chosen.id)
-        .bind(&batch)
-        .bind(Uuid::nil())
-        .execute(&app.db)
-        .await
-        .expect("fifty newer images");
+        let newer = image(app, Uuid::nil(), true, Some("Newer and not chosen")).await;
 
         let title = own("bg15kwidget");
         let id = create(
@@ -1207,12 +1189,11 @@ fn an_old_choice_survives_a_save_that_changes_only_the_title() {
             .map(|c| c.value.as_str())
             .collect();
         assert_eq!(selected, [chosen.id.to_string()]);
-        assert_eq!(offered.len(), 51, "the choice and the newest 50");
-        assert!(offered[1..].iter().all(|c| c.text.contains(&batch)));
-        for absent in [&old, &paper] {
+        assert_eq!(offered.len(), 1, "the choice alone");
+        for absent in [&old, &paper, &newer] {
             assert!(!offered.iter().any(|c| c.value == absent.id.to_string()));
         }
-        assert!(html.contains("newest 50"), "the form says what it offers");
+        assert!(html.contains("Find media"), "the form offers a search");
 
         // What a browser sends: the title typed over, the rest as it was.
         let renamed = own("bg15krenamed");
@@ -1815,5 +1796,132 @@ fn the_field_form_saves_the_types_and_the_style() {
         assert!(status.is_redirection(), "{status} {body}");
         assert!(settings().get("media_types").is_none_or(Value::is_null));
         assert!(settings().get("image_style").is_none_or(Value::is_null));
+    });
+}
+
+// =============================================================================
+// On a tag
+// =============================================================================
+
+/// A Media field a site adds to its tag type is on the tag form with the
+/// media its editor may choose, as on an item form, and the choice is saved
+/// on the tag item.
+#[test]
+fn a_tag_form_offers_the_media_of_a_media_field_and_saves_the_choice() {
+    run_test(async {
+        let app = site();
+        app.ensure_plugin_enabled("trovato_categories").await;
+        let picture = image(app, Uuid::nil(), true, Some("Cover")).await;
+        let sfx = Uuid::now_v7().simple().to_string();
+        let sfx = &sfx[sfx.len() - 10..];
+        let (tag_type, category) = (format!("bg15kt_{sfx}"), format!("bg15kc_{sfx}"));
+        {
+            let (db, tag_type, category) = (app.db.clone(), tag_type.clone(), category.clone());
+            defer_cleanup(move || async move {
+                for (sql, key) in [
+                    ("DELETE FROM item WHERE category_id = $1", &category),
+                    ("DELETE FROM category WHERE id = $1", &category),
+                    ("DELETE FROM item_type WHERE type = $1", &tag_type),
+                ] {
+                    let _ = sqlx::query(sql).bind(key).execute(&db).await;
+                }
+            });
+        }
+        let settings = json!({
+            "has_page": false,
+            "fields": [
+                {"field_name": "description", "field_type": "TextLong", "label": "Description"},
+                {"field_name": "weight", "field_type": "Integer", "label": "Weight"},
+                {"field_name": "slug", "field_type": {"Text": {"max_length": 128}}, "label": "Slug"},
+                {"field_name": "parent", "field_type": {"RecordReference": tag_type.clone()},
+                 "label": "Parents", "cardinality": -1, "settings": {"system": true}},
+                {"field_name": "field_cover", "field_type": "Media", "label": "Cover",
+                 "required": true, "settings": {"media_types": ["image"]}}
+            ]
+        });
+        sqlx::query(
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, \
+             settings, kind) VALUES ($1, 'Covered tag', '', TRUE, 'Name', 'core', $2, 'tag')",
+        )
+        .bind(&tag_type)
+        .bind(&settings)
+        .execute(&app.db)
+        .await
+        .expect("a tag type with a Media field");
+        app.state.content_types().reload_from_db().await.unwrap();
+        app.state
+            .categories()
+            .create_category(trovato_kernel::models::CreateCategory {
+                id: category.clone(),
+                label: "Covered".to_string(),
+                description: None,
+                hierarchy: Some(0),
+                weight: None,
+            })
+            .await
+            .expect("a category");
+        sqlx::query("UPDATE category SET tag_type = $2 WHERE id = $1")
+            .bind(&category)
+            .bind(&tag_type)
+            .execute(&app.db)
+            .await
+            .expect("the category's tag type");
+
+        let (_, cookies) = common::owned_login(app, "bg15kt", true).await;
+        let url = format!("/admin/structure/categories/{category}/tags/add");
+        let html = page(app, &url, &cookies).await;
+        let form = common::form_in(&html, "category_tag_form").expect("the tag form");
+        assert!(
+            !form.contains(r#"type="file""#),
+            "the tag form is not sent in parts, so it offers no upload: {form}"
+        );
+        let label = own("Covered");
+        let id = picture.id.to_string();
+        // "Find media" shows the form again with what it found, saving nothing.
+        let (status, _, found) = submit(
+            app,
+            &url,
+            &cookies,
+            &html,
+            &[
+                ("label", label.as_str()),
+                ("weight", "0"),
+                ("field_cover--words", &picture.name),
+                ("field_cover--find", ""),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert!(!exists(app, &label).await, "a search saves nothing");
+        assert!(
+            choices(&found, "field_cover").iter().any(|c| c.value == id),
+            "the picture is offered: {found}"
+        );
+        let (status, _, body) = submit(
+            app,
+            &url,
+            &cookies,
+            &found,
+            &[
+                ("label", label.as_str()),
+                ("weight", "0"),
+                ("field_cover", &id),
+            ],
+        )
+        .await;
+        assert!(status.is_redirection(), "{status} {body}");
+        let tag: Uuid = sqlx::query_scalar(
+            "SELECT id FROM item WHERE category_id = $1 AND title = $2 AND kind = 2",
+        )
+        .bind(&category)
+        .bind(&label)
+        .fetch_one(&app.db)
+        .await
+        .expect("the tag item");
+        let fields = stored_fields(app, tag).await;
+        assert!(
+            fields["field_cover"].to_string().contains(&id),
+            "the choice is saved: {fields}"
+        );
     });
 }

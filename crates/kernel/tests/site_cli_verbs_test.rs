@@ -465,17 +465,18 @@ fn site_item_list_is_the_site_own_paged_and_filtered() {
             .collect();
         let unique: BTreeSet<Uuid> = ids.iter().copied().collect();
         assert_eq!(unique.len(), ids.len(), "no item repeats across pages");
-        let stored: BTreeSet<Uuid> =
-            sqlx::query_scalar("SELECT id FROM item WHERE tenant_id = $1 AND kind <> 6")
-                .bind(a)
-                .fetch_all(&app.db)
-                .await
-                .expect("site A's items")
-                .into_iter()
-                .collect();
+        let stored: BTreeSet<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM item WHERE tenant_id = $1 AND kind NOT IN (4, 6, 7)",
+        )
+        .bind(a)
+        .fetch_all(&app.db)
+        .await
+        .expect("site A's items")
+        .into_iter()
+        .collect();
         assert_eq!(
             unique, stored,
-            "every item of site A but its tiles, none missing"
+            "every item of site A but its tiles, menu links and people's profiles, none missing"
         );
         for id in pages.iter().chain(&notes) {
             assert!(unique.contains(id), "{id} listed");
@@ -572,11 +573,10 @@ fn site_listings_leave_pending_migrations_alone() {
 #[test]
 fn revoking_visitor_access_delivers_one_edge_purge() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("site_revoke").await;
+        let db = common::migrated_db::migrated_scratch_db("site_revoke").await;
         let pool = db.pool().clone();
         let url = db.url();
         defer_cleanup(move || async move { drop(db) });
-        trovato_kernel::db::run_migrations(&pool).await.unwrap();
         let (site, _) = seed_site(&pool, "bg52c-edge").await;
         let work = tempfile::tempdir().unwrap();
         let plugin = "trovato_cdn_purge_http";

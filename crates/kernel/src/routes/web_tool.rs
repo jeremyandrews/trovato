@@ -145,6 +145,32 @@ pub fn form_errors(error: &ToolError) -> Option<Vec<ValidationError>> {
     }
 }
 
+/// [`form_errors`] for a form whose fields have the names of the tool's own
+/// inputs: a refusal of `/path` is shown at the field `path`.
+pub fn named_errors(error: &ToolError) -> Option<Vec<ValidationError>> {
+    let at = |pointer: &str, message: String| {
+        let name = pointer.trim_start_matches('/');
+        let name = name.strip_prefix("fields/").unwrap_or(name);
+        match name.split('/').next().unwrap_or_default() {
+            "" => ValidationError::form(message),
+            name => ValidationError::field(name, message),
+        }
+    };
+    let ToolError::InvalidInput { pointer, message } = error else {
+        return form_errors(error);
+    };
+    let segments = segments(message);
+    if segments.is_empty() {
+        return Some(vec![at(pointer, message.clone())]);
+    }
+    Some(
+        segments
+            .into_iter()
+            .map(|(pointer, _, message)| at(&pointer, message))
+            .collect(),
+    )
+}
+
 /// The JSON API's error for a refused tool call: the 422 names each refused value
 /// at its path with its own code, as the item routes have always answered.
 pub fn app_error(error: &ToolError) -> crate::error::AppError {
@@ -251,6 +277,9 @@ pub fn refusal(error: &ToolError, message: &str) -> Response {
             "Too many requests.",
         )
         .into_response(),
+        ToolError::Unavailable { message } => {
+            super::helpers::error_page(axum::http::StatusCode::SERVICE_UNAVAILABLE, message)
+        }
         ToolError::ProposalRequired | ToolError::Internal => {
             super::helpers::render_server_error("The change could not be saved.")
         }

@@ -297,13 +297,16 @@ pub(crate) async fn load_type_checks(
         ));
     };
     let media = media.map(crate::content::media::settings_or_empty);
-    let definitions: Vec<FieldDefinition> = match fields {
+    let mut definitions: Vec<FieldDefinition> = match fields {
         Some(serde_json::Value::Array(defs)) => defs
             .into_iter()
             .filter_map(|d| serde_json::from_value(d).ok())
             .collect(),
         _ => Vec::new(),
     };
+    if kind == crate::content::kind::MENU_LINK_KIND {
+        super::menu_link_kind::take_menu_addresses(&mut definitions);
+    }
     let mut settings = serde_json::Map::new();
     if let Some(rules) = rules {
         settings.insert("rules".to_string(), rules);
@@ -311,12 +314,13 @@ pub(crate) async fn load_type_checks(
     if let Some(title) = title_constraints {
         settings.insert("title_constraints".to_string(), title);
     }
-    let type_rules = crate::content::rules::TypeRules::from_settings(
+    let mut type_rules = crate::content::rules::TypeRules::from_settings(
         item_type,
         &serde_json::Value::Object(settings),
         &definitions,
         title_label.as_deref(),
     );
+    type_rules.kinds_kept = kind == crate::content::kind::COMMENT_KIND;
     Ok((definitions, type_rules, media, Some(kind)))
 }
 

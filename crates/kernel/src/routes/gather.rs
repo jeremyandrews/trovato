@@ -784,6 +784,30 @@ pub async fn execute_query_only(
         .gather()
         .get_query(query_id)
         .ok_or_else(|| anyhow::anyhow!("query not found: {query_id}"))?;
+    execute_gather_only(
+        state,
+        query,
+        params,
+        language,
+        viewer,
+        per_page,
+        current_item,
+    )
+    .await
+}
+
+/// [`execute_query_only`] for a gather already in hand: a stored one, or a
+/// copy shaped from it, as a feed fetches its gather without the field list
+/// (`crate::routes::feed`). Authorized by what `query` itself requires.
+pub async fn execute_gather_only(
+    state: &AppState,
+    query: crate::gather::types::GatherQuery,
+    params: ExecuteParams,
+    language: Option<String>,
+    viewer: UserContext,
+    per_page: Option<u32>,
+    current_item: Option<&crate::models::Item>,
+) -> anyhow::Result<crate::gather::GatherResult> {
     authorize_gather(&viewer, &query)?;
     let user_id = viewer.authenticated.then_some(viewer.id);
     let query_context = QueryContext {
@@ -1582,6 +1606,7 @@ fn render_gather_with_theme(
 // -------------------------------------------------------------------------
 
 /// Pre-fetched data needed by exposed-filter widgets during rendering.
+#[derive(Default)]
 struct WidgetPreloadData {
     /// Tags (with depth) for `CategorySelect` widgets, keyed by the filter's
     /// field and the category ([`option_key`]): two filters on one vocabulary
@@ -1720,10 +1745,21 @@ async fn preload_widget_data(
                 .collect()
         };
         if item_type.is_empty() {
-            for t in state.content_types().list() {
+            // Comment types too, which are in no list of content types.
+            let types = state.content_types();
+            let comment_types = types.comment_types().await.map_err(|e| {
+                tracing::error!(error = %e, "failed to read the comment types for a gather's options");
+            });
+            // Unread, they may hide any field: no list is offered then.
+            let Ok(comment_types) = comment_types else {
+                return Default::default();
+            };
+            let content = types.list().into_iter().map(|t| (t, false));
+            for (t, comments) in content.chain(comment_types.into_iter().map(|t| (t, true))) {
+                // A comment may hold a value of a field its type has no more.
                 let names: Vec<String> = asked
                     .iter()
-                    .filter(|name| t.fields.iter().any(|f| &f.field_name == *name))
+                    .filter(|name| comments || t.fields.iter().any(|f| &f.field_name == *name))
                     .cloned()
                     .collect();
                 if names.is_empty() {

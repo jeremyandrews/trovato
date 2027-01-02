@@ -169,12 +169,12 @@ A child template sets `{% block page_title %}`, optionally
 `{% block page_actions %}` (the primary "Add …" link beside the heading), and
 puts the rest in `{% block content %}`.
 
-`page--admin.html` is a complete document and no longer extends `base.html`,
+`page--admin.html` is a complete document and does not extend `base.html`,
 so a site theme's `base.html`, `base.css` and `theme.css` never reach the
 admin, and nothing the admin does changes front end output. One exception is
 deliberate: a theme chosen as the *admin* theme on the Themes page (B108) has
 the stylesheets in its `static/css/` linked after `admin.css`, so that setting
-still restyles the admin (before, it did so through `base.html`). A theme can
+restyles the admin. A theme can
 also override `page--admin.html` itself.
 
 Forms the front end shares with the admin (`templates/form/*.html`) pass their
@@ -208,7 +208,8 @@ preferences so the page renders in the right state with no flash: each
 button posts that one group and whether it is now open
 (`POST /admin/preferences/nav`, `Preferences::toggle_group`, one statement).
 Closing the current page's group lasts until the next page; its state is
-never saved. The `collapsed` list saved before B245 is ignored. With
+never saved. A `collapsed` list in stored preferences is ignored, and dropped the
+next time a group is opened or closed by hand. With
 JavaScript off every group is open and the button is not rendered.
 
 Focus on a sidebar link or group button shows the hover surface as well as
@@ -327,10 +328,9 @@ markup element. No template writes a `<form>`: the renderer marks every form it
 draws with `data-form-pipeline`, and `form_marker_test` opens every page and
 fails on a form without the mark.
 
-Before B83c, about forty admin forms were written by hand in Tera and called
-the macros directly, checking a token and nothing else; no plugin could alter,
-validate or hear of them. A row's delete, which was a small form posting to
-the generic confirmation page, is now a link to a confirmation page of its own.
+A form written by hand in Tera would check a token and nothing else, and no plugin
+could alter, validate or hear of it. A row's delete is a link to a confirmation page
+of its own.
 
 A form whose action is not under `/admin` renders through the front end's form
 templates (`templates/form/*.html`), and a golden test pins their markup. No admin template may draw a field by hand:
@@ -356,7 +356,7 @@ handler, or a posting form without `novalidate`.
 - Long or advanced settings are collapsed in native `details` and `summary`,
   which every keyboard and screen reader can open with no script. A
   collapsible fieldset from the form builder is drawn the same way, on the
-  front end too; it used to open only from an `onclick` on its legend.
+  front end too.
 
 **Errors.**
 - Forms carry `novalidate`; the server validates on submit.
@@ -614,7 +614,7 @@ answers 403.
 **Cards.** Below the panels, under the "Areas you may use" heading, one
 compact card per group the viewer may use: its icon chip, an `h3` whose
 title links to the group's landing page, its status lines and its main
-action. A card no longer lists the group's pages; its landing page does. A
+action. A card does not list the group's pages; its landing page does. A
 plugin page with no card of its own counts for its group, so a viewer whose
 only page in a group is a plugin's still gets the group's card.
 A status a panel already reports (`DASHBOARD_PANEL_STATUSES`: comments,

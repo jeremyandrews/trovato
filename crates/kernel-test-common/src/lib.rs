@@ -22,6 +22,7 @@ pub mod background_flood;
 pub mod comments;
 pub mod db_probe;
 pub mod import_fixture;
+pub mod menu_links;
 pub mod migrated_db;
 pub mod own_site;
 pub mod perf;
@@ -111,7 +112,20 @@ fn new_pagefind_dir() -> std::path::PathBuf {
 /// The app is lazily initialized on first call and reused thereafter.
 /// Initialization runs on a dedicated multi-thread Tokio runtime (via
 /// `SHARED_RT`) so that async resources survive across tests.
+///
+/// # Panics
+///
+/// When the caller does not run on the shared runtime, as the body of
+/// [`run_test`] does. Its pool opens connections as they are asked for, and one
+/// opened on a `#[tokio::test]` runtime would die with that test, in the pool
+/// every later test draws from.
 pub async fn shared_app() -> &'static TestApp {
+    assert_eq!(
+        tokio::runtime::Handle::current().id(),
+        SHARED_RT.handle().id(),
+        "shared_app() belongs to the shared runtime: use #[test] with common::run_test, \
+         not #[tokio::test]"
+    );
     SHARED_APP.get_or_init(|| {
         // Use the shared runtime's handle to initialize inside a
         // separate OS thread (avoiding nested block_on).
@@ -210,7 +224,8 @@ pub fn defer_menu_cleanup(db: &PgPool, name: &str) {
     defer_cleanup(move || async move {
         let _ = sqlx::query(
             "DELETE FROM menu m WHERE m.name = $1 AND m.tenant_id = $2 AND NOT EXISTS \
-             (SELECT 1 FROM menu_link l WHERE l.tenant_id = m.tenant_id AND l.menu_name = m.name)",
+             (SELECT 1 FROM item l WHERE l.kind = 7 AND l.tenant_id = m.tenant_id \
+                            AND l.menu_name = m.name)",
         )
         .bind(name)
         .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
@@ -270,6 +285,10 @@ pub async fn wait_for_key(conn: &mut sqlx::PgConnection, key: i64) {
 
 /// [`wait_for_key`], for the transaction open on `conn`: its end gives the
 /// lock back.
+///
+/// Not for a lock held while an index is built with `CREATE INDEX
+/// CONCURRENTLY`: a build that meets the snapshot of one ask waits for the end
+/// of the transaction the ask was in, long after the snapshot is gone (B575cs).
 ///
 /// # Panics
 ///
@@ -428,9 +447,125 @@ pub async fn ensure_database_migrated(database_url: &str) {
         trovato_kernel::db::run_migrations(&pool)
             .await
             .unwrap_or_else(|e| panic!("migrate the test database: {e}"));
+        admin_role_without_second_factor(&pool).await;
+        if std::env::var("DATABASE_URL").is_ok_and(|shared| shared == database_url) {
+            know_the_projects_plugins(&pool).await;
+        }
         pool.close().await;
     }
     migrated.push(database_url.to_string());
+}
+
+/// Turn off, on the database `pool` reaches, the second factor that the
+/// network's `administrator` role requires by default (B676), with an explicit
+/// `false` as an administrator would set it.
+///
+/// Why: hundreds of tests sign in as an administrator ([`TestApp::create_test_admin`])
+/// with a password alone, to test something other than signing in, and every
+/// one of them would be held on the setup pages. The tests about the default
+/// itself (`second_factor_default_test`) make their own database or their own
+/// role through the code that makes roles, so they see the real default.
+/// The end to end and accessibility suites seed theirs the same way
+/// (`tests/admin-a11y/scripts/admin-without-second-factor.sh`). This is never
+/// a setting a server reads.
+///
+/// # Panics
+///
+/// When the statement fails.
+pub async fn admin_role_without_second_factor(pool: &PgPool) {
+    sqlx::query(
+        "UPDATE roles SET requires_second_factor = FALSE, second_factor_by_default = FALSE \
+         WHERE machine_name = 'administrator' AND tenant_id IS NULL",
+    )
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("turn off the administrator role's second factor: {e}"));
+}
+
+/// Turn off the second factor that the site `tenant`'s owner role requires by
+/// default (B676), with an explicit `false`, for the same reason as
+/// [`admin_role_without_second_factor`]: the tests that make a site and sign in
+/// as its owner test something else. `second_factor_default_test` checks a new
+/// site's owner role with the real default.
+///
+/// # Panics
+///
+/// When the statement fails.
+pub async fn owner_role_without_second_factor(pool: &PgPool, tenant: Uuid) {
+    sqlx::query(
+        "UPDATE roles SET requires_second_factor = FALSE, second_factor_by_default = FALSE \
+         WHERE tenant_id = $1 AND machine_name = 'owner'",
+    )
+    .bind(tenant)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("turn off the site owner role's second factor: {e}"));
+}
+
+/// The project's plugins and whether each guards fields, as its manifest says and
+/// a server that loads it stores (B663).
+fn project_plugins() -> Vec<(String, bool)> {
+    let root = project_root().join("plugins");
+    let dirs = std::fs::read_dir(&root)
+        .unwrap_or_else(|e| panic!("read the project's plugins in {}: {e}", root.display()));
+    let mut plugins: Vec<(String, bool)> = dirs
+        .filter_map(|dir| {
+            let name = dir.ok()?.file_name().into_string().ok()?;
+            let manifest = root.join(&name).join(format!("{name}.info.toml"));
+            let info = trovato_kernel::plugin::PluginInfo::parse(&manifest).ok()?;
+            let tap = trovato_kernel::plugin::field_guards::TAP;
+            Some((name, info.taps.implements.iter().any(|t| t == tap)))
+        })
+        .collect();
+    plugins.sort();
+    plugins
+}
+
+/// Have the shared database know, of each plugin of the project, whether it
+/// guards fields from the moment it is enabled.
+///
+/// The targets sharing it start servers that find none of each other's plugins,
+/// or enable one a moment before the server that loads it starts, and an enabled
+/// plugin nothing is known of hides every field from everyone but administrators.
+/// A plugin the project does not have is a fixture some test enables here under a
+/// name of its own: it guards nothing until a server that loads it stores that it
+/// does. In a database of a test's own every plugin stays unknown.
+async fn know_the_projects_plugins(pool: &sqlx::PgPool) {
+    let known: String = project_plugins()
+        .iter()
+        .map(|(name, guards)| format!("WHEN '{name}' THEN {guards} "))
+        .collect();
+    let body = format!(
+        "BEGIN NEW.guards_fields := COALESCE(NEW.guards_fields, \
+         CASE NEW.name {known}ELSE FALSE END); RETURN NEW; END"
+    );
+    let mut tx = pool.begin().await.expect("begin the plugin trigger");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('test plugin trigger'))")
+        .execute(&mut *tx)
+        .await
+        .expect("take the plugin trigger's lock");
+    let set: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'test_known_plugins' AND prosrc = $1)",
+    )
+    .bind(&body)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("read the plugin trigger");
+    if !set {
+        // Built from the names of the project's own directories.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE OR REPLACE FUNCTION test_known_plugins() RETURNS trigger \
+             LANGUAGE plpgsql AS $known${body}$known$; \
+             CREATE OR REPLACE TRIGGER test_known_plugins BEFORE INSERT ON plugin_status \
+             FOR EACH ROW EXECUTE FUNCTION test_known_plugins(); \
+             UPDATE plugin_status SET guards_fields = CASE name {known}ELSE FALSE END \
+             WHERE guards_fields IS NULL"
+        )))
+        .execute(&mut *tx)
+        .await
+        .expect("set the plugin trigger");
+    }
+    tx.commit().await.expect("commit the plugin trigger");
 }
 
 /// Insert [`EXTRA_TEST_LANGUAGES`], idempotently, on a short-lived pool.
@@ -871,26 +1006,14 @@ impl TestApp {
             ))
             .with_state(state.clone());
 
-        // Pre-warm all pool connections on SHARED_RT so that no connection
-        // is ever first created on a per-test #[tokio::test] runtime.
-        // Without this, connections lazily opened on test runtimes become
-        // invalid when those runtimes shut down, causing "Tokio context
-        // is being shutdown" errors in later tests that reuse them.
-        //
-        // Until the pool is fully open, not until this task holds all of it: the
-        // field index builds an app starts hold connections while they ask for
-        // one more, and the two then waited for each other until the acquire
-        // timed out, five seconds a site.
-        {
-            let mut conns = Vec::new();
-            while db.size() < config.database_max_connections {
-                match db.acquire().await {
-                    Ok(c) => conns.push(c),
-                    Err(_) => break,
-                }
-            }
-            drop(conns);
-        }
+        // The pool opens a connection when a test asks for one, up to its
+        // maximum. This used to open all of them here, one after another, which
+        // was the largest part of an app start on CI (587 ms of 1.35 s, B686) for
+        // programs that mostly use two or three. It did so because a connection
+        // belongs to the runtime it is opened on and dies with it, so none may
+        // be opened on a `#[tokio::test]` runtime: `shared_app` refuses to be
+        // used from one instead. A test that needs warm connections acquires
+        // them itself.
 
         // Note: We don't do global cleanup here because it interferes with parallel tests.
         // Each test should use unique identifiers and clean up its own data if needed.
@@ -1688,8 +1811,8 @@ pub fn ensure_plugin_tables(app: &TestApp, plugin: &'static str) {
     let db = app.db.clone();
     let handle = shared_runtime_handle();
 
-    // One at a time in this process: every caller that waits below holds a
-    // connection of the pool, and the migration needs one more of the same pool.
+    // One at a time in this process: every caller that waits below has a
+    // connection beyond the pool's, so a process opens one and not one a test.
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _turn = ONE_AT_A_TIME
         .lock()
@@ -1697,14 +1820,24 @@ pub fn ensure_plugin_tables(app: &TestApp, plugin: &'static str) {
 
     std::thread::spawn(move || {
         handle.block_on(async move {
-            // Held for the length of the transaction; the migration runs on its
-            // own connection meanwhile, and any concurrent caller waits here.
-            let mut guard = db.begin().await.expect("begin migration lock");
-            wait_for_key_in(&mut guard, TRANSLATION_MIGRATION_LOCK).await;
+            // The migration runs on a connection of its own meanwhile, and any
+            // concurrent caller waits here. Detached, so that a panic below
+            // closes the session and with it gives the lock back.
+            let mut guard = db
+                .acquire()
+                .await
+                .expect("a connection for the migration lock")
+                .detach();
+            wait_for_key(&mut guard, TRANSLATION_MIGRATION_LOCK).await;
             let result =
                 trovato_kernel::plugin::migration::run_plugin_migrations(&db, plugin, &info, &dir)
                     .await;
-            guard.commit().await.expect("release migration lock");
+            sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(TRANSLATION_MIGRATION_LOCK)
+                .execute(&mut guard)
+                .await
+                .expect("release the migration lock");
+            let _ = sqlx::Connection::close(guard).await;
             result.expect("run the plugin migrations");
         });
     })
@@ -1928,14 +2061,32 @@ pub async fn owned_login(app: &TestApp, prefix: &str, admin: bool) -> (String, S
     } else {
         app.create_and_login_user(&name, password, &mail).await
     };
-    let (db, owned) = (app.db.clone(), name.clone());
-    defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM users WHERE name = $1")
-            .bind(&owned)
-            .execute(&db)
-            .await;
-    });
+    remove_account_on_exit(app, &name);
     (name, cookies)
+}
+
+/// Remove the account `name`, and with it its credentials, when the current test
+/// ends. For a name made with [`username`], which no later run uses again.
+pub fn remove_account_on_exit(app: &TestApp, name: &str) {
+    let (db, name) = (app.db.clone(), name.to_string());
+    defer_cleanup(move || async move {
+        let _ = remove_account(&db, &name).await;
+    });
+}
+
+/// Remove the account `name`, which may be an administrator's: under the lock
+/// of the guard that keeps the last one, or a deletion under way in another test
+/// sees the last administrator go between its two counts and is refused.
+pub async fn remove_account(db: &PgPool, name: &str) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    trovato_kernel::models::role::AdminGuard::begin(&mut tx)
+        .await
+        .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+    sqlx::query("DELETE FROM users WHERE name = $1")
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
 }
 
 /// Create a stage with a unique label and machine name.
@@ -2635,6 +2786,26 @@ pub async fn remove_type(pool: &sqlx::PgPool, name: &str) -> anyhow::Result<bool
     trovato_kernel::models::Role::revoke_type_permissions(&mut *tx, name, None).await?;
     tx.commit().await?;
     Ok(gone > 0)
+}
+
+/// Take back, when the current test ends, the search vector jobs that wait for the
+/// type `name`. Each change of a search weight queues one and no request does it:
+/// left behind, the next cron run of any later test queues every item of the type
+/// for the static index again, under a reason of its own.
+pub fn forget_vector_jobs_on_exit(pool: &sqlx::PgPool, name: &str) {
+    use trovato_kernel::services::catalogue_split::{VECTORS_PLUGIN, VECTORS_QUEUE};
+    let (pool, name) = (pool.clone(), name.to_string());
+    defer_cleanup(move || async move {
+        let _ = sqlx::query(
+            "DELETE FROM plugin_queue WHERE plugin_name = $1 AND queue_name = $2 \
+             AND status = 'ready' AND payload->>'type' = $3",
+        )
+        .bind(VECTORS_PLUGIN)
+        .bind(VECTORS_QUEUE)
+        .bind(&name)
+        .execute(&pool)
+        .await;
+    });
 }
 
 /// Delete the main site's type `machine_name`: its own, and the shared row a test

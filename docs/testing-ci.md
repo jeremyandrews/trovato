@@ -18,7 +18,7 @@ other packages as their own binaries, and the binary the tests start
 (`trovato`). It packs them, the manifest that names them and the plugins
 into one artifact, `prebuilt-tests`.
 
-**Test**, six shards (four until B619a). Each shard is one runner with its
+**Test**, six shards. Each shard is one runner with its
 own Postgres and Redis, which builds nothing. It starts with every other
 job, sets up (Node, the Pagefind CLI, MinIO), waits for the `prebuilt-tests`
 artifact and unpacks it, then:
@@ -88,9 +88,7 @@ pull request it is assembled from what the run built anyway
 gets a run, and on a pull request that changes something that can break the
 job itself ([below](#what-a-pull-request-may-skip)). The number it reports
 gates nothing, but the job runs every test again under instrumentation and can
-fail like any other. It ran only after a merge until B371, and so failed on
-every push to `main` for two days while every pull request showed green; from
-then until B575bv it ran on every pull request. Shard 1 runs the library unit tests and shard 2 the
+fail like any other. Shard 1 runs the library unit tests and shard 2 the
 binary targets' (no doc tests), and every shard its share of the integration
 targets over six shards, through `scripts/ci-test-shard.sh`, once,
 building its own binaries. Shard 1's share is smaller than the others', to
@@ -111,7 +109,7 @@ the step saw. Seven minutes before the job's limit it dumps what still runs
 (the processes, the tests libtest reports as running over 60 s, the last
 lines of output); three and a half minutes before, it dumps again and stops
 the step, which fails naming the target that ran. A shard cut by the limit
-itself had lost its whole log: the runner never uploaded it.
+itself loses its whole log, because the runner never uploads it.
 
 In the Unit tests job, a failing migration rule does not skip the unit
 tests, nor a failing library unit test the binaries': each runs on the
@@ -130,8 +128,8 @@ finishes, the newest commit's run waits for it, and a run that was already
 waiting is dropped, which GitHub shows as *cancelled* with no jobs. So `main`
 never has more than one CI run going and one waiting, and some commits on it
 never get a full run of their own: the next run tests them together with what
-came after. Before, every merge added a full run of about 550 job minutes to
-the queue. The nightly run and runs started by hand have a group each: they are
+came after. A full run is about 550 job minutes, too many to queue one for every
+merge. The nightly run and runs started by hand have a group each: they are
 never cancelled by another run and never wait for one.
 
 A dropped run is not a failure. To give its commit one anyway, dispatch CI on
@@ -161,31 +159,34 @@ Four pieces of work take more than half of a full run's job minutes: Theme
 accessibility (143 of 552 in run 52307350749), Coverage (111) and the second
 pass of the Test shards (about 45), and the release image the Cluster job
 tests ([below](#the-cluster-jobs-image)). A pull request runs each only as far as its
-change can affect it (B575bv, B575bx). The fifth answer is the modes the
-administration is checked in (B575ce). The job *Which checks this change needs*
+change can affect it (B575bv, B575bx). The fifth answer is whether the
+administration is checked (B575cd) and in which modes (B575ce), and the sixth
+whether the [Pagefind Harness](#the-pagefind-harness-and-the-release-build) runs (B575cf). The job *Which checks this change needs*
 (`changes` in `ci.yml`) decides, from the files the pull request's merge commit
 changes, by the rule in `crates/ci-tools/src/changed_jobs.rs`, and its summary
 gives the reasons. A list of files that cannot be read, is empty, or holds fewer
 files than the pull request says it changes runs everything. When that job fails,
-Coverage and every theme run, the release image is built and the administration
-is checked in every mode; the Test shards do not read it, and each asks the
+Coverage, every theme and the Pagefind Harness run, the release image is built and
+the administration is checked in every mode; the Test shards do not read it, and each asks the
 same rule itself ([One pass](#one-pass)). The job runs on pull requests alone: a push to `main` and a
 dispatched run always run everything, and the nightly run always runs the theme
 checks on every theme and the administration's in every mode (it has never run
-Coverage). Every other job runs on every pull request as before, the kernel of
-the accessibility checks included.
+Coverage). Every other job runs on every pull request, the kernel of
+the accessibility checks included, but one: `Build` never runs on a pull request.
 
 What a pull request leaves out can therefore fail on `main` first. That is
 accepted: it is a break in a theme or in a mode of the administration the pull
-request did not check, a test that passes once and fails on a used database, what
-only instrumentation brings out, and what only the optimised release build does.
+request did not check, a break in the administration from a path wrongly on the
+list that skips its checks, a test that passes once and fails on a used database, what
+only instrumentation brings out, what only the optimised release build does, and a
+kernel change that breaks the Pagefind Harness.
 
 **Coverage** runs when a changed path is one of these: `.github/`, `scripts/`
 (the list of plugins the job builds is there), `.config/`, `.cargo/`,
 `crates/ci-tools/`, `docker/postgres/init/` (what `scripts/ci-database-role.sh`
 applies), `rust-toolchain.toml`, or any `Cargo.toml`, `Cargo.lock` or
 `build.rs`. Its tests are the ones the Test shards and Unit tests run, so what a
-pull request can no longer show is a failure that only instrumentation brings
+pull request does not show is a failure that only instrumentation brings
 out: a disk that fills, a test too slow under it, a shard over its limit. Such
 a failure shows on `main`.
 
@@ -249,19 +250,43 @@ cannot read, or that names a theme that does not exist, is every theme. The job
 It works the list out again itself, and fails when a part failed, was cancelled,
 was skipped for any other reason, or did not run on the themes it should have.
 
-**Admin accessibility** runs on every pull request and opens every page of the
-administration. What is decided is in which of its four modes (`light`, `dark`,
-`narrow`, `rtl`; [accessibility.md](admin/accessibility.md#in-ci)):
+**Admin accessibility** opens every page of the administration, or none. What is
+decided is in which of its four modes (`light`, `dark`, `narrow`, `rtl`;
+[accessibility.md](admin/accessibility.md#in-ci)):
 
-- *All four*, when a changed path is a stylesheet anywhere (`.css`, `.scss`,
-  `.sass`, `.less`) or one these checks run on: `tests/admin-a11y/`,
-  `parts.mjs`, `costs.json` and `unpack-kernel.sh` in `tests/theme-a11y/scripts/`
-  (the dealing of the parts and what unpacks the kernel), `.github/workflows/ci.yml`, `scripts/ci-admin-a11y-*.sh`,
+- *None*, when every changed path is on the list below, which is the themes' list
+  without `plugins/*/src/` and `docs/admin/`.
+- *All four*, when not every path is on that list and a changed one is a
+  stylesheet anywhere (`.css`, `.scss`, `.sass`, `.less`) or one these checks
+  run on: `tests/admin-a11y/`, `parts.mjs`, `costs.json` and `unpack-kernel.sh`
+  in `tests/theme-a11y/scripts/` (the dealing of the parts and what unpacks the
+  kernel), `.github/workflows/ci.yml`, `scripts/ci-admin-a11y-*.sh`,
   `scripts/ci-database-role.sh` with `docker/postgres/init/`, or the rule
   itself. A unit test holds the scripts to what `ci.yml` names.
 - *`light` and `rtl`* (`STANDING_MODES` in the rule) for everything else, in two
   parts as for all four, each about half as long. In one part they took 14 to 22
   minutes and were often the last job a pull request waited for.
+
+This is the list that skips the checks whole (`cannot_change_the_administration`
+in the rule). What it shares with the themes' list is written once there
+(`cannot_change_a_site`):
+
+| Path | Why it cannot change the administration or its checks |
+|---|---|
+| `crates/*/tests/` | Integration tests and their fixtures. None is among the inputs Cargo lists for the `trovato` binary (`target/debug/trovato.d`) or for the eleven plugins the seeded site installs (`target/wasm32-wasip1/release/<plugin>.d`). The specs name two such files in comments and read none. |
+| `crates/kernel-test-common/src/` | A development dependency only: not in `cargo tree -p trovato-kernel -e normal,build`, and not among those inputs. |
+| `verification/`, `deploy/`, `docs/` but `docs/admin/`, `changelog.d/`, `upgrading.d/` | Not among those inputs (a unit test of the kernel includes `verification/schema.txt`, the binary does not), and neither the jobs, their scripts, the seed scripts and their fixtures nor the specs read them. |
+| `*.md` at the root of the repository | The same. A crate's README is not on the list: two are compiled in. |
+| `.cargo/advisory-db-pin` | Read by the security audit's scripts alone. |
+
+Two entries of the themes' list are not here. The seeded site installs compiled
+plugins (`tests/admin-a11y/scripts/seed-plugins.txt`), so `plugins/*/src/` can
+change it. `tests/admin-a11y/routes.mjs` takes the pages to open from
+`docs/admin/inventory.md`, and `aria.spec.mjs` names `docs/admin/screen-reader/`,
+so nothing under `docs/admin/` skips the checks. A unit test follows the jobs,
+every script they run and the specs with their imports, and fails when one of them
+names a path on the list outside a comment. To add a path, bring what the themes'
+list asks for, with the plugins' inputs too.
 
 `light` stays because many of the specs run in it alone. `rtl` was chosen on
 2026-12-30 by reading every run of a pull request or `main` in which these checks
@@ -276,11 +301,17 @@ those all that failed or were cancelled, 1,837 runs in all.
 
 `rtl` also failed alone in seven runs for reasons that are not accessibility: a
 form that timed out (6) and a rate limit. So what a pull request without a
-stylesheet can no longer show is mostly a page that scrolls sideways at 320 px,
+stylesheet does not show is mostly a page that scrolls sideways at 320 px,
 the menu of a narrow screen, and a contrast that only dark colors break. `main`
 and the nightly run show it.
 
-`admin-a11y-modes` takes the answer and names the parts
+The job `admin-a11y-modes` and the parts are skipped only on the answer `none` of a
+`changes` job that succeeded. `a11y-kernel` is built all the same, and the job
+`Admin accessibility` still runs: it passes then only when that kernel passed and
+both the others were skipped, and its summary says that nothing was checked, and
+why. A part that was skipped for any other reason fails it.
+
+Otherwise `admin-a11y-modes` takes the answer and names the parts
 (`scripts/ci-admin-a11y-modes.sh`); one it cannot read, that names a mode the
 checks do not have, or that lacks `light` or `rtl`, is every mode. It is a job of its own so that `a11y-kernel`,
 which the theme checks and the Cluster job wait for too, never waits for
@@ -295,14 +326,61 @@ every part passed and every test was counted.
 `crates/ci-tools/`: the shared fixture and the CI, which both passes stand on.
 Every other pull request runs each integration test once.
 
+### The Pagefind Harness and the release build
+
+A pull request runs the harness only when it touches what the harness reads, and the
+release build never (B575cf): together they cost about 30 runner minutes. In the 600 newest CI runs before the rule
+neither failed once. In the failed runs read back to 2026-12-03, `Build` failed on four pull requests' runs, and another job showed
+the same error each time. The harness failed in 22: once on a download, once on a
+kernel that compiled nowhere, and 20 times on what it alone shows. Nineteen of
+those were its own lock file, stale after a dependency changed, and one a field
+added to a struct in `cron/`. Each of the 20 changed a path that still runs it.
+
+**Pagefind Harness** ([what it proves](design/incremental-search-index.md#the-harness))
+runs when a changed path is one of these (`runs_the_harness` in the rule):
+
+- `crates/pagefind-harness/` and `crates/search-index/`;
+- `crates/kernel/src/search/`, the files of `crates/kernel/src/cron/` that build
+  the index, and the other kernel files that code calls to choose an item's text,
+  fields and comments and to write a field as text (`HARNESS_FILES`). Unit tests
+  read what that code calls and what `cron/` holds, and fail on a file that is
+  neither on the list nor named there as left out. Left out are the item service,
+  which decides what a visitor may see from a database the harness's tests do not
+  have, plain types, what a page draws around a field's text (scripts, widths,
+  maps), the files a plugin declares its display in, and the scheduled work that
+  is no search (`cron/tasks.rs`, `cron/tap_turns.rs`);
+- any `Cargo.toml`, `Cargo.lock` or `build.rs`, `rust-toolchain.toml`,
+  `clippy.toml`, `.rustfmt.toml`, `.cargo/` but its advisory pin. The harness has
+  a lock file of its own, which a new dependency of the kernel makes stale;
+- the `Dockerfile` (it names the Pagefind release), `ci.yml`, a script the job
+  runs, the Flake gate's tool in `crates/ci-tools/`, or the rule itself.
+
+It also runs when the [Flake gate](#the-flake-gate) selects one of its tests, which
+can happen with none of those paths changed: the gate selects a test that shares a
+word with a changed helper or fixture. So the rule asks the gate's own selection
+(`selected_harness_test`), and a selection that fails runs the job. On a pull
+request the gate waits for the harness's artifact only when a test of the harness
+itself changed, and its `--or-build` wait ends when the job has ended, skipped or
+not, so it never waits for an artifact that will not come.
+
+The harness builds the kernel, so any other kernel change that breaks it (a renamed
+function, say) shows on `main` first.
+
+**Build** compiles the kernel with `--release`, and the plugins. It runs on every
+push to `main` and every dispatched run. Nothing reads what it makes, and Build
+tests builds the same plugins by the same script, which a unit test and
+`scripts/ci-check-plugin-build-parity.sh` hold. On a pull request the kernel is
+compiled for release only by the Cluster image job, when the change reaches
+something that build treats differently ([the list](#the-cluster-jobs-image)).
+`./scripts/pre-commit-check.sh --full` still does it locally.
+
 ### One pass
 
-Until B575bx every pull request ran the integration tests twice on one database,
-to catch a test that leaves something behind and fails the second time. It cost
-nothing in waiting when it was added, and two to three minutes a shard; by
-2026-12-29 it was six to ten minutes on each of six runners that every open
-pull request shares. `main` still runs both passes, and so do a dispatched run and a
-pull request that touches the fixture or the CI. On the others, the Flake gate
+A second pass of the integration tests on the same database catches a test that
+leaves something behind and fails the second time. It costs six to ten minutes on
+each of six runners that every open pull request shares (measured 2026-12-29), so
+most pull requests run one pass (B575bx). `main` runs both, and so do a dispatched
+run and a pull request that touches the fixture or the CI. On the others, the Flake gate
 runs each test the pull request adds or changes on one database, two copies at
 once and 20 times when its time budget allows, at least once when it does not
 ([The flake gate](#the-flake-gate)), and the nightly [flake hunt](#the-flake-hunt) runs both
@@ -313,7 +391,7 @@ Each shard works the answer out itself, from its own checkout, while it would
 only wait for Build tests (`scripts/ci-test-passes.sh`): a shard that needed the
 `changes` job could not start before that job had found a runner. It writes the
 number to `passes.txt` beside its timings. Only a 1 there puts the time budgets
-in their one pass mode; without it, a missing second pass fails as it always did.
+in their one pass mode; without it, a missing second pass fails.
 In that mode every limit is the same, and:
 
 - the single pass counts twice wherever a budget counts two;
@@ -358,7 +436,12 @@ the script's own directory, a variable in front of it or not; one put together
 some other way it cannot see. A list of changed files that cannot be read builds
 the image too.
 
-So what a pull request may no longer show is a fault only the release build
+It also builds it when a changed Rust file outside a crate's `tests/` names
+`debug_assertions`, before the change or after it (`profile_code`): such code is
+compiled in one profile and not in the other, so a pull request that edits it
+compiles the kernel for release before it merges.
+
+So what a pull request may not show is a fault only the release build
 brings out while nothing on the list changed: one of the optimized profile, of
 Debian's libraries, or of a file `.dockerignore` keeps from the build. It shows
 on `main`.
@@ -489,11 +572,9 @@ the exclusion, or when `site-manifests.yml` stops covering the directory.
 
 ### Compile once
 
-Until B219 every Test shard compiled: shard 1 the library unit tests, shard
-2 the binary targets', shard 3 the doc tests, and each its own share of the
-integration targets as one bundle. That was five to ten of each shard's 17
-to 27 minutes, and four runners compiled the kernel library and the test
-fixture four times. Now:
+The Test shards compile nothing. If each built its own share, every runner would
+compile the kernel library and the test fixture again, five to ten minutes a
+shard (B219). Instead:
 
 - **One build of the integration targets.** `PREBUILD` gives
   `scripts/ci-test-shard.sh` every target, not one shard's, and it builds
@@ -549,12 +630,12 @@ fixture four times. Now:
 shard by itself, as it always did; that is what a local run, the Coverage
 job and the flake hunt use.
 
-**The shard count** is the Test job's matrix, `shard: [1, 2, 3, 4]`,
+**The shard count** is the Test job's matrix, `shard: [1, 2, 3, 4, 5, 6]`,
 the one place it is set: `TOTAL_SHARDS` (the partition), the job names and
 the Test time budgets job read it as `strategy.job-total`. To measure
 another count, change that list on a branch and push; "Where a Test shard's
 minutes go" below has the counts B219 measured. The flake hunt keeps its own
-four shards: it builds its own share, as a shard did before B219, and runs
+four shards: it builds its own share and runs
 it many times, and a schedule runs no Build tests to hand it binaries.
 
 **Disk.** One runner linking every test binary once ran out of space, which
@@ -730,9 +811,8 @@ requests from a branch of this repository, while the repository variable
 Everything else goes to `ubuntu-latest`, pushes to `main` by anyone else
 included, the advisory pin bump bot (`trovato-pin-bump[bot]`) among them:
 the hook below refuses any actor but `jeremyandrews`, so such a push sent to
-`ks-amd64` would fail Build tests and every shard waiting for its artifact,
-as the bot's merges did until S25j gave the `push` clause the actor test
-the other clauses had. The expression only routes: a pull request can
+`ks-amd64` would fail Build tests and every shard waiting for its artifact.
+The expression only routes: a pull request can
 rewrite it. The control is the runner's job started hook,
 which fails any job before its first step unless the repository, the
 event (push, pull request, dispatch), the actor, the triggering actor and
@@ -750,7 +830,7 @@ runner taken from a context value alone, such as `${{ inputs.runner }}`.
 `/cache`, checks the commit out in it, installs the toolchain
 `rust-toolchain.toml` pins (with `wasm32-wasip1`) and keeps `target/` warm
 between jobs; the step prints `/cache`'s owner and mode and `nproc` before
-it. The test binaries carry their build's paths (`CARGO_MANIFEST_DIR` and
+it, and how long the claim took after it, with a warning over 5 minutes. The test binaries carry their build's paths (`CARGO_MANIFEST_DIR` and
 `CARGO_BIN_EXE_<name>` are compiled in) and the shards run them at
 `/home/runner/work/trovato/trovato`, so the next step copies the slot's
 sources to that path with their times, links `target/` there to the slot's
@@ -804,6 +884,28 @@ the usual case: the slots are shared, and on
 their slot. The incremental data also added 13 GiB to `target/`, which the
 slot script deletes whole over 40 GiB. It would be worth another look if a
 slot were ever tied to a branch.
+
+**A cold slot takes the job up to about 24 minutes.** Measured on
+2027-01-01 from empty target directories, the same sources one build after the
+other on a runner that shared its machine, in both orders (B686):
+
+| Run | Dev profile | Plugins | Integration build | CPU |
+|---|---|---|---|---|
+| 53110312728, first | Before B686 | 49 s | 894 s | 4613 s |
+| 53110312728, second | With the crates B686 optimizes | 51 s | 991 s | 4930 s |
+| 53086527769, first | With the crates B686 optimizes | 100 s | 1144 s | 5438 s |
+| 53086527769, second | Before B686 | 58 s | 1001 s | 5371 s |
+
+The claim, the pack and the upload are about 170 s more, so a cold job took 18.5
+to 20.5 minutes before B686 and 20 to 23.5 with it. Some did not fit the job's
+limit of then, 21 minutes; it is 60 since B691 ("The budgets", below). Two pairs
+cannot say how much of the difference is B686's. On a machine with 32 cores the
+integration build took 1331 and 1418 s of CPU time with the profile before, and
+1350, 1353 and 1455 s with this one: 1% more on average, where the same sources
+differ by 7% from one build to the next. Optimizing the two `sqlx` crates at level
+1 instead of 3 saved nothing (1373 and 1402 s). What would end cold builds is a slot that
+never starts empty, such as one seeded from another slot's `target/`, and that is
+the runner image's `claim-slot.sh`, not this repository's.
 
 **Rollback.** Set `TROVATO_SELF_HOSTED` to anything but `on`, or delete
 it, and every run goes back to `ubuntu-latest` at once; reverting the pull
@@ -940,8 +1042,8 @@ file is stale, listed in `CONTRIBUTING.md`, "When you merge `main`".
 ### How the guards run
 
 The binaries in `crates/ci-tools` are built once per job and then called
-directly, never through `cargo run`, which ran a Cargo build on every call:
-a compile in the Format job, which had no build cache, and a freshness check
+directly, never through `cargo run`, which runs a Cargo build on every call:
+a compile in a job with no build cache, and a freshness check
 of about a third of a second on each of the image guard's 47 cases in the
 macOS bash job (B575ad). `scripts/ci-tools-bin.sh`, sourced, defines `ci_tools_build`, which runs `cargo build --locked -p trovato-ci-tools`
 and exports one variable per binary (`CI_CHECK_IMAGE_REGISTRIES`,
@@ -1021,20 +1123,19 @@ local run, the flake hunt) works as below.
   other's; the same shard twice at once is not supported. While the file
   exists, a local `cargo test` of the kernel builds and runs it too.
 
-Every target used to be a crate that compiled the same generic code of the
+A target built on its own is a crate that compiles the same generic code of the
 fixture, axum, sqlx and tokio, and a link of a ~170 MB binary: 3.2 s of a
-four core runner each (`@per_target`), over 89 targets a shard. Locally, 39
+four core runner each. Locally, 39
 small targets took 146 CPU-seconds and 17 s to build at `-j4`; the same files
-as one bundle 13 CPU-seconds and 8 s. On CI the first passes' building went
-from 349 to 568 s a shard (`main` 47877529952) to 48 to 205 s (47890022149).
+as one bundle 13 CPU-seconds and 8 s. On CI the first passes' building was 349 to
+568 s a shard without bundles (`main` 47877529952) and 48 to 205 s with them
+(47890022149).
 
-The Coverage job uses the bundle too, since B575f: under the environment
+The Coverage job uses the bundle too: under the environment
 `cargo llvm-cov show-env` sets, a test process started from the bundle writes
-its profile where `cargo llvm-cov report` reads it. Before, it built one
-instrumented binary per target, about 95 a shard: 8 to 13 minutes of a green
-shard's 21 to 24, some 60 GB of the runner's disk, and the cause of the
-shards cut at the job limit in December 2026
-(`docs/design/ci-flakes-2026-12/b575f-before.md`). `BUNDLE=0` turns the
+its profile where `cargo llvm-cov report` reads it. One instrumented binary per
+target would cost 8 to 13 minutes a shard and some 60 GB of the runner's disk
+([the measurement](design/ci-flakes-2026-12/b575f-before.md)). `BUNDLE=0` turns the
 bundle off for `scripts/ci-test-shard.sh` run directly; the Coverage shard
 always runs it bundled.
 
@@ -1074,6 +1175,10 @@ A target may join when every test in it:
   else: no whole listing, no count of statements, events or log lines;
 - changes no setting, plugin, language or default role that another test reads,
   no environment variable, and installs no process wide logger;
+- spends no rate limit it shares: a request that is counted by address or by
+  account comes from an address (`common::test_ip_for`) or an account
+  (`common::username`) of its own, since thirty runs of a group fit into a minute
+  and ten confirmations a minute are let through from one address;
 - runs no cron and no queue, and does not depend on what a shared cache holds:
   a neighbour may fill it or empty it at any time. A test may drop a cache whose
   next reader only fills it again, as `gather_permission_test` does with the
@@ -1104,10 +1209,10 @@ which `scripts/ci-test-shard.sh` starts a shard at its `@coverage_shard`
 seconds of `.config/ci-test-weights.txt` instead of at 0. So a target can be in
 different shards of the two jobs; in each, it is in exactly one.
 
-Shard 1 has such a line (B219c). It used to run every library unit test under
-instrumentation on top of an equal share of the integration targets, and in
-73 runs of 2026-12-22 and 23 it took a median of 20.6 minutes against 16.0 to
-17.0 for the other five, and was the slowest in 56. The phases, in seconds,
+Shard 1 has such a line (B219c), because it also runs every library unit test under
+instrumentation. With an equal share of the integration targets on top, it took a
+median of 20.6 minutes against 16.0 to 17.0 for the other five in 73 runs of
+2026-12-22 and 23, and was the slowest in 56. The phases, in seconds,
 medians of 40 runs (16 for shards 4 to 6):
 
 | Shard | Unit build | Unit tests | Integration build | Integration targets | Report |
@@ -1141,6 +1246,17 @@ surplus; divide it by what a second of weight takes under instrumentation
 offset, 0.46 in December 2026, as the weights count two passes and Coverage
 runs one).
 
+### The database of a CI job
+
+`scripts/ci-database-role.sh` makes the tests' role. In the jobs that run the
+integration targets (Test, Coverage, Flake hunt and Flake gate), whose step sets
+`CI_DATABASE_TUNING`, it also turns off what only matters to a server that has to
+survive a power cut (`fsync`, `synchronous_commit`, `full_page_writes`) and just
+in time compiling (`jit`), which spends 200 ms on a query of 5 ms when a
+neighbour's rows make a table look large (B686). A CI database lives as long as
+its job. Neither changes a plan or an answer, and no test of what survives a crash
+exists that could miss them. Every other job keeps the server's own settings.
+
 ### The shared fixture is a library
 
 Every integration target is its own test binary, and every binary compiles
@@ -1148,25 +1264,22 @@ what it includes. The shared fixture (`TestApp`, `shared_app`, `run_test` and
 the rest) is the crate `trovato-kernel-test-common`, in
 `crates/kernel-test-common`, so it is compiled once per shard;
 `crates/kernel/tests/common/mod.rs` re-exports it, and a test file still says
-`mod common;`. Until B396 it was that module's own source, compiled again into
-each of some 250 binaries: 3.6 of a binary's 4.4 seconds to build, and with
-four build jobs, building every kernel test binary took 336 s against 111 s
-now (measured locally, 2026-12-01). Put new shared helpers in the crate, not
+`mod common;`. As that module's own source it would be compiled again into every
+binary: 3.6 of a binary's 4.4 seconds to build, and 336 s against 111 s to build
+some 250 kernel test binaries with four build jobs (measured locally, 2026-12-01). Put new shared helpers in the crate, not
 in a file beside `mod.rs`; a file there is compiled into every binary that
 includes it.
 
-The price is on the library unit tests (shard 1's step until B219, the
-Unit tests job's since). The crate is a dev-dependency of the kernel and
+The price is on the library unit tests (the Unit tests job). The crate is a dev-dependency of the kernel and
 depends on the kernel library, and cargo builds every dev-dependency before
-a package's unit tests, so the kernel's `--lib` unit test build now waits for
-the kernel library instead of building beside it. That step went from about
-185 s to about 280 s.
+a package's unit tests, so the kernel's `--lib` unit test build waits for
+the kernel library instead of building beside it: about 280 s, against about 185 s.
 
 ### Four tests at a time inside a target
 
 `scripts/ci-test-shard.sh` sets `RUST_TEST_THREADS=4`, the runner's core
-count. Every `TestApp` opens a pool of up to 25 connections against a Postgres
-allowing 100, and with more threads the busiest targets (`config_storage_test`)
+count. Every `TestApp` has a pool of up to 25 connections, opened as its tests ask
+for them (B686), against a Postgres allowing 100, and with more threads the busiest targets (`config_storage_test`)
 time out waiting for one. Set the variable to run more or fewer.
 
 Tests that share site-wide state take a `static` lock, and two things about
@@ -1215,7 +1328,9 @@ against itself.
 `opt-level = 3` in the dev profile. Most of a test's CPU is in those two, and
 this cuts it about three times. Optimizing every dependency cuts it further but
 triples a cold dependency build in CI; the comment there has the numbers. The
-workspace's own crates still build unoptimized.
+workspace's own crates still build unoptimized. So are the template parser's look
+at the stack, what a connection to PostgreSQL computes to prove its password and
+SHA-256 (B686): a start of the app is mostly those.
 
 Build tests, Unit tests and Doc tests also build with line tables instead
 of full debug info (`CARGO_PROFILE_DEV_DEBUG`): backtraces keep their files
@@ -1594,12 +1709,26 @@ What a job may take:
 
 | Job | Budget | Where |
 | --- | --- | --- |
-| A Test shard | 70 minutes: 40 to wait for Build tests (its own step cancel: Build tests' 21 and 19 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
+| A Test shard | 109 minutes: 79 to wait for Build tests (its own step cancel: Build tests' 60 and 19 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
-| Build tests | 21 minutes: expected 8, 14 with a cold cache, 11 to 14 on the self hosted runner when it shares its machine, plus half | `timeout-minutes` on the Build tests job |
-| The integration build | 12 minutes, expected 9 to 11 on a shared machine: over it a warning, never a failure | `WARN_OVER_SECONDS` in Build tests, `scripts/ci-slow-build.sh` |
+| Build tests | 60 minutes, to catch a hang only: the slowest slot claim seen (14) and the slowest cold job seen (24) fit with room to spare. Expected 8, 14 with a cold cache, 11 to 14 on the self hosted runner when it shares its machine | `timeout-minutes` on the Build tests job |
+| The claim of a build slot | 5 minutes, expected under half a minute: over it a warning, never a failure | `WARN_OVER_SECONDS` in Build tests' *Claim a cache slot* step |
+| The integration build | 12 minutes, expected 9 to 11 on a shared machine: over it a warning, never a failure | `WARN_OVER_SECONDS` in Build tests' *Build the integration tests* step, `scripts/ci-slow-build.sh` |
+| The Flake gate's wait for Build tests | 89 minutes: a Test shard's 79, and 10 for the CI run to appear | `timeout-minutes` on its *Wait for Build tests of the CI run* step in `flake-gate.yml` |
 | Cluster image | 40 minutes: expected up to 30 (a change to a dependency; under 20 when none changed) | `timeout-minutes` on the Cluster image job |
 | Cluster | 40 minutes: expected under 10 | `timeout-minutes` on the Cluster job |
+
+A job that waits for Build tests must not give up before Build tests is
+cancelled, or a slow build fails every shard. So the waits are derived from the
+Build tests limit, and move with it: `scripts/ci-scripts-test.sh` fails when a
+step that runs `scripts/ci-wait-prebuilt.sh` has less than that limit and 19
+minutes of queueing (and 10 more where it first looks for the CI run), or its
+job less than 30 minutes after the wait. The 19 minutes cover the longest queue
+seen (18.5), not any queue: when Build tests starts later than that after a
+shard, and then takes close to its whole limit, the shard gives up first. Until B691 the limit was 21 minutes,
+the usual time plus half. On 2027-01-01 and 02 it cancelled four builds that
+were only slow: two had waited 14 minutes for a slot (runs 53204063944 and
+53204109548), and two built for 17 (runs 53217374000 and 53221503129).
 
 nextest marks a unit test SLOW in the log after 10 s (`slow-timeout` in the
 `ci` profile, `.config/nextest.toml`). The 30 s limit is the gate's, and it
@@ -1667,7 +1796,7 @@ shard's test binaries, and on shard 4 the kernel library too.
 | | 4 | 60 | 372 | 32 | 361 | 367 | 19.6 min |
 
 B219 tried three counts, one run each, on a busy account (other runs' jobs
-queued beside these), and kept four, the lowest pull request wall clock:
+queued beside these), and four gave the lowest pull request wall clock:
 
 | Shards | Run | Wall | The run ended on | Test shards' end, from Build tests' start | Own work per shard, normalized |
 | --- | --- | --- | --- | --- | --- |
@@ -1686,66 +1815,39 @@ A new count changes each shard's share of the targets, so set the `shard`
 budget again from that count's runs (.config/ci-budgets.txt says how it
 was set); the `@per_target` weight is per target and holds at any count.
 
-B619a (2026-12-18) went to six. The suite had grown about a quarter since
-B219, and the busiest of four shards logged 1054 to 1085 s against the
+The count is six (B619a, 2026-12-18), because the suite is about a quarter larger
+than in that table. The busiest of four shards logged 1054 to 1085 s against the
 1100 s `shard` budget on eight green `main` runs (the *Shard time budget*
-lines of 49927087467 to 50195777736), so pull requests went red on the
-budget with every test green; the Test shards had also become the end of
-the run (27 to 31 minutes on pull requests, Coverage ending three to eight
-minutes before them). Replayed on those runs with the refreshed weights,
-the busiest of five shards measures 830 to 875 s, 24.5% to 20.5% under the
-budget, and of six 687 to 740 s, at least a third under it. Five was not
-taken: a replay is not a measurement, and the suite's total moves about
+lines of 49927087467 to 50195777736), and with four the Test shards were the
+last thing a pull request waited for. Replayed on those runs with the refreshed
+weights, the busiest of five shards measures 830 to 875 s, 24.5% to 20.5% under the
+budget, and of six 687 to 740 s, at least a third under it. Five is not
+enough: a replay is not a measurement, and the suite's total moves about
 3% from run to run (4101 to 4217 s over those runs), about 25 s on a fifth
 of it, five times the 5 s by which the worst replay cleared a fifth of
-headroom. The Coverage job moved with the Test job, so it does not become
+headroom. The Coverage job has the same count, so it does not become
 the end of the run instead. The measurement is in `.config/ci-budgets.txt`,
 above `shard`.
 
-Run 46748047179, the same change before the `--workspace` fix below, took
-18.3, 20.7, 15.0 and 14.2 minutes. Against 45438628822, the pass 1 and 2
-test time per shard roughly doubled (104 new targets, about 470 s a pass in
-all), and the build grew with the number of binaries until the fixture
-stopped being compiled into each.
-
-B396 found three causes for the growth from 20 minutes to 27. Building was
-the largest: each new test file paid about six seconds of compiling
-`tests/common` again, and some 100 were added in a week (see "The shared
-fixture is a library"). Shards 1 and 2 compiled the kernel library twice,
-because their unit step selected the whole workspace and the integration step
-selected packages with `-p`, which resolves other features (an earlier package turned
-on clap's `env`); `scripts/ci-test-shard.sh` now passes `--workspace`. And
-`@shard4` was 0 though shard 4 builds the kernel library and waits for the
-disk before its first test, so it was planned three minutes of tests too
-many. `field_index_test`, the slowest target, now copies one seeded template
-database per test instead of seeding twelve, which took it from 146 to 174 s
-to 71 s over both passes.
-
-B488 found building had grown again, to 350 to 570 s of each first pass on
-2026-12-07: 54 more targets at 3.2 s of building each, and the `trovato`
-binary compiling the whole kernel a second time (and shard 2's `--bins` step
-a third, to run the library's unit tests again). The binary now links the
-library, and each shard's kernel targets build as one bundle (above); the
-first passes' building went to 48 to 205 s. Shard 1's unit step is the
-`--lib` unit tests, waiting for the kernel library, and is now the longest
-pre-test step; it is outside the shard budget.
+Three things keep CI from building anything twice. `scripts/ci-test-shard.sh`
+builds with `--workspace`, because selecting packages with `-p`
+resolves other features (one package turns on clap's `env`) and compiles the kernel
+library again. The `trovato` binary links the library rather than compiling the
+kernel a second time. And each run's kernel targets build as bundles (above), not
+as a binary each. Tests that need a prepared database copy one seeded template
+instead of seeding their own: `field_index_test` takes 71 s that way over both
+passes, against 146 to 174 s.
 
 Runner speed alone moves a shard by two minutes or so: run 46754833195's
 tests took a fifth longer than 46748047179's on the same commit's partition.
-A shard that restores no cache (8 of 25 shard starts in the runs above, most
-of them before B371 stopped pull requests saving caches) spends another four
-to six minutes building dependencies. B219 took both the building and the
-unit and doc steps off the shards (backlog key `ci-split-unit-doc-job` was
-the second): Build tests, Unit tests and Doc tests run beside them, and a
-cold cache now costs Build tests its minutes, not every shard.
+The building and the unit and doc tests are not on the shards: Build tests, Unit
+tests and Doc tests run beside them, so a cold cache costs Build tests four to six
+minutes of building dependencies, not every shard.
 
 ## Keeping tests short
 
-The 30 s line shows one slow test. It did not stop the growth B396 undid:
-no test crossed it, and the time came from many tests under it, from
-building a binary per new test file, and from weights that no longer matched
-the targets. The only signal was the 30 minute cancel, after the cause had
-merged. Four more gates now read the timings each shard records, never a
+The 30 s line shows one slow test. It cannot show growth that comes from many tests
+under it, or from weights that do not match the targets. So four more gates read the timings each shard records, never a
 job's wall clock, so a set of artifacts always gets the same answer. Their
 numbers live in one file, `.config/ci-budgets.txt`, with the runs they were
 measured on. `scripts/ci-time-budgets.sh` reads it for the gates,
@@ -1778,16 +1880,13 @@ How each one measures:
   added 24 s of test time and 10 s of wall time), which is also about all it
   costs the shard. What the shard pays in wall time is the shard gate's.
 - **Shard** adds `pass-1.time` and `pass-2.time`, which
-  `scripts/ci-test-shard.sh` writes (`PASS_TIME_FILE`): since B219 each
+  `scripts/ci-test-shard.sh` writes (`PASS_TIME_FILE`): each
   pass runs the shard's targets from Build tests' binaries, building
-  nothing (until then the first pass built and linked the shard's test
-  binaries, and shard 4's the kernel library too, which had a budget of its
-  own, `shard4`). Setup and the wait for Build tests are left out; they
+  nothing. Setup and the wait for Build tests are left out; they
   vary with the runner and the queue, not with the tests. `cache-hit.txt`
   says whether the passes ran on an exact rust-cache (`true` or `false`;
   anything else fails), and a shard over `shard_wall` without one is reported,
-  not failed: the dependency build used to be in the first pass. Since B219
-  the passes compile nothing, whatever Build tests restored, so the Test
+  not failed. The passes compile nothing, whatever Build tests restored, so the Test
   job always writes `true` and that overrun always fails.
 - **Weights drift** and **Suite ratchet** need every shard, so they run in
   the *Test time budgets* job, which downloads every `test-timings-shard-N`
@@ -1797,10 +1896,9 @@ How each one measures:
   baseline, also when a shard failed its own budget, and lists what is over a
   limit without blocking.
 - **Suite ratchet** measures the code, not the runner. GitHub's runners come
-  in two kinds about 30% apart, so the four shards' wall time moved by about
-  15% between runs of the same code, three times the 5% tolerance: the gate
-  failed B380a, B419b and BG4f for the runner they drew, and the baseline was
-  raised over noise twice. Since B488 it adds up each shard's
+  in two kinds about 30% apart, so the shards' wall time moves by about
+  15% between runs of the same code, three times the 5% tolerance. So it adds up
+  each shard's
   targets' time over both passes (`pass-N.txt`), divided by the shard's
   **runner index**: the median, over the shard's targets weighted at
   `index_min` (5) seconds or more in `.config/ci-test-weights.txt`, of
@@ -1818,21 +1916,68 @@ How each one measures:
   and timeouts does not speed up on a fast runner, so on one its normalized
   time reads high; that is most of the noise left.
   The weights drift gate divides by the same index, so a target is held to
-  its weight on the weights' scale: before B488, seven of the eight pull
-  request runs that failed *Test time budgets* with every test green (B274,
-  B318, B468) failed drift, on targets whose weights were stale or whose
-  runner was slow. [The measurement](design/ci-time-2026-12.md) has the
+  its weight on the weights' scale and not on the runner's. [The measurement](design/ci-time-2026-12.md) has the
   runs, the replay and why the time grew.
+
+### Writing a test that costs little
+
+Almost every test that made the suite slow was written with care and passed its
+30 s line. What it cost came from its setup, not from what it checks. In the
+order to ask:
+
+1. **Does it need an app?** A rule that can be tested as a function belongs in a
+   unit test, which starts nothing.
+2. **Use the shared app.** `common::shared_app()` inside `common::run_test`. An
+   app of a test's own (`TestApp::new`, `with_config`, `for_site`) is a second
+   start; build one only for a setting that is read at start, and then one for
+   all the tests of the file that need the same setting.
+3. **Join a group.** A small target that meets the rules of
+   [Groups of small targets](#groups-of-small-targets) gets a line in
+   `.config/ci-test-groups.txt` in the pull request that adds it. Alone, most of
+   its time is the start of its app.
+4. **A database of your own is a copy, not a migration.**
+   `common::migrated_db::migrated_scratch_db("label")` copies a migrated
+   template that exists once per server; `ScratchDb::create` followed by
+   `run_migrations` applies every migration again. A test of one migration takes
+   `scratch_db_migrated_before("label", "name_of_the_migration")`, which copies
+   the database as it was just before it. Run the migrations by hand only when
+   running them is what the test checks.
+5. **Seed as few rows as still prove it, and seed them once.** Where a plan or
+   a limit needs many rows, find the number where the test starts to fail for
+   the wrong reason and stay a few times above it. When several tests need the
+   same rows, or indexes built over them, put them in one template and copy it
+   (`Fixture` in `field_index_test.rs`).
+6. **Wait for a fact, not for a time.** Ask whether the thing has happened
+   instead of sleeping until it must have. `common::settle_cache_generations()`
+   sleeps 750 ms each time, because it waits for other servers; a test that only
+   reads through its own app usually needs no wait, since a write clears the
+   cache of its own server before it returns.
+7. **Send independent requests side by side.** Hundreds of requests, commands or
+   timeouts that do not depend on each other need not queue. Keep in order what
+   has an order, and assert that every one of them was sent.
+
+Before a test is made cheaper, break the code it guards and see it fail, then do
+the same with the cheaper version. A test that got faster because it no longer
+looks is the one thing worse than a slow one.
+
+What made the most expensive targets slow, when B686 went through them:
+
+| Target | What its time went on | What it does now |
+| --- | --- | --- |
+| `group_conversation_plan_test` | A seed of 100,000 conversations, for two query plans | 20,000 conversations, where both plans still turn to a sequential scan without their indexes |
+| `permission_route_walk_test` | Every write route asked one after another, and 750 ms of sleep around each grant | Four requests at a time, and it asks whether the grant is in force |
+| `performance_test` | 750 ms of sleep before each measured page, and cleanups that changed the site under its neighbours | The fixture waits for the watcher's next two looks, with the watcher looking more often, and a cleanup takes the site to itself |
+| `field_index_test` | Every test built the same indexes over the same 12,000 items | Templates with the indexes built, and 1,200 items where no plan is read |
+| `site_audit_test` | Fourteen runs of the `trovato` program, one after another, each ending with a wait of a second | The next starts once the one before has recorded its change, and so during that wait |
+| `redis_stuck_test` | Real five second timeouts, waited out one test at a time | The same timeouts, waited out together |
+| `tag_move_test`, `tile_move_test`, `comment_move_test`, `menu_move_test` and about forty more | Every migration applied to an empty database, for each test | A copy of a template |
 
 ### What the gates measure since B575a, and why it is stable
 
 On an unchanged commit every gate gives the same verdict on any GitHub
-runner. Until B575a about four in ten CI runs were red and most of those
-were these gates judging the runner: in 10 of 18 failed runs of 2026-12-09
-and 10 a time gate was the only failure, and four went green on a rerun of
-the same commit. [The measurement](design/ci-flakes-2026-12/gate-inputs.md)
+runner. [The measurement](design/ci-flakes-2026-12/gate-inputs.md)
 rebuilt every gate's input from the job logs of 372 attempts and replayed
-the old and new gates on them. Two statistics do the work, both in
+on them these gates and the ones before them, which judged the runner too. Two statistics do the work, both in
 `measure` in `scripts/ci-time-budgets.sh`:
 
 - **A calibration for each target.** Each target's seconds are divided by
@@ -2005,7 +2150,7 @@ Each shard uploads its timings as the `test-timings-shard-N` artifact: one
 line per integration target per pass (`pass-N.txt`), one per integration test
 (`pass-N.tests`), each pass's seconds (`pass-N.time`), `passes.txt` (1 or 2, see
 [One pass](#one-pass); with 1, `again.list` and the times of what ran again), and
-`cache-hit.txt` (always `true` since B219, see "Shard" above). The Unit tests job uploads its two
+`cache-hit.txt` (always `true`, see "Shard" above). The Unit tests job uploads its two
 nextest JUnit reports as `unit-test-timings`, and the Doc tests job its
 `doc.txt` as `doc-test-timings`. To
 rebalance, take several recent runs' artifacts, divide each target's time
@@ -2014,21 +2159,20 @@ index`, with the runner index the suite gate prints), and set each target's weig
 runs. Dividing by the index keeps the weights on the scale they had, so the
 suite baseline stays comparable, and a target is not weighted by the kind of
 runner it last landed on. Set the `@shard` lines to what each shard's
-integration passes do besides its targets: since B219 a shard builds
-nothing, so each is 0 (until then shard 4 built the kernel library and
-fixture at the start of its first pass). After a refresh, run `scripts/ci-time-budgets.sh fit` over the same
+integration passes do besides its targets: a shard builds
+nothing, so each is 0. After a refresh, run `scripts/ci-time-budgets.sh fit` over the same
 runs' artifacts (a few dozen shards at least; a target needs eight) and
 write the scales it prints as each listed target's third column, then run
 it again until it prints the same: a scale takes its target out of the
 index, which moves the others a little. Set `@per_target` to what one more
-target costs a pass besides its tests: its building, until B219, and since
-then only starting its process. Count each fixed cost once, in `@shard` or in `@per_target`, never
+target costs a pass besides its tests, which is starting its process. Count each fixed cost once, in `@shard` or in `@per_target`, never
 both. The partition is longest first onto the least loaded shard, so the
 weights only need to be right relative to each other.
 
 The timeouts are budgets for a hang, not for a slow run: if the expected times
 move, move them too, to the new expected time plus half, and say so in their
-comments. A cold dependency cache (a new toolchain, a change to the dev
+comments. Build tests is the exception: its time varies too much for that, so
+its limit holds the slowest job seen, and the waits for it follow. A cold dependency cache (a new toolchain, a change to the dev
 profile) adds about six minutes to a Test shard. Caches are saved on `main`
 only: the repository has 10 GB of cache storage, and when pull requests saved
 their own copies they pushed `main`'s out, so `main`'s next run started cold.

@@ -16,6 +16,7 @@ use super::registry::{Registry, RegistryError};
 use crate::content::MAX_TITLE_LENGTH;
 use crate::content::PUBLISH_STAGES;
 use crate::content::WriteDenied;
+use crate::content::media_uploads::MediaUpload;
 use crate::content::owned_vocabulary;
 use crate::gather::types::{FilterValue, QueryContext};
 use crate::models::Item;
@@ -49,6 +50,7 @@ pub(super) fn register_all(registry: &mut Registry) -> Result<(), RegistryError>
     registry.register(proposal_get())?;
     super::item_ops::register(registry)?;
     super::content_type_ops::register(registry)?;
+    super::gather_ops::register(registry)?;
     super::image_style_ops::register(registry)?;
     super::menu_ops::register(registry)?;
     super::oauth_ops::register(registry)?;
@@ -256,6 +258,14 @@ pub(super) fn write_error(e: anyhow::Error) -> ToolError {
             _ => ToolError::conflict(refused.to_string(), None),
         };
     }
+    // A profile made or deleted as another item is.
+    if let Some(refused) = e.downcast_ref::<crate::content::profile_kind::ProfileRefused>() {
+        return ToolError::conflict(refused.to_string(), None);
+    }
+    // One whose account somebody is changing or deleting.
+    if let Some(held) = e.downcast_ref::<crate::content::profile_kind::AccountHeld>() {
+        return ToolError::conflict(held.to_string(), None);
+    }
     match e.downcast_ref::<WriteDenied>() {
         Some(denied) => ToolError::forbidden(denied.to_string()),
         None => internal(e),
@@ -309,6 +319,8 @@ pub(super) fn item_error(e: anyhow::Error, id: Uuid) -> ToolError {
         || e.is::<owned_vocabulary::TermsNotOwned>()
         || e.is::<crate::content::InvalidFieldValues>()
         || e.is::<crate::content::kind::LiveOnly>()
+        || e.is::<crate::content::profile_kind::ProfileRefused>()
+        || e.is::<crate::content::profile_kind::AccountHeld>()
         || e.downcast_ref::<crate::content::comment_kind::CommentRefused>()
             .is_some_and(|r| *r != crate::content::comment_kind::CommentRefused::Denied)
         || e.downcast_ref::<crate::content::menu_link_kind::MenuLinkRefused>()
@@ -491,6 +503,11 @@ struct ItemCreateInput {
     /// value, for the type's automatic address, if it has one. An address
     /// another item holds is refused.
     url_alias: Option<String>,
+    /// Media items to make with the item, from files uploaded already. Each is
+    /// named by its id in the Media field of `fields` it is for. Needs the
+    /// permission to create media.
+    #[serde(default)]
+    uploads: Vec<MediaUpload>,
 }
 
 pub(super) fn check_title(title: &str) -> Result<(), ToolError> {
@@ -556,12 +573,13 @@ fn item_create() -> Tool {
             let mut item = ctx
                 .state
                 .items()
-                .create_addressed(
+                .create_with_media(
                     create,
                     input.created,
                     input.moderation_state.as_deref(),
                     input.retention_days,
                     crate::content::item_alias::AliasWrite::requested(input.url_alias.as_deref()),
+                    input.uploads,
                     &ctx.user,
                 )
                 .await
@@ -608,6 +626,11 @@ fn item_create() -> Tool {
     })
     .with_describe(|ctx: ToolContext, input: ItemCreateInput| async move {
         check_title(&input.title)?;
+        // Nobody may, so it is no proposal either.
+        if input.content_type == crate::content::kind::PROFILE_TYPE {
+            let refused = crate::content::profile_kind::ProfileRefused::MadeWithAccount;
+            return Err(ToolError::invalid("/content_type", refused.to_string()));
+        }
         if ctx.state.content_types().get(&input.content_type).is_none() {
             return Err(ToolError::invalid(
                 "/content_type",
@@ -674,6 +697,11 @@ struct ItemUpdateInput {
     /// it. Omit it to leave it. In a stage it changes the stage's address only.
     /// An address another item holds is refused.
     url_alias: Option<String>,
+    /// Media items to make with the save, from files uploaded already. Each is
+    /// named by its id in the Media field of `fields` it is for. Needs the
+    /// permission to create media.
+    #[serde(default)]
+    uploads: Vec<MediaUpload>,
 }
 
 /// Whether a save was a revision pending in a stage rather than a change to
@@ -765,12 +793,13 @@ fn item_update() -> Tool {
             let mut item = ctx
                 .state
                 .items()
-                .update_addressed(
+                .update_with_media(
                     id,
                     update,
                     input.moderation_state.as_deref(),
                     input.write_stage,
                     crate::content::item_alias::AliasWrite::requested(input.url_alias.as_deref()),
+                    input.uploads,
                     &ctx.user,
                 )
                 .await
@@ -918,6 +947,16 @@ struct SearchInput {
     offset: Option<u32>,
 }
 
+/// What a search that failed tells the caller: why, if it took too long.
+fn search_failed(error: anyhow::Error) -> ToolError {
+    if crate::search::SearchTimedOut::is(&error) {
+        return ToolError::Unavailable {
+            message: crate::search::SearchTimedOut::TOLD.to_string(),
+        };
+    }
+    internal(error)
+}
+
 fn search_query() -> Tool {
     Tool::new(
         "search_query",
@@ -944,6 +983,12 @@ fn search_query() -> Tool {
                     format!("query exceeds maximum length of {MAX_QUERY_LENGTH} characters"),
                 ));
             }
+            if ctx.state.search().has_too_many_words(query).await {
+                return Err(ToolError::invalid(
+                    "/query",
+                    crate::search::too_many_words_told(),
+                ));
+            }
             let window = window(input.page, input.per_page, input.limit, input.offset);
             // The same visibility rule `/search` uses (B248).
             let visibility = ctx
@@ -953,17 +998,18 @@ fn search_query() -> Tool {
                 .await;
             // Unrecorded: search analytics counts what visitors type into the
             // site's search, and a tool call is not that.
-            let mut results = ctx
-                .state
-                .search()
+            let search = ctx.state.search();
+            let filter = crate::search::SearchFilter::default();
+            let found = search
                 .search_unrecorded(query, &visibility, window.per_page, window.offset)
                 .await
-                .map_err(internal)?;
-            results.results = ctx
+                .map_err(search_failed)?;
+            let results = ctx
                 .state
                 .items()
-                .filter_search_results(results.results, &ctx.user)
-                .await;
+                .shown_search_results(search, found, &visibility, &filter, &ctx.user)
+                .await
+                .map_err(search_failed)?;
             page_of(Page::new(
                 results.results,
                 u64::try_from(results.total).unwrap_or(0),
@@ -1735,5 +1781,27 @@ mod write_error_tests {
         }
         let status = super::write_error(refused().into()).to_app_error().status();
         assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    }
+
+    /// A profile whose account is held is a conflict that says to try again, never an
+    /// internal failure.
+    #[test]
+    fn a_profile_whose_account_is_held_is_a_conflict() {
+        let held = crate::content::profile_kind::AccountHeld;
+        for error in [
+            super::write_error(held.into()),
+            item_error(held.into(), uuid::Uuid::nil()),
+        ] {
+            assert_eq!(
+                error.to_app_error().status(),
+                axum::http::StatusCode::CONFLICT
+            );
+            match error {
+                ToolError::Conflict { message, .. } => {
+                    assert!(message.contains("try again"), "{message}");
+                }
+                other => panic!("expected a conflict, got {other:?}"),
+            }
+        }
     }
 }

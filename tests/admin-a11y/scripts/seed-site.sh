@@ -26,12 +26,22 @@ done
 "$TROVATO" generate --items 40 --comments 60 --tags 24 --users 30 \
     --admin-password "$ADMIN_A11Y_PASSWORD"
 
+# gen_admin signs in with a password alone (see the script for why).
+TROVATO="$TROVATO" "$(dirname "$0")/admin-without-second-factor.sh"
+
 # A menu of the site's own: only such a menu has a page to delete it on.
 "$TROVATO" config import tests/admin-a11y/fixtures/bg100/config
 
+# Two links in that menu, one under the other (specs/bg15v.spec.mjs).
+"$TROVATO" config import tests/admin-a11y/fixtures/bg15v/config
+
 # A shipped content type the site has changed: only such a type can be put back
-# as shipped, on a page of its own.
+# as shipped, on a page of its own. The same of the type's search weights, one of
+# which it sets.
 "$TROVATO" config import tests/admin-a11y/fixtures/bg57s5/config
+
+# The same of a shipped gather, core.all_items.
+"$TROVATO" config import tests/admin-a11y/fixtures/bg57s7/config
 
 # Room for form posts at the pace of the checks.
 "$TROVATO" config import tests/admin-a11y/fixtures/limits/config

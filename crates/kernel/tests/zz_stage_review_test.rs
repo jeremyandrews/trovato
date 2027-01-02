@@ -220,17 +220,22 @@ async fn insert_alias(pool: &PgPool, stage: Uuid, source: &str, alias: &str) -> 
 async fn insert_link(pool: &PgPool, stage: Uuid, path: &str) -> Uuid {
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp();
-    sqlx::query(
-        "INSERT INTO menu_link (id, menu_name, path, title, stage_id, created, changed) \
-         VALUES ($1, 'main', $2, 'B429 link', $3, $4, $4)",
+    common::menu_links::put(
+        pool,
+        &[common::menu_links::Link {
+            id,
+            stage_id: stage,
+            created: now,
+            changed: now,
+            ..common::menu_links::Link::new(
+                trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                "main",
+                path,
+                "B429 link",
+            )
+        }],
     )
-    .bind(id)
-    .bind(path)
-    .bind(stage)
-    .bind(now)
-    .execute(pool)
-    .await
-    .expect("create menu link");
+    .await;
     id
 }
 
@@ -382,7 +387,7 @@ async fn cleanup(pool: &PgPool, seed: &Seed) {
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM menu_link WHERE id = ANY($1)")
+    sqlx::query("DELETE FROM item WHERE kind = 7 AND id = ANY($1)")
         .bind(vec![seed.new_link, seed.doomed_link])
         .execute(pool)
         .await
@@ -424,12 +429,13 @@ async fn rows_of(pool: &PgPool, seed: &Seed) -> String {
             .fetch_all(pool)
             .await
             .unwrap();
-    let links: Vec<(Uuid, Uuid, String)> =
-        sqlx::query_as("SELECT id, stage_id, path FROM menu_link WHERE id = ANY($1) ORDER BY id")
-            .bind(vec![seed.new_link, seed.doomed_link])
-            .fetch_all(pool)
-            .await
-            .unwrap();
+    let links: Vec<(Uuid, Uuid, String)> = sqlx::query_as(common::menu_links::sql(
+        "SELECT id, stage_id, path FROM {links} l WHERE id = ANY($1) ORDER BY id",
+    ))
+    .bind(vec![seed.new_link, seed.doomed_link])
+    .fetch_all(pool)
+    .await
+    .unwrap();
     let deletions: Vec<(String, String)> = sqlx::query_as(
         "SELECT entity_type, entity_id FROM stage_deletion WHERE stage_id = $1 ORDER BY 1, 2",
     )
@@ -906,7 +912,7 @@ fn discarding_a_staged_item_removes_it_and_its_staged_references_only() {
 
             assert_eq!(stage_of(&app.db, "item", seed.new_item).await, None);
             assert_eq!(stage_of(&app.db, "url_alias", seed.new_alias).await, None);
-            assert_eq!(stage_of(&app.db, "menu_link", seed.new_link).await, None);
+            assert_eq!(stage_of(&app.db, "item", seed.new_link).await, None);
             assert_eq!(
                 seeded_live_rows(&app.db, &seed).await,
                 live_before,
@@ -972,7 +978,7 @@ fn discarding_a_staged_deletion_removes_only_the_deletion() {
                 Some(LIVE_STAGE_ID)
             );
             assert_eq!(
-                stage_of(&app.db, "menu_link", seed.doomed_link).await,
+                stage_of(&app.db, "item", seed.doomed_link).await,
                 Some(LIVE_STAGE_ID)
             );
             assert_eq!(
@@ -1004,12 +1010,13 @@ async fn seeded_live_rows(pool: &PgPool, seed: &Seed) -> String {
             .fetch_all(pool)
             .await
             .unwrap();
-    let links: Vec<(Uuid, Uuid, String, Option<Uuid>)> =
-        sqlx::query_as("SELECT id, stage_id, path, parent_id FROM menu_link WHERE id = $1")
-            .bind(seed.doomed_link)
-            .fetch_all(pool)
-            .await
-            .unwrap();
+    let links: Vec<(Uuid, Uuid, String, Option<Uuid>)> = sqlx::query_as(common::menu_links::sql(
+        "SELECT id, stage_id, path, parent_id FROM {links} l WHERE id = $1",
+    ))
+    .bind(seed.doomed_link)
+    .fetch_all(pool)
+    .await
+    .unwrap();
     format!("{items:?}\n{aliases:?}\n{links:?}")
 }
 
@@ -1198,10 +1205,7 @@ async fn trovato(database_url: &str, args: &[&str]) -> Ran {
 #[test]
 fn the_cli_reviews_publishes_and_discards() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("b429_stage_cli").await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("migrate the scratch database");
+        let db = common::migrated_db::migrated_scratch_db("b429_stage_cli").await;
         let url = db.url();
         let seed = seed(db.pool(), "b429cli").await;
         let machine: String =

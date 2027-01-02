@@ -31,6 +31,69 @@ then says how many items hold a value it now refuses. Those items keep their
 values, and an edit that leaves the value as it is still saves; an edit that
 changes it must meet the rule.
 
+## Who sees a field of a profile
+
+The fields of the content type Profile have a choice more, "Who sees this", on the
+same form. Manage fields shows it for each field.
+
+| Choice | Who sees the field | Stored as `visibility` |
+|---|---|---|
+| Everybody who may see the profile | whoever holds `access user profiles`, a visitor too when visitors hold it | `public` |
+| People who are signed in | those of them who are signed in | `members` |
+| Only the person and who administers accounts | the person, and holders of `administer users`, who see every field whatever is chosen | `private` |
+
+A new field is the last until you choose another. What you close is gone at once, from
+pages that were kept for visitors too. A listing that filters or sorts people by a field
+leaves out, for a viewer who may not see that field, everybody but themselves. While a
+plugin that decides field access is missing or fails, it leaves them out as well.
+
+A link field that names an item of the site shows the link to who may open that item.
+Listings cannot filter or sort people by such a link, include anything matched by it, offer
+it as a choice, or show its text alone: there the field counts as empty, for administrators
+too. A link to an address works as any value does.
+
+Deleting a field keeps what people said in it, and shows it to nobody, administrators
+included. It is in each person's own download. A new field of the same name shows it
+again, to those you choose for that field.
+
+The six fields about notifications offer no choice: how somebody is told of things is
+always their own. People fill in their profile on their account page, `/user/profile`,
+which says under each field who sees it, with "at most" where a limit of the field, or a
+plugin that decides field access, may keep it from more. While such a plugin is
+missing or fails, the fields are off that page and off everybody's profile until it is
+repaired, and only administrators still see them; the rest of the page still saves. A
+field cannot have a name that page has for the account: `name`, `mail`, `display_name`,
+`timezone`, `data_retention_days` or `current_password`, nor `title`, `status`, `log`,
+`op` or `fields`, nor one that starts with an underscore.
+
+A profile is not moderated: its type has no such setting, because a person saves their own.
+
+A required field asks for its value from who fills it in or already did: a person who
+left it empty can still save the rest of that page.
+
+Only a field that everybody who may see the profile sees can have the rule `unique` (no
+two people with one value), and a public field with it tells anybody who edits a profile
+that a value is taken; a field that has the rule cannot be closed, nor be limited to some
+roles on the Field access tab, until the rule is gone. A plugin that decides field access
+is not checked for this: one that hides a public field with the rule from somebody lets
+that person find out by guessing, so do not give the rule to a field such a plugin
+narrows.
+
+### Pictures and files on a profile
+
+A profile takes no new Media field, nor a field of sections with one in it: Manage fields
+does not offer it, and a configuration file that adds one is refused. Who may open a file
+follows from the site's content that shows it, and does not yet follow a profile. A field
+a site has already stays, and says to the person who fills it in who sees it on the
+profile and who can open the file: whoever added it, whoever manages media or files, and
+others only where the site's content shows it.
+
+Long text, sections, blocks and a page layout can still show a picture by its address, and
+the field's sentence is about the text alone. Such a picture opens for whoever added it
+and whoever manages media or files, even in a field that only the person sees. For
+everybody else it is not found, even in a field everybody sees, unless content they may
+see shows it as well.
+
 ## On a content type
 
 Structure, Content types, Edit (`/admin/structure/types/{type}/edit`).

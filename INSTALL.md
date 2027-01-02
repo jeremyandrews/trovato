@@ -1,4 +1,4 @@
-# Installing Trovato CMS
+ A value of commas only refuses to start. |See [docs/deployment/human-check-slot.md](docs/deployment/human-check-slot.md). |# Installing Trovato CMS
 
 This guide walks through a fresh installation of Trovato CMS from source.
 
@@ -12,7 +12,13 @@ docker compose exec dev bash
 # Full Rust toolchain available inside the container
 ```
 
-See [Docker Development Guide](docs/docker-development.md) for details.
+To try the newest release without building anything, run `docker compose --profile full up` and
+open http://localhost:3001. `TROVATO_TAG=nightly` in `.env` runs the newest build of `main` instead.
+In both, PostgreSQL and Redis are published on this machine only, until `POSTGRES_BIND` or
+`REDIS_BIND` in `.env` [opens one](docs/docker-development.md#opening-a-database-port).
+
+See [Docker Development Guide](docs/docker-development.md) for details. The published image runs as
+user 10001, not as root: [what it may write, and how to hand it a volume](docs/deployment/container-user.md).
 
 ## Prerequisites
 
@@ -60,6 +66,19 @@ DATABASE_MAX_CONNECTIONS=10
 RUST_LOG=info,sqlx=warn
 ```
 
+Then give the site its encryption key. Every administrator needs a second factor
+(an authenticator app on a phone, or a passkey), and an authenticator app needs
+`ENCRYPTION_KEY`. Generate one and add it to `.env`:
+
+```bash
+echo "ENCRYPTION_KEY=$(openssl rand -hex 32)" >> .env
+```
+
+Keep a copy of it with your other secrets: an account's authenticator app opens
+with this key alone. Without it nobody can set up an authenticator app, only a
+passkey, which works over `https://` or on `localhost`; where neither works the
+administrator is not asked for a second factor, and every admin page says so.
+
 ### Optional Settings
 
 | Variable | Default | Description |
@@ -70,7 +89,7 @@ RUST_LOG=info,sqlx=warn
 | `RUST_LOG` | `info,sqlx=warn` | Log filter, in `RUST_LOG` format; `info,tower_http=debug,sqlx=warn` also logs every request at DEBUG |
 | `PLUGINS_DIR` | `./plugins` | Plugin search path. Several directories may be given, separated by `:`. List the directory of the plugins that ship with Trovato first: a plugin whose name starts with `trovato_` or `test_` loads from the first directory only, and a name held by two directories loads from neither, unless `PLUGIN_OVERRIDES` lists it. |
 | `PLUGIN_OVERRIDES` | *(empty: none)* | Plugin names, comma separated, that a directory other than the first of `PLUGINS_DIR` may provide. A listed `trovato_` or `test_` name loads from there, and of two directories holding a listed name the later one wins. It never allows a name the kernel uses for itself. See [plugin names](docs/plugin-development.md#plugin-names). |
-| `UPLOADS_DIR` | `./uploads` | Path for file uploads. The server checks at startup that it can write, read and delete a file there, and refuses to start if it cannot. |
+| `UPLOADS_DIR` | `./uploads` | Path for file uploads. The server checks at startup that it can write, read and delete a file there, and refuses to start if it cannot. Where the directory belongs to another user, it prints the `chown` to run. |
 | `FILES_URL` | `/files` | Base URL that uploaded files are served under |
 | `UPLOAD_MAX_FILE_SIZE` | `10MiB` | The largest upload this process accepts, in bytes or with a `KiB`, `MiB` or `GiB` suffix (`25MiB`). Administrators can set lower limits, site wide, per file type group and per role, on `/admin/config/media`, never higher ones. A value above `1GiB`, or one that is not a size, refuses to start. **An upload is held in memory** (the request body, then the file, which can be copied once more to strip image metadata), so the number of uploads that can run at once times this value must fit in the memory you give the process; raise it only as far as that allows. |
 | `FILE_STORAGE` | `local` | Where uploads are kept: `local` (the `UPLOADS_DIR` directory) or `s3` (an S3 compatible bucket, below). Any other value refuses to start. |
@@ -100,6 +119,8 @@ RUST_LOG=info,sqlx=warn
 | `FILE_SCAN_ON_ERROR` | `refuse` | What a scanner error (its own error answer, a trap, a timeout, an unreadable answer) means: `refuse` the file, or `accept` it (the file row then records the verdict `error`). |
 | `FILE_SCAN_OVERSIZE` | `refuse` | What a file over `FILE_SCAN_MAX_BYTES` means: `refuse` it, or `hash_only`: ask only providers that need the hash, and refuse when there are none. |
 | `FILE_SCAN_MAX_BYTES` | `5MiB` | The most bytes a scanner is handed, as bytes or with a `KiB` or `MiB` suffix. The server refuses to start above 6,242,304 bytes (6 MiB less 48 KiB), what fits the 8 MiB tap input limit once base64 encoded, and says so. |
+| `SLOT_FORM_HUMAN_CHECK` | `builtin` | Which provider shows and verifies the human check an anonymous visitor passes on the marked forms: `builtin` (shows nothing, changes nothing) or `plugin:<machine name>`; exactly one. A named plugin must be installed, enabled and offer the `form.human_check` slot, or the server refuses to start. Its sources join the Content-Security-Policy at startup, so a change of provider, or of its sources, needs a restart. See [docs/deployment/human-check-slot.md](docs/deployment/human-check-slot.md). |
+| `HUMAN_CHECK_FORMS` | `comment_form,user_register,user_password_reset_request,trovato_contact_message` | The form ids the human check guards, comma separated; set, it replaces the default list. Only anonymous visitors are challenged. Sign in (`user_login`) is left out by default because its lockout already limits guessing. A value of commas only refuses to start. |
 | `TRUSTED_PROXIES` | *(empty: trust none)* | Reverse proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed, as comma-separated addresses and CIDR ranges. See "Behind a reverse proxy" below. |
 | `PLUGIN_HTTP_PRIVATE_ALLOW` | *(empty: no plugin reaches one)* | Lets one named plugin reach one named private or loopback destination and port over HTTP, for example a self-hosted Varnish cache: `<plugin>@<destination>:<port>` entries, comma-separated. See [docs/plugin-development.md](docs/plugin-development.md#reaching-private-addresses-from-plugins). |
 | `CLIENT_IP_STORAGE` | `full` | How much of a client address is stored: `full`, `truncated` or `none`. See "Client addresses and privacy" below. |
@@ -110,7 +131,7 @@ RUST_LOG=info,sqlx=warn
 | `TIMER_MIN_REPEAT_SECS` | *(none)* | Shortest repeat interval a timer may have, in seconds, overriding the throttle (default 60). |
 | `TIMER_MAX_PAYLOAD_BYTES` | *(none)* | Largest JSON payload a timer may carry, overriding the throttle (default 4096, at most 65536). |
 | `JWT_SECRET` | *(none)* | Required for OAuth2 plugin (min 32 bytes) |
-| `ENCRYPTION_KEY` | *(none)* | Optional master key for secrets encrypted at rest, such as the key of an account's authenticator app (without it nobody can set up two-factor authentication at `/user/two-factor`, and an account that has it cannot sign in except with a passkey) and the AI provider keys typed on the admin screen (without it a provider's key can only be named as an environment variable, and a hosted site, which has no such choice, cannot have AI at all): 32 bytes as 64 hex characters or base64, e.g. `openssl rand -hex 32`. Malformed refuses startup. Back it up; changing it makes sealed values unreadable, and the accounts with two-factor authentication then need `trovato user reset-second-factor <user>` |
+| `ENCRYPTION_KEY` | *(none)* | Master key for secrets encrypted at rest; set it on every site (see step 2). It seals the key of each account's authenticator app (without it nobody can set up two-factor authentication at `/user/two-factor`, so an administrator, whose role requires a second factor, can only register a passkey, and an account that has an app cannot sign in except with a passkey; where passkeys do not work either, the second factor is not asked for and every admin page says so) and the AI provider keys typed on the admin screen (without it a provider's key can only be named as an environment variable, and a hosted site, which has no such choice, cannot have AI at all): 32 bytes as 64 hex characters or base64, e.g. `openssl rand -hex 32`. Malformed refuses startup. Back it up; changing it makes sealed values unreadable, and the accounts with two-factor authentication then need `trovato user reset-second-factor <user>` |
 | `UPDATE_CHECK` | `1` | Whether the kernel may check for Trovato releases. Set to `0` (or `false`/`off`/`no`) for a deployment that must make no outbound requests at all. See "Update checks" below. |
 | `UPDATE_CHECK_INTERVAL_SECS` | `86400` | Minimum seconds between update checks |
 | `UPDATE_CHECK_ENDPOINT` | GitHub's latest-release API | The endpoint the check asks. Configurable so a test can point it at a local server. |
@@ -590,6 +611,17 @@ contact email.
 **Step 4 &mdash; Complete:** Installation is finished. Follow the links to
 visit your site or the admin dashboard.
 
+**First sign in:** open `/admin` and sign in with the account from step 2. Your
+administrator role requires a second factor, so the site takes you to
+**Two-factor authentication** first. Type your password, scan the QR code with an
+authenticator app (the one in your password manager, or an app such as Google
+Authenticator, Microsoft Authenticator or 2FAS on your phone), and type the six
+digit code it shows. Save the ten recovery codes the page shows you once, then
+follow **I have saved my recovery codes** to the admin pages. From then on you
+sign in with your password and a code from the app. To turn the requirement off
+for a role, untick **Requires a second factor** on its form at
+`/admin/people/roles`.
+
 ## 6b. Unattended Install (no browser)
 
 A container stack has nobody to open a browser at the web installer, so
@@ -616,6 +648,9 @@ trovato install \
 See [docs/cli-reference.md](docs/cli-reference.md#trovato-install) for every
 flag and the matching environment variables, and for passing the password
 through a file instead of stdin.
+
+Set `ENCRYPTION_KEY` in the container's environment as well (step 2): `trovato
+install` cannot write it, and says so when it is missing.
 
 ## 7. Verify
 

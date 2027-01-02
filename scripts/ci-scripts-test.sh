@@ -18,9 +18,10 @@
 # (scripts/ci-check-docker-recipe.sh), and the compose host port check
 # (scripts/ci-check-host-ports.sh), the Markdown inputs check
 # (scripts/ci-check-md-inputs.sh), the gha cache-to check
-# (scripts/ci-check-no-gha-cache-to.sh), the self hosted trigger check
+# (scripts/ci-check-no-gha-cache-to.sh), the pinned actions check
+# (scripts/ci-check-pinned-actions.sh), the self hosted trigger check
 # (scripts/ci-check-self-hosted-triggers.sh) and its actor check (crates/ci-tools,
-# run as its binary), the image contents check
+# run as its binary), that what waits for Build tests outlasts its limit, the image contents check
 # (scripts/ci-check-image-contents.sh), the Cluster job's choice of image and
 # the image it assembles (scripts/ci-cluster-source.sh, ci-cluster-image.sh,
 # ci-image-plugins.sh), the Rollback job's scripts (scripts/ci-build-previous.sh,
@@ -33,7 +34,8 @@
 # docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh)
 # and the import memory script's database handling (scripts/import-memory.sh)
 # and the bash 3.2 check (scripts/ci-check-bash32.sh), and the advisory issue
-# (scripts/security-audit-issue.sh) and pin bump pull request
+# (scripts/security-audit-issue.sh), the .pot extractor (scripts/extract-pot.pl)
+# and pin bump pull request
 # (scripts/advisory-pin-pr.sh), against a stand-in `gh`. Fed
 # made-up cargo output, reports,
 # workflows and Dockerfiles, so it needs no database and builds only the
@@ -1364,6 +1366,8 @@ fresh 500 20; rm "$O/passes.txt"; expect "run again: without the mode fails" 1 r
 cat > "$WORK/changed-stub" <<'STUB'
 #!/usr/bin/env bash
 [ -z "${GITHUB_OUTPUT:-}" ] || echo "second_pass=stub" >> "$GITHUB_OUTPUT"
+# A shard asks for this answer alone: the others read the whole tree.
+[ "$*" = "pull_request 7 second_pass" ] || exit 3
 printf '%b' "$ANSWER"
 exit "${STUB_EXIT:-0}"
 STUB
@@ -1406,7 +1410,8 @@ if [ "$(grep -cE "^        if: .*needs\.test\.result == 'success'" "$WORK/budget
 
 # The last Admin accessibility job runs whatever became of its parts, a
 # cancelled run included, and its own check is run here on each outcome: only
-# modes, a kernel and parts that all succeeded pass.
+# modes, a kernel and parts that all succeeded pass, or a skip the `changes` job
+# succeeded in saying, with a kernel that passed (B575cd).
 a11y_verdict_always() {
   awk '
     /^  admin-a11y-all:/ { on = 1; next }
@@ -1427,6 +1432,19 @@ awk '/^  admin-a11y-all:/ { on = 1; next } on && /^  [a-z]/ { exit }
 expect "admin a11y: the modes, the kernel and every part passed" 0 env RESULTS="success success success" bash -e "$WORK/a11y-verdict.sh"
 for results in "success success failure" "success success cancelled" "success success skipped" "success failure skipped" "success cancelled skipped" "failure success skipped" "cancelled success skipped" "skipped success skipped" "success success " ""; do
   expect "admin a11y: '$results' fails" 1 env RESULTS="$results" bash -e "$WORK/a11y-verdict.sh"
+done
+a11y_verdict() { env CHANGES="$1" RULE="$2" RESULTS="$3" bash -e "$WORK/a11y-verdict.sh"; }
+expect "admin a11y: a skip the changes job said passes" 0 a11y_verdict success none "skipped success skipped"
+for results in "skipped failure skipped" "skipped cancelled skipped" "skipped skipped skipped" "success success success" "success success failure" "success success cancelled" "success success skipped" "failure success skipped" "cancelled success skipped" "skipped success failure" "skipped success success" ""; do
+  expect "admin a11y: '$results' where a skip was said fails" 1 a11y_verdict success none "$results"
+done
+for changes in failure cancelled skipped ""; do
+  expect "admin a11y: a skip from a changes job that is '$changes' fails" 1 a11y_verdict "$changes" none "skipped success skipped"
+  expect "admin a11y: every part passing after a changes job that is '$changes' passes" 0 a11y_verdict "$changes" none "success success success"
+done
+for rule in all '["light","rtl"]' "" '"none"' "none none"; do
+  expect "admin a11y: everything skipped on an answer of '$rule' fails" 1 a11y_verdict success "$rule" "skipped success skipped"
+  expect "admin a11y: every part passing on an answer of '$rule' passes" 0 a11y_verdict success "$rule" "success success success"
 done
 
 # The Test and Coverage jobs split over the same shards (B619a), Coverage's with
@@ -1515,9 +1533,10 @@ ci_concurrency_edit "a called workflow with a block fails" lean.yml 's/^jobs:/co
 &/'
 
 # ── the jobs a pull request may skip (B575bv) ────────────────────────────────
-# Coverage, the theme checks and the two cluster jobs, and no other job, read
-# the `changes` job's answers; each skips only on the `false` of a `changes` job
-# that succeeded, and the job that tests the cluster never does;
+# Coverage, the theme and the administration's checks, the two cluster jobs and
+# the Pagefind Harness, and no other job, read the `changes` job's answers; each skips only on the `false` of a `changes` job
+# that succeeded, and the job that tests the cluster never does; the release build
+# (Build) reads none and never runs on a pull request (B575cf);
 # that job runs on a pull request alone; and the theme checks' last job reports
 # through scripts/ci-theme-a11y-result.sh.
 #
@@ -1543,15 +1562,22 @@ skip_wiring() { # skip_wiring <ci.yml>
   split_jobs "$1"
   # The file names in the workflow's order, which is the order grep lists them in.
   readers=$(cd "$WORK/jobs" && xargs grep -lE 'needs\.changes|^    needs:.*[^a-z-]changes([^a-z-]|$)|^      - changes$' < "$WORK/jobs.list" | tr '\n' ' ')
-  if [ "$readers" != "coverage admin-a11y-modes admin-a11y-all theme-a11y-themes theme-a11y-all cluster cluster-image " ]; then echo "these jobs read the changes job: $readers"; ok=1; fi
+  if [ "$readers" != "coverage pagefind-harness admin-a11y-modes admin-a11y-all theme-a11y-themes theme-a11y-all cluster cluster-image " ]; then echo "these jobs read the changes job: $readers"; ok=1; fi
   if ! job_has changes -xF "    if: github.event_name == 'pull_request'"; then echo "changes' if: is not the expected one"; ok=1; fi
   if ! job_has coverage -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false') }}"; then echo "coverage's if: is not the expected one"; ok=1; fi
   if ! job_has theme-a11y-themes -xF "    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'none') }}"; then echo "theme-a11y-themes' if: is not the expected one"; ok=1; fi
   if ! job_has theme-a11y-all -F 'ci-theme-a11y-result.sh "$RULE" "$CHANGES" "$THEMES" "$KERNEL" "$PARTS" "$CHECKED"'; then echo "theme-a11y-all does not run ci-theme-a11y-result.sh"; ok=1; fi
   if ! job_has theme-a11y-themes -F './scripts/ci-theme-a11y-themes.sh "$RULE" "$CHANGES" | tee -a "$GITHUB_OUTPUT"'; then echo "theme-a11y-themes does not run ci-theme-a11y-themes.sh"; ok=1; fi
-  if ! job_has admin-a11y-modes -xF "    if: \${{ !cancelled() }}"; then echo "admin-a11y-modes' if: is not the expected one"; ok=1; fi
+  if ! job_has admin-a11y-modes -xF "    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.admin_modes != 'none') }}"; then echo "admin-a11y-modes' if: is not the expected one"; ok=1; fi
   if ! job_has admin-a11y-modes -F './scripts/ci-admin-a11y-modes.sh "$RULE" "$CHANGES" | tee -a "$GITHUB_OUTPUT"'; then echo "admin-a11y-modes does not run ci-admin-a11y-modes.sh"; ok=1; fi
   if ! job_has admin-a11y -xF '      MODES: ${{ needs.admin-a11y-modes.outputs.modes }}'; then echo "the administration's parts are not told the modes"; ok=1; fi
+  if ! job_has admin-a11y -xF "    if: \${{ !cancelled() && needs.admin-a11y-modes.result == 'success' && needs.a11y-kernel.result == 'success' }}"; then echo "admin-a11y's if: is not the expected one"; ok=1; fi
+  # In the step that gives the verdict and in the one that works the modes out.
+  local input
+  for input in 'RULE: ${{ needs.changes.outputs.admin_modes }}' 'CHANGES: ${{ needs.changes.result }}'; do
+    if [ "$(grep -cxF "          $input" "$WORK/jobs/admin-a11y-all")" != 2 ]; then echo "a step of admin-a11y-all is not told the answer: $input"; ok=1; fi
+  done
+  if [ "$(grep -cxF "        if: \${{ !cancelled() && needs.a11y-kernel.result == 'success' && steps.modes.outputs.skip != 'true' }}" "$WORK/jobs/admin-a11y-all")" != 3 ]; then echo "admin-a11y-all counts tests on a skip, or not otherwise"; ok=1; fi
   if ! job_has admin-a11y-all -F './scripts/ci-admin-a11y-result.sh "$RULE" "$CHANGES" "$CHECKED"'; then echo "admin-a11y-all does not run ci-admin-a11y-result.sh"; ok=1; fi
   if ! job_has admin-a11y-all -xF '          MODES: ${{ steps.modes.outputs.modes }}'; then echo "admin-a11y-all does not hold the reports to the modes it worked out itself"; ok=1; fi
   # The Test shards' passes: the condition of each step in the chain. What
@@ -1576,6 +1602,11 @@ Shard time budget|(steps.pass2.outcome == 'success' || $one)
 EOF
   if ! job_has test -xF '          echo "${PASSES:-2}" > target/ci-timings/passes.txt'; then echo "the Test job does not write its passes down, two unless told one"; ok=1; fi
   if ! job_has cluster-image -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.release_image != 'false') }}"; then echo "cluster-image's if: is not the expected one"; ok=1; fi
+  if ! job_has pagefind-harness -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.harness != 'false') }}"; then echo "pagefind-harness' if: is not the expected one"; ok=1; fi
+  if ! job_has pagefind-harness -xF "    needs: changes"; then echo "pagefind-harness does not wait for the changes job"; ok=1; fi
+  if ! job_has changes -xF '      harness: ${{ steps.decide.outputs.harness }}'; then echo "the changes job does not hand on the harness's answer"; ok=1; fi
+  # The release build reads no answer: every event but the nightly run and a pull request.
+  if ! job_has build -xF "    if: github.event_name != 'schedule' && github.event_name != 'pull_request'"; then echo "build's if: is not the expected one"; ok=1; fi
   if ! job_has cluster -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' }}"; then echo "cluster's if: is not the expected one"; ok=1; fi
   if ! job_has cluster -F 'ci-cluster-source.sh "$EVENT" "$CHANGES" "$WANTED" "$IMAGE" "$KERNEL" "$TESTS"'; then echo "cluster does not run ci-cluster-source.sh"; ok=1; fi
   return "$ok"
@@ -1589,12 +1620,26 @@ expect "skip: the workflow as committed passes" 0 skip_wiring "$ROOT/.github/wor
 skip_wiring_edit "coverage skipped on what a failed changes job had written fails" "s/(needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false')/needs.changes.outputs.coverage != 'false'/"
 skip_wiring_edit "the theme checks skipped on what a failed changes job had written fail" "s/(needs.changes.result != 'success' || needs.changes.outputs.themes != 'none')/needs.changes.outputs.themes != 'none'/"
 skip_wiring_edit "the release image skipped on what a failed changes job had written fails" "s/(needs.changes.result != 'success' || needs.changes.outputs.release_image != 'false')/needs.changes.outputs.release_image != 'false'/"
+skip_wiring_edit "the harness skipped on what a failed changes job had written fails" "s/(needs.changes.result != 'success' || needs.changes.outputs.harness != 'false')/needs.changes.outputs.harness != 'false'/"
+skip_wiring_edit "the harness skipped when the changes job failed or never ran fails" "/^  pagefind-harness:\$/,/^  editor:\$/s/needs.changes.result != 'success' || /needs.changes.result == 'success' \&\& /"
+skip_wiring_edit "the harness skipped with a changes job that failed, for want of !cancelled(), fails" "/^  pagefind-harness:\$/,/^  editor:\$/s/!cancelled() \&\& //"
+skip_wiring_edit "a harness that does not wait for the answer fails" "/^  pagefind-harness:\$/,/^  editor:\$/{/^    needs: changes\$/d;}"
+skip_wiring_edit "an answer on the harness that is not handed on fails" '/^      harness: /d'
+skip_wiring_edit "a release build on pull requests fails" "/^  build:\$/,/^  doc:\$/s/ \&\& github.event_name != 'pull_request'//"
+skip_wiring_edit "a release build on pushes alone fails" "/^  build:\$/,/^  doc:\$/s/if: .*/if: github.event_name == 'push'/"
 skip_wiring_edit "a Cluster job that is skipped with its image fails" "/^  cluster:\$/,/^  cluster-image:\$/s/if: .*schedule.*/if: needs.cluster-image.result == 'success'/"
 skip_wiring_edit "a Cluster job that does not check the results fails" 's/ci-cluster-source.sh/true/'
 skip_wiring_edit "a changes job that also runs on main fails" "/^  changes:\$/,/^  fmt:\$/s/if: github.event_name == 'pull_request'/if: github.event_name != 'schedule'/"
 skip_wiring_edit "the administration's kernel waiting for the changes job fails" 's/^    name: Accessibility kernel$/&\
     needs: changes/'
 skip_wiring_edit "the administration's modes skipped when the changes job is fail" "/^  admin-a11y-modes:\$/,/^  admin-a11y:\$/s/if: .*/if: needs.changes.result == 'success'/"
+skip_wiring_edit "the administration's checks skipped on what a failed changes job had written fail" "s/(needs.changes.result != 'success' || needs.changes.outputs.admin_modes != 'none')/needs.changes.outputs.admin_modes != 'none'/"
+skip_wiring_edit "the administration's parts starting when their kernel failed fail" "/^  admin-a11y:\$/,/^  admin-a11y-all:\$/s/ && needs.a11y-kernel.result == 'success'//"
+for input in RULE CHANGES; do
+  skip_wiring_edit "a verdict on the administration that is not told $input fails" "/^      - name: Every part passed\$/,/^        run:/{/^          $input: /d;}"
+  skip_wiring_edit "a last job whose modes step is not told $input fails" "/^        id: modes\$/,/^        run:/{/^          $input: /d;}"
+done
+skip_wiring_edit "a last job that leaves the count of the tests out for another reason fails" "s/steps.modes.outputs.skip != 'true'/steps.modes.outputs.skip == 'false'/"
 skip_wiring_edit "parts of the administration that are not told the modes fail" '/^      MODES: /d'
 skip_wiring_edit "a last job that takes the administration's modes from the parts' job fails" 's/steps.modes.outputs.modes/needs.admin-a11y-modes.outputs.modes/'
 skip_wiring_edit "a last job that does not work the administration's modes out fails" 's/ci-admin-a11y-result.sh/true/'
@@ -1655,6 +1700,17 @@ expect "admin a11y: the modes are said to be checked last, and only then" 0 last
 sed 's/^      - name: Say which modes were checked$/&\
         if: ${{ !cancelled() }}/' "$ROOT/.github/workflows/ci.yml" > "$WORK/said.yml"
 expect "admin a11y: saying so after a failed part fails" 1 last_step "$WORK/said.yml"
+# A skip: nothing is counted, and the last step says why.
+expect "admin result: a skip passes" 0 admin_result none success ""
+has "admin result: and the tests are not counted" "$WORK/admin.out" "skip=true"
+has "admin result: and the last step says why nothing was checked" "$WORK/admin.out" 'checked=The administration'"'"'s checks did not run: every file this pull request changes is on the list of paths that cannot change the administration (the job Which checks this change needs). They run in full on `main`.'
+expect "admin result: a skip with parts that were given modes fails" 1 admin_result none success "$PAIR"
+if [ -s "$WORK/admin.out" ]; then fail "admin result: and says no skip"; else pass "admin result: and says no skip"; fi
+for changes in failure cancelled skipped; do
+  expect "admin result: a skip from a changes job that is $changes fails" 1 admin_result none "$changes" ""
+  expect "admin result: every mode on a skip from a changes job that is $changes passes" 0 admin_result none "$changes" "$MODES4"
+  if grep -q "^skip=" "$WORK/admin.out"; then fail "admin result: and its tests are counted"; else pass "admin result: and its tests are counted"; fi
+done
 expect "admin result: every mode on main passes" 0 admin_result "" skipped "$MODES4"
 expect "admin result: every mode after a failed changes job passes" 0 admin_result "$PAIR" failure "$MODES4"
 expect "admin result: two modes after a failed changes job fail" 1 admin_result "$PAIR" failure "$PAIR"
@@ -1859,6 +1915,141 @@ expect "pinned: a short digest fails" 1 pinned 'FROM debian@sha256:e67eeead'
 expect "pinned: a tag after --platform fails" 1 pinned 'FROM --platform=linux/amd64 rust:1-bookworm AS chef'
 expect "pinned: a stage used before it is defined fails" 1 pinned 'FROM later
 FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS later'
+
+# ── ci-check-pinned-actions.sh (B681) ────────────────────────────────────────
+
+actions() { # actions <workflow text>: the check run on a directory holding it
+  rm -rf "$WORK/wf" && mkdir "$WORK/wf" && printf '%s\n' "$1" > "$WORK/wf/w.yml"
+  "$ROOT/scripts/ci-check-pinned-actions.sh" "$WORK/wf"
+}
+sha=11d5960a326750d5838078e36cf38b85af677262
+packages="permissions:
+  packages: write"
+steps="jobs:
+  a:
+    steps:"
+expect "actions: the repository's workflows pass" 0 "$ROOT/scripts/ci-check-pinned-actions.sh"
+for workflow in docker-publish ci-image-mirror advisory-pin-bump refresh-weights; do
+  sed -E 's/^( *(- )?uses: [^ @]+@)[0-9a-f]{40}.*/\1v4/' "$ROOT/.github/workflows/$workflow.yml" > "$WORK/$workflow.yml"
+  expect "actions: $workflow.yml with movable references fails" 1 "$ROOT/scripts/ci-check-pinned-actions.sh" "$WORK/$workflow.yml"
+done
+expect "actions: a pinned action in a writing workflow passes" 0 actions "$packages
+$steps
+      - uses: actions/checkout@$sha # v4.4.0"
+expect "actions: a tag in a writing workflow fails" 1 actions "$packages
+$steps
+      - uses: actions/checkout@$sha # v4.4.0
+      - name: Log in
+        uses: docker/login-action@v3"
+if grep -qF "w.yml:8: docker/login-action@v3 is not pinned" "$WORK/out"; then pass "actions: and the file and line are named"; else fail "actions: and the file and line are named"; sed 's/^/     /' "$WORK/out"; fi
+expect "actions: a tag in a read only workflow passes" 0 actions "permissions:
+  contents: read
+  packages: read
+  issues: write
+$steps
+      - uses: actions/checkout@v4"
+for grant in "contents: write" "id-token: write" "\"packages\": \"write\""; do
+  expect "actions: a job that grants $grant fails on a tag in another job" 1 actions "$steps
+      - uses: actions/checkout@v4
+  b:
+    permissions:
+      $grant"
+done
+expect "actions: a grant in an inline mapping counts" 1 actions "permissions: { issues: read, contents: write }
+$steps
+      - uses: actions/checkout@v4"
+expect "actions: write-all counts" 1 actions "permissions: write-all
+$steps
+      - uses: actions/checkout@v4"
+expect "actions: a grant in a comment does not count" 0 actions "permissions:
+  contents: read # never contents: write
+  # packages: write
+$steps
+      - uses: actions/checkout@v4"
+expect "actions: a minted app token counts" 1 actions "$steps
+      - uses: actions/create-github-app-token@$sha
+      - uses: actions/checkout@v5"
+expect "actions: a short SHA fails" 1 actions "$packages
+$steps
+      - uses: actions/checkout@11d5960"
+expect "actions: a branch whose name holds a SHA fails" 1 actions "$packages
+$steps
+      - uses: actions/checkout@v$sha"
+expect "actions: no reference at all fails" 1 actions "$packages
+$steps
+      - uses: actions/checkout"
+expect "actions: a value on the next line fails" 1 actions "$packages
+$steps
+      - uses: >-
+          actions/checkout@$sha"
+expect "actions: a quoted tag in an inline step fails" 1 actions "$packages
+$steps [{ name: x, \"uses\": 'actions/checkout@v4' }]"
+expect "actions: a quoted SHA passes" 0 actions "$packages
+$steps
+      - uses: \"actions/checkout@$sha\""
+expect "actions: a local action and a local workflow pass" 0 actions "$packages
+jobs:
+  a:
+    uses: ./.github/workflows/infrastructure.yml
+  b:
+    steps:
+      - uses: ./.github/actions/x"
+expect "actions: a reusable workflow at a branch fails" 1 actions "$packages
+jobs:
+  a:
+    uses: owner/repo/.github/workflows/x.yml@main"
+expect "actions: a docker image by tag fails" 1 actions "$packages
+$steps
+      - uses: docker://alpine:3"
+expect "actions: a docker image by digest passes" 0 actions "$packages
+$steps
+      - uses: docker://alpine:3@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e"
+expect "actions: a # inside a quoted name hides no step" 1 actions "$packages
+$steps
+      - { name: \"Build #1\", uses: actions/checkout@v4 }"
+expect "actions: a # inside a quoted name hides no grant" 1 actions "jobs:
+  a: { name: \"Build #1\", permissions: { issues: read, contents: write }, steps: [{ uses: actions/checkout@v4 }] }"
+expect "actions: a minting action named on the next line counts" 1 actions "permissions:
+  contents: read
+$steps
+      - uses:
+          actions/create-github-app-token@$sha
+      - uses: actions/checkout@v5"
+if grep -qF "w.yml:8: actions/checkout@v5 is not pinned" "$WORK/out"; then pass "actions: and the tag after it is named"; else fail "actions: and the tag after it is named"; sed 's/^/     /' "$WORK/out"; fi
+expect "actions: an action of another name given an app's private key counts" 1 actions "$steps
+      - uses: owner/mint@$sha
+        with:
+          private-key: \${{ secrets.K }}
+      - uses: actions/checkout@v5"
+expect "actions: a script that mints an app token counts" 1 actions "$steps
+      - uses: actions/checkout@v5
+      - run: |
+          curl -X POST https://api.github.com/app/installations/\$ID/access_tokens"
+expect "actions: a script that prints a grant makes no writer" 0 actions "permissions:
+  contents: read
+$steps
+      - uses: actions/checkout@v4
+      - run: echo 'contents: write'
+      - run: |
+          permissions:
+            contents: write
+      - run: echo 'permissions: write-all'"
+expect "actions: an input named like a grant makes no writer" 0 actions "$steps
+      - uses: actions/checkout@v4
+        with:
+          contents: write"
+expect "actions: a grant over several lines of a mapping counts" 1 actions "permissions: {
+  issues: read,
+  contents:
+    write }
+$steps
+      - uses: actions/checkout@v4"
+expect "actions: a grant by alias counts" 1 actions "env: &all
+  contents: write
+permissions: *all
+$steps
+      - uses: actions/checkout@v4"
+expect "actions: a missing file fails" 1 "$ROOT/scripts/ci-check-pinned-actions.sh" "$WORK/no-such.yml"
 }
 
 recipe_cases() {
@@ -2496,6 +2687,8 @@ expect "ports: the repository's compose files pass" 0 "$ROOT/scripts/ci-check-ho
 expect "ports: a default in the ephemeral range fails" 1 ports '      - "${CLUSTER_PG_PORT:-56432}:5432"'
 expect "ports: a plain host port in the ephemeral range fails" 1 ports '      - "40000:80"'
 expect "ports: one bound to an address fails too" 1 ports '      - "127.0.0.1:33000:9000"'
+expect "ports: one bound to a default address fails too" 1 ports '      - "${PG_BIND:-127.0.0.1}:${CLUSTER_PG_PORT:-56432}:5432"'
+expect "ports: a low port on a default address passes" 0 ports '      - "${PG_BIND:-127.0.0.1}:${CLUSTER_PG_PORT:-5432}:5432"'
 expect "ports: 32767 passes" 0 ports '      - "${P:-32767}:5432"'
 expect "ports: a plain low port passes" 0 ports '      - 8095:80'
 expect "ports: a single-quoted mapping in the range fails" 1 ports "      - '56432:5432'"
@@ -2647,46 +2840,132 @@ rm -rf "$WORK/sht-empty" && mkdir "$WORK/sht-empty"
 expect "self hosted: a directory with no workflow fails" 1 "$ROOT/scripts/ci-check-self-hosted-triggers.sh" "$WORK/sht-empty"
 
 # ── ci-check-image-contents.sh (B412) ───────────────────────────────────────
-# A stub docker: `image inspect` answers a size (or fails for a missing
-# image), and `run` runs the in-image check under sh with /app rewritten to
-# a made-up tree, so each requirement can be taken away in turn. The tree's
-# path has a space in it, so the rewrite must quote it.
+# A stub docker: `image inspect` answers a size or the image's user (or fails
+# for a missing image), and `run` runs the in-image check under sh with /app,
+# /data and /shared rewritten to a made-up tree, so each requirement can be taken
+# away in turn. The tree's path has a space in it, so the rewrite must quote it.
+# Whoever runs this owns the whole tree, so what is root's in the image is told
+# apart by a stand-in for `[ -O ]`, and a shipped directory by being read only.
+# Whether a file can be written is read from its mode, because root can write them
+# all. `run` with a volume is the server on one of root's.
 
 mkdir -p "$WORK/img/bin"
 cat > "$WORK/img/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 case "$1 $2" in
-  "image inspect") [ "${IMG_MISSING:-0}" = 1 ] && exit 1; echo 104857600; exit 0 ;;
+  "image inspect")
+    [ "${IMG_MISSING:-0}" = 1 ] && exit 1
+    case "$4" in *User*) echo "${IMG_USER-10001:10001}" ;; *) echo 104857600 ;; esac
+    exit 0 ;;
 esac
+if [ "$3" != --entrypoint ]; then
+  case "$*" in
+    *"/shared/pagefind:mode=700"*) chown="-R 10001:10001 /shared/pagefind" volume=closed ;;
+    *"--tmpfs /shared:"*) chown="10001:10001 /shared" volume=around ;;
+    *) chown="-R 10001:10001 /app/uploads" volume=uploads ;;
+  esac
+  if [ "${IMG_STARTS:-}" = "$volume" ]; then exit 0; fi
+  if [ "${IMG_SILENT:-}" = "$volume" ]; then echo "Permission denied"; else echo "  chown $chown"; fi
+  exit 1
+fi
 # run --rm --entrypoint sh <image> -c <script>
 script=${!#}
-exec sh -c "${script//\/app\//\"\$IMG_ROOT\"/}"
+script=${script//\/app\//\"\$IMG_ROOT\"/}
+script=${script//\/data\//\"\$IMG_ROOT\"/data/}
+script=${script//\/shared/\"\$IMG_ROOT\"/shared}
+script=${script//\[ -w \"\$f\" \]/[ -n \"\$(find \"\$f\" -prune -perm -200)\" ]}
+script=${script//\[ -O \"\$f\" \]/[ \"\$f\" = \"\$IMG_OWNED\" ]}
+# macOS find has no -readable.
+script=${script//! -readable/! -perm -400}
+exec sh -c "$script"
 STUB
 chmod +x "$WORK/img/bin/docker"
 img_tree() {
-  rm -rf "$WORK/img/with space/app"
-  local p
+  local p app="$WORK/img/with space/app"
+  [ ! -d "$app" ] || chmod -R u+rwX "$app"
+  rm -rf "$app"
+  mkdir -p "$app/uploads" "$app/static/pagefind" "$app/static/css" "$app/config" \
+    "$app/data/uploads" "$app/data/pagefind" "$app/shared" "$app/templates" "$app/themes" "$app/plugins"
   for p in trovato_field_access_ref trovato_mail_postmark; do
     mkdir -p "$WORK/img/with space/app/plugins/$p"
     touch "$WORK/img/with space/app/plugins/$p/$p.wasm" "$WORK/img/with space/app/plugins/$p/$p.info.toml"
   done
+  touch "$app/trovato"
+}
+# The shipped files read only, as they are to the image's user. What it may not
+# rename is so because of the sticky bit, which the stub shows as a directory
+# that is not there.
+img_ship() {
+  local app="$WORK/img/with space/app"
+  rm -rf "$app/static/css"
+  chmod a-w "$app/trovato" "$app/templates" "$app/themes" "$app/plugins"
 }
 img() { DOCKER="$WORK/img/bin/docker" IMG_ROOT="$WORK/img/with space/app" "$ROOT/scripts/ci-check-image-contents.sh" "$@"; }
-img_tree
+img_tree; img_ship
 expect "image: a complete image passes" 0 img x:local
 has "image: and its size is printed" "$WORK/out" "image x:local: 104857600 bytes (100 MiB)"
 expect "image: no image argument fails" 1 img
 IMG_MISSING=1 expect "image: a missing image fails" 1 img x:local
-rm "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm"
+img_tree; rm "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm"; img_ship
 expect "image: no field access module fails" 1 img x:local
 has "image: and names it" "$WORK/out" "missing: $WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm"
-img_tree; rm "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.info.toml"
+img_tree; rm "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.info.toml"; img_ship
 expect "image: no field access manifest fails" 1 img x:local
-img_tree; rm "$WORK/img/with space/app/plugins/trovato_mail_postmark/trovato_mail_postmark.wasm"
+img_tree; rm "$WORK/img/with space/app/plugins/trovato_mail_postmark/trovato_mail_postmark.wasm"; img_ship
 expect "image: no Postmark module fails" 1 img x:local
 has "image: and names it" "$WORK/out" "missing: $WORK/img/with space/app/plugins/trovato_mail_postmark/trovato_mail_postmark.wasm"
-img_tree; rm "$WORK/img/with space/app/plugins/trovato_mail_postmark/trovato_mail_postmark.info.toml"
+img_tree; rm "$WORK/img/with space/app/plugins/trovato_mail_postmark/trovato_mail_postmark.info.toml"; img_ship
 expect "image: no Postmark manifest fails" 1 img x:local
+img_tree; img_ship
+has "image: its user is printed" <(img x:local) "image x:local runs as user 10001:10001"
+IMG_USER="" expect "image: one with no user fails" 1 img x:local
+has "image: and says it would run as root" "$WORK/out" "::error::image x:local runs as 'root, because it names no user': the Dockerfile must end with USER 10001:10001"
+for u in root 0 0:0 root:root 00:10001; do
+  IMG_USER=$u expect "image: user $u fails" 1 img x:local
+done
+IMG_USER=trovato expect "image: a user by name fails, Kubernetes cannot check it" 1 img x:local
+IMG_OWNED="$WORK/img/with space/app/plugins" expect "image: plugins that are the server's own fail" 1 img x:local
+has "image: and are named" "$WORK/out" "the server could change it: $WORK/img/with space/app/plugins"
+chmod u+w "$WORK/img/with space/app/trovato"
+expect "image: a program the server can write fails" 1 img x:local
+img_tree; rmdir "$WORK/img/with space/app/static/pagefind"; img_ship
+expect "image: no directory for the search index fails" 1 img x:local
+has "image: and names it" "$WORK/out" "not writable, and the server writes it: $WORK/img/with space/app/static/pagefind"
+img_tree; touch "$WORK/img/with space/app/templates/page.html"; chmod 0 "$WORK/img/with space/app/templates/page.html"; img_ship
+expect "image: a template nobody can read fails" 1 img x:local
+img_tree; img_ship; mkdir "$WORK/img/with space/app/static/css"; chmod a-w "$WORK/img/with space/app/static/css"
+expect "image: shipped files the server could replace fail" 1 img x:local
+img_tree; img_ship
+for volume in uploads around closed; do
+  IMG_STARTS=$volume expect "image: starting on a volume of root's fails ($volume)" 1 img x:local
+  IMG_SILENT=$volume expect "image: a refusal without the chown fails ($volume)" 1 img x:local
+  has "image: and prints what it said ($volume)" "$WORK/out" "Permission denied"
+done
+chmod -R u+rwX "$WORK/img/with space/app"
+
+# ── docs/deployment/container-user.md ────────────────────────────────────────
+# The command that opens a volume's directories while servers run: it has to fail
+# when one could not be changed, or a rollout goes on with directories closed.
+# Run as the page has it, on a small tree, with a stand-in chown and chmod.
+HANDOVER="$ROOT/docs/deployment/container-user.md"
+mkdir -p "$WORK/hand/bin" "$WORK/hand/shared/one" "$WORK/hand/shared/two/three"
+for c in chown chmod; do
+  printf '#!/bin/sh\necho "%s $*" >> "$HAND_LOG"\n[ "$HAND_FAIL" != %s ]\n' "$c" "$c" > "$WORK/hand/bin/$c"
+  chmod +x "$WORK/hand/bin/$c"
+done
+HAND_CMD=$(sed -nE 's/^ *(find \/shared .*)$/\1/p' "$HANDOVER")
+hand() { : > "$WORK/hand/log"; (cd "$WORK/hand" && HAND_LOG="$WORK/hand/log" HAND_FAIL="${1:-}" PATH="$WORK/hand/bin:$PATH" sh -c "${HAND_CMD//\/shared/shared}"); }
+expect "handover: the command on the page runs" 0 hand
+expect "handover: one chown and one chmod, however many directories" 0 test "$(cut -d' ' -f1 "$WORK/hand/log" | sort | tr '\n' ' ')" = "chmod chown "
+expect "handover: every directory is in both" 0 test "$(grep -c 'shared.*shared/one' "$WORK/hand/log")" = 2
+expect "handover: a directory that keeps its owner fails" 1 hand chown
+expect "handover: one that keeps its mode fails" 1 hand chmod
+# The Job's list of arguments is the same command.
+HAND_JOB=$(sed -n '/command: \["find"/,/\]/p' "$HANDOVER" | tr -d '\n' | sed -e 's/^ *command: \[//' -e 's/\]$//' -e 's/, */ /g' -e 's/"//g')
+expect "handover: the Kubernetes Job runs the same command" 0 test "$HAND_JOB" = "$HAND_CMD"
+# A service behind a profile, as `trovato` in docker-compose.yml, stays down
+# unless it is named.
+expect "handover: compose starts the service it stopped" 1 grep -nE '^ *docker compose up -d *$' "$HANDOVER"
 
 # ── the Cluster job's image (B575by) ─────────────────────────────────────────
 # ci-cluster-source.sh: `prebuilt` only when everything says so, and an error
@@ -3212,6 +3491,33 @@ else fail "watchdog: the Coverage job's limit matches timeout-minutes ($cov_limi
 }
 
 local_script_cases() {
+# ── the .pot extractor (scripts/extract-pot.pl) ─────────────────────────────
+# A string continued across lines is one msgid, without the continuation; a
+# plugin's sentences in its `mod s` and a themed title after any status are
+# extracted.
+POT="$WORK/pot"
+mkdir -p "$POT/crates/kernel/src" "$POT/plugins/trovato_x/src"
+cat > "$POT/crates/kernel/src/a.rs" <<'RS'
+fn f() {
+    x.description("Starts on one line \
+                   and ends on the next.");
+}
+RS
+cat > "$POT/plugins/trovato_x/src/lib.rs" <<'RS'
+mod s {
+    pub const GROUPS: &str = "Kept in mod s";
+}
+const PLUGIN_NAME: &str = "not a sentence of the plugin's";
+fn g(status: u16) {
+    ApiResponse::themed_with_status(status, "Titled after a status", String::new());
+}
+RS
+perl "$ROOT/scripts/extract-pot.pl" "$POT" > "$WORK/pot.out" 2>&1 || fail "pot: the extractor runs"
+has "pot: a continued string is one msgid" "$WORK/pot.out" 'msgid "Starts on one line and ends on the next."'
+has "pot: a plugin's mod s sentence" "$WORK/pot.out" 'msgid "Kept in mod s"'
+has "pot: a themed title after a status that is not a number" "$WORK/pot.out" 'msgid "Titled after a status"'
+if grep -qF "not a sentence" "$WORK/pot.out"; then fail "pot: a constant outside mod s is not extracted"; else pass "pot: a constant outside mod s is not extracted"; fi
+
 # ── the Test job's step conditions (B371) ───────────────────────────────────
 # From the unpacking of the prebuilt tests on (the plugin build, before
 # B219), no step of the Test job may take the default `success()`
@@ -3951,6 +4257,28 @@ expect "runbook: no step of it is missing" 0 test "$(cat "$WORK/replay/steps")" 
 }
 
 ci_tools_cases() {
+# The database of a CI job: only a job that asks has its server tuned.
+DBR="$WORK/dbr"; mkdir -p "$DBR/bin"
+cat > "$DBR/bin/psql" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$DBR_LOG"
+case "$*" in
+  *temp_file_limit*) echo 5GB ;;
+  *) echo f ;;
+esac
+EOF
+chmod +x "$DBR/bin/psql"
+dbr() {
+  : > "$DBR/log"
+  env PATH="$DBR/bin:$PATH" DBR_LOG="$DBR/log" DATABASE_URL=postgres://app:x@localhost/t \
+    SUPERUSER_DATABASE_URL=postgres://root:x@localhost/t "$@" "$ROOT/scripts/ci-database-role.sh"
+}
+dbr_tuned() { grep -c "ALTER SYSTEM SET" "$DBR/log"; }
+expect "database role: a job that asks for nothing" 0 dbr
+if [ "$(dbr_tuned)" = 0 ]; then pass "database role: keeps its server's settings"; else fail "database role: keeps its server's settings"; fi
+expect "database role: a job that asks for the tuning" 0 dbr CI_DATABASE_TUNING=1
+if [ "$(dbr_tuned)" = 4 ]; then pass "database role: has its server tuned"; else fail "database role: has its server tuned"; fi
+
 # ── ci-check-image-registries (B575g, in Rust since B575u) ──────────────────
 # The cases are also the crate's unit tests (crates/ci-tools); here they run
 # through the binary, end to end. Built once, here, through
@@ -4198,6 +4526,10 @@ helper_left_nothing() {
 }
 expect "ci-tools-bin: a failed build unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-fail"
 expect "ci-tools-bin: a build naming no binary unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-nobin"
+# The real binary, asked as a Test shard asks: that answer and no other.
+expect "changed jobs: the second pass alone" 0 "$CI_CHANGED_JOBS" pull_request 7 second_pass
+if [ "$(grep -c "=" "$WORK/out")" = 1 ] && grep -q "^second_pass=" "$WORK/out"; then pass "changed jobs: and nothing else"; else fail "changed jobs: and nothing else"; fi
+expect "changed jobs: no other answer alone" 1 "$CI_CHANGED_JOBS" pull_request 7 harness
 expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_GATE_ISSUES" -a -x "$FLAKE_LINT" -a -x "$CI_CHECK_PENDING_LIST" -a -x "$CI_CHECK_SITE_MANIFESTS" -a -x "$CI_CHECK_CACHE_ENV" -a -x "$CI_CHECK_SELF_HOSTED_ACTOR" -a -x "$CI_CHECK_SHARED_FILES"
 
 # ── ci-check-shared-files (B625), through scripts/changelog-check.sh ────────
@@ -4567,6 +4899,7 @@ cat > "$WORK/wait/bin/sleep" <<'FAKE'
 #!/usr/bin/env bash
 n=$(($(cat "$WAIT_FAKE/sleep.calls" 2> /dev/null || echo 0) + 1))
 echo "$n" > "$WAIT_FAKE/sleep.calls"
+echo "$1" >> "$WAIT_FAKE/sleep.args"
 if [ "$n" = "${WAIT_TERM_AT:-}" ]; then kill -TERM "$PPID"; fi
 [ "$n" -le 300 ]
 FAKE
@@ -4855,6 +5188,119 @@ echo "$READY" > "$WAIT_DIR/artifacts.4"
 expect "wait: an empty ATTEMPT asks for the run's latest" 0 wait_prebuilt 7 ""
 if [ "$(calls run)" -ge 1 ]; then pass "wait: asking the run for it"; else fail "wait: asking the run for it"; fi
 
+# A long wait asks less often: 1,000 calls an hour are all the repository has.
+wait_scenario slows-down
+TERM_AT=63
+expect "wait: a wait past 60 polls goes on" 1 wait_prebuilt 7 1
+TERM_AT=
+if [ "$(uniq -c "$WAIT_DIR/sleep.args" | awk '{ print $2 "x" $1 }' | tr '\n' ' ')" = "20x60 60x3 " ]; then pass "wait: polls every 20 s for 20 minutes, then every 60 s"
+else fail "wait: polls every 20 s for 20 minutes, then every 60 s"; uniq -c "$WAIT_DIR/sleep.args"; fi
+
+wait_scenario gate-does-not-slow-down
+TERM_AT=63
+expect "wait: the Flake gate's wait past 60 polls goes on" 1 wait_prebuilt --sha abc123 pull_request
+TERM_AT=
+if [ "$(sort -u "$WAIT_DIR/sleep.args")" = 20 ]; then pass "wait: and polls every 20 s to the end, as its time budget runs"
+else fail "wait: and polls every 20 s to the end, as its time budget runs"; uniq -c "$WAIT_DIR/sleep.args"; fi
+
+# ── the limits of what waits for Build tests (B691) ──────────────────────────
+# A wait that gives up before Build tests is cancelled fails every shard of a
+# run whose build is only slow. Each step that runs ci-wait-prebuilt.sh has, by
+# its own limit or else its job's, Build tests' limit and 19 minutes for the
+# time that job queues for a runner, and 10 more with --sha, which first looks
+# for the CI run. Its job has 30 more for what it does with the tests.
+#
+# build_waits <ci.yml> <workflow...>: prints each wait; exits 1 on a short one.
+build_waits() {
+  local build
+  build=$(awk '/^  build-tests:/ { inc = 1; next } inc && /^  [a-z]/ { exit }
+    inc && /^    timeout-minutes:/ { print $2 }' "$1")
+  shift
+  awk -v build="$build" '
+    function short(what, has, needs) {
+      if (has !~ /^[0-9]+$/ || has + 0 < needs) { bad = 1; printf "SHORT: %s has %s minutes, and needs %d\n", what, (has == "" ? "no" : has), needs }
+      else printf "%s has %d minutes, of the %d it needs\n", what, has, needs
+    }
+    function step_ends() {
+      if (calls) { n++; job_of[n] = job; name_of[n] = name; limit_of[n] = limit; sha_of[n] = sha }
+      calls = sha = 0; limit = name = ""
+    }
+    function job_ends(  i, needs, what) {
+      step_ends()
+      for (i = 1; i <= n; i++) {
+        found++
+        needs = build + 19 + (sha_of[i] ? 10 : 0)
+        what = job_of[i] ": " name_of[i]
+        if (limit_of[i] != "") { short("the step " what, limit_of[i], needs); needs = limit_of[i] }
+        short("the job of " what, job_limit, needs + 30)
+      }
+      n = 0; job_limit = ""
+    }
+    FNR == 1 { job_ends(); job = "" }
+    /^ *#/ { next }
+    /^  [A-Za-z0-9_-]+:/ { job_ends(); job = $1; sub(/:$/, "", job) }
+    /^      - / { step_ends() }
+    /^    timeout-minutes:/ { job_limit = $2 }
+    /^        timeout-minutes:/ { limit = $2 }
+    /^      - timeout-minutes:/ { limit = $3 }
+    /^      - name:/ { name = $0; sub(/^ *- name: /, "", name) }
+    /ci-wait-prebuilt\.sh/ { calls = 1; if (/ --sha /) sha = 1 }
+    END {
+      job_ends()
+      if (build !~ /^[0-9]+$/) { print "no limit found on Build tests"; bad = 1 }
+      if (found < 3) { print "only " found + 0 " waits for Build tests found: the Test job has one and the Flake gate two"; bad = 1 }
+      exit bad
+    }' "$@"
+}
+CI_YML="$ROOT/.github/workflows/ci.yml"
+GATE_YML="$ROOT/.github/workflows/flake-gate.yml"
+expect "build waits: every wait outlasts Build tests' own limit" 0 build_waits "$CI_YML" "$ROOT"/.github/workflows/*.yml
+# wait_edit <name> <sed expression> <sed expression>: ci.yml and flake-gate.yml
+# with an edit each (empty: none) must fail.
+wait_edit() {
+  sed "$2" "$CI_YML" > "$WORK/waits-ci.yml"
+  sed "$3" "$GATE_YML" > "$WORK/waits-gate.yml"
+  if cmp -s "$CI_YML" "$WORK/waits-ci.yml" && cmp -s "$GATE_YML" "$WORK/waits-gate.yml"; then fail "$1 (the edit changed nothing)"; return; fi
+  expect "$1" 1 build_waits "$WORK/waits-ci.yml" "$WORK/waits-ci.yml" "$WORK/waits-gate.yml"
+}
+build_limit=$(awk '/^  build-tests:/ { inc = 1 } inc && /^    timeout-minutes:/ { print $2; exit }' "$CI_YML")
+wait_edit "build waits: a shard that waits 40 minutes, as before B691, fails" '/- name: Wait for Build tests$/,/run:/s/timeout-minutes: .*/timeout-minutes: 40/' ""
+says "build waits: and says which, and what it needs" "SHORT: the step test: Wait for Build tests has 40 minutes, and needs $((build_limit + 19))"
+wait_edit "build waits: a comment after a short limit does not hide it" '/- name: Wait for Build tests$/,/run:/s/timeout-minutes: .*/timeout-minutes: 40 # once 999/' ""
+says "build waits: and the limit is read, not the comment" "SHORT: the step test: Wait for Build tests has 40 minutes"
+wait_edit "build waits: a Test job of 70 minutes, as before B691, fails" '/^  test:$/,/^    steps:$/s/^    timeout-minutes: .*/    timeout-minutes: 70/' ""
+says "build waits: and says it is the job" "SHORT: the job of test: Wait for Build tests has 70 minutes"
+wait_edit "build waits: a Flake gate that waits 50 minutes, as before B691, fails" "" 's/^        timeout-minutes: .*/        timeout-minutes: 50/'
+says "build waits: and says it is the gate's" "SHORT: the step flake-gate: Wait for Build tests of the CI run has 50 minutes, and needs $((build_limit + 29))"
+wait_edit "build waits: a higher Build tests limit with the same waits fails" '/^  build-tests:$/,/^    steps:$/s/^    timeout-minutes: .*/    timeout-minutes: 999/' ""
+wait_edit "build waits: Build tests with no limit fails" '/^  build-tests:$/,/^    steps:$/{/^    timeout-minutes: /d;}' ""
+
+# The claim step of Build tests, as the workflow has it, with a stand-in claim
+# script and clock: a slow claim warns in one line and never fails the job, and
+# a claim that fails still does.
+mkdir -p "$WORK/claim/bin"
+awk '/^      - name: /{ on = /name: Claim a cache slot \(self hosted\)$/; body = 0; next }
+  on && body && !/^          / && NF { on = 0 }
+  on && body { print substr($0, 11) }
+  on && /^        run: \|$/ { body = 1 }' "$CI_YML" \
+  | sed -e "s|/opt/pozza/claim-slot.sh|\"$WORK/claim/claim\"|" -e "s|/cache|$WORK/claim|g" > "$WORK/claim/step.sh"
+claim_limit=$(awk '/^      - name: /{ on = /name: Claim a cache slot \(self hosted\)$/ } on && /^          WARN_OVER_SECONDS:/ { print $2 }' "$CI_YML")
+printf '#!/bin/sh\necho "$CLAIM_TOOK" > "%s/claim/clock"\nexit "$CLAIM_EXIT"\n' "$WORK" > "$WORK/claim/claim"
+printf '#!/bin/sh\ncat "%s/claim/clock"\n' "$WORK" > "$WORK/claim/bin/date"
+printf '#!/bin/sh\necho 8\n' > "$WORK/claim/bin/nproc"
+printf '#!/bin/sh\necho stat\n' > "$WORK/claim/bin/stat"
+chmod +x "$WORK/claim/claim" "$WORK/claim/bin/"*
+claim() { # claim <seconds it takes> <its exit code>
+  echo 0 > "$WORK/claim/clock"
+  PATH="$WORK/claim/bin:$PATH" CLAIM_TOOK="$1" CLAIM_EXIT="$2" WARN_OVER_SECONDS="$claim_limit" bash -e "$WORK/claim/step.sh"
+}
+expect "slot claim: 5 minutes is not slow" 0 claim 300 0
+has "slot claim: and the log says what it took" "$WORK/out" "the claim took 300 s"
+if grep -q "::warning" "$WORK/out"; then fail "slot claim: and does not warn"; else pass "slot claim: and does not warn"; fi
+expect "slot claim: over 5 minutes is not a failure" 0 claim 830 0
+if [ "$(grep -c "^::warning title=The claim of a build slot is slow::it took 830 s, over the 300 s" "$WORK/out")" = 1 ]; then pass "slot claim: and warns once, with the time it took"; else fail "slot claim: and warns once, with the time it took"; sed 's/^/     /' "$WORK/out"; fi
+expect "slot claim: a claim that fails still fails the step" 1 claim 10 1
+
 # ── security-audit-issue.sh ──────────────────────────────────────────────────
 
 # A stand-in `gh` for the advisory issue and the pin bump pull request. State in
@@ -4938,6 +5384,35 @@ printf 'security-audit: could not fetch https://github.com/rustsec/advisory-db.g
 expect "issue: findings of a broken audit" 0 sai findings "$WORK/audit-broken.log"
 has "issue: a broken audit is not reported as a vulnerability" "$WORK/out" "**The audit failed without reporting a vulnerability.** It did not run to"
 if grep -q "vulnerable dependency finding" "$WORK/out"; then fail "issue: and claims no vulnerable dependency"; else pass "issue: and claims no vulnerable dependency"; fi
+
+# What cargo-audit 0.23.0 prints for an advisory in a format it does not know.
+printf 'error: error loading advisory database: parse error: error parsing crates/x/RUSTSEC-2027-0001.md\nunsupported CVSS version: 5.0\n' > "$WORK/audit-unreadable.log"
+expect "issue: a database cargo-audit cannot read is recognised" 0 sai unreadable "$WORK/audit-unreadable.log"
+if grep -q "move that pin" "$WORK/out"; then pass "issue: and the message says to move the pin"; else fail "issue: and the message says to move the pin"; fi
+expect "issue: a finding is not an unreadable database" 1 sai unreadable "$WORK/audit-raw.log"
+expect "issue: nor is a database that could not be fetched" 1 sai unreadable "$WORK/audit-broken.log"
+
+# The pin bump's own step, as the workflow has it, against a stand-in audit: an
+# unreadable database is a failing audit even when cargo-audit exits 0.
+mkdir -p "$WORK/bump/scripts"
+awk '/^ +- name: /{on = ($0 ~ /name: Move the pin and audit against it$/); body = 0; next}
+  on && body { print substr($0, 11) }
+  on && /^ +run: \|$/ { body = 1 }' "$ROOT/.github/workflows/advisory-pin-bump.yml" > "$WORK/bump/step.sh"
+cp "$ROOT/scripts/security-audit-issue.sh" "$WORK/bump/scripts/"
+printf '#!/bin/sh\n' > "$WORK/bump/scripts/advisory-pin-set.sh"
+printf '#!/bin/sh\ncat "$AUDIT_LOG"\nexit "$AUDIT_EXIT"\n' > "$WORK/bump/scripts/security-audit.sh"
+chmod +x "$WORK/bump/scripts/"*.sh
+bump() { # bump <audit log> <audit exit code>: the step, its outputs in $WORK/bump/output
+  : > "$WORK/bump/output"
+  (cd "$WORK/bump" && AUDIT_LOG="$1" AUDIT_EXIT="$2" HEAD_SHA=x GITHUB_OUTPUT="$WORK/bump/output" bash -e step.sh)
+}
+expect "pin bump: the step runs on an unreadable database" 0 bump "$WORK/audit-unreadable.log" 0
+has "pin bump: it fails the audit whatever cargo-audit exited with" "$WORK/bump/output" "status=1"
+if grep -q "^::error file=.github/workflows/advisory-pin-bump.yml::.*move that pin" "$WORK/out"; then pass "pin bump: and the run says to move the pin"; else fail "pin bump: and the run says to move the pin"; sed 's/^/     /' "$WORK/out"; fi
+if grep -q "move that pin" "$WORK/bump/findings.md"; then pass "pin bump: and so do the pull request and the issue"; else fail "pin bump: and so do the pull request and the issue"; fi
+printf '    Scanning Cargo.lock for vulnerabilities\n' > "$WORK/audit-clean.log"
+expect "pin bump: the step runs on a clean audit" 0 bump "$WORK/audit-clean.log" 0
+has "pin bump: a clean audit stays clean" "$WORK/bump/output" "status=0"
 
 : > "$WORK/audit-many.log"
 for i in $(seq 1 60); do

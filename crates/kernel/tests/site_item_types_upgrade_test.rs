@@ -12,8 +12,6 @@ mod common;
 #[path = "common/install.rs"]
 mod install;
 
-use std::path::Path;
-
 use install::Install;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -176,33 +174,15 @@ async fn a_plugins_new_field_reaches_each_sites_copy() {
     }
 }
 
-/// Migrate `pool` to just before the migration of this part.
-async fn migrate_to_before(pool: &PgPool) {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-    let mut migrator = sqlx::migrate::Migrator::new(dir.as_path()).await.unwrap();
-    let first = migrator
-        .migrations
-        .iter()
-        .find(|m| m.description.replace(' ', "_") == MIGRATION)
-        .map(|m| m.version)
-        .expect(MIGRATION);
-    migrator.migrations = migrator
-        .migrations
-        .iter()
-        .filter(|m| m.version < first)
-        .cloned()
-        .collect();
-    migrator.run(pool).await.expect("migrate to before it");
-}
-
 /// What each site read before the upgrade it reads after it, and a second
 /// start changes nothing: with a shipped type as shipped, one the operator had
 /// changed, one the operator wrote, a site's own, and items of each.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_upgrade_changes_no_sites_types() {
-    let install = Install::on(trovato_test_utils::ScratchDb::create("bg57s5_upgrade").await);
+    let install = Install::on(
+        common::migrated_db::scratch_db_migrated_before("bg57s5_upgrade", MIGRATION).await,
+    );
     let pool = install.db.pool().clone();
-    migrate_to_before(&pool).await;
     let (one, two) = (bare_site(&pool, "one").await, bare_site(&pool, "two").await);
     // The operator changed `page`, and wrote `event`; site one wrote `diary`.
     sqlx::query(
@@ -299,7 +279,10 @@ async fn the_upgrade_changes_no_sites_types() {
         .unwrap();
     drop(install.start().await);
     for (tenant, types) in &before {
-        assert_eq!(&install.types_of(*tenant).await, types, "site {tenant}");
+        let mut now = install.types_of(*tenant).await;
+        // The one type a later migration ships, which no site read before.
+        assert!(now.remove("profile").is_some() && !types.contains_key("profile"));
+        assert_eq!(&now, types, "site {tenant}");
     }
     assert_eq!(install.rows(ITEMS).await, items);
 
@@ -310,7 +293,12 @@ async fn the_upgrade_changes_no_sites_types() {
     let has = |site: &str, name: &str| owned.contains(&json!({ "site": site, "type": name }));
     for site in ["default", "one", "two"] {
         assert!(has(site, "page"), "{site} has no copy of page: {owned:?}");
-        assert!(!has(site, "basic"), "an unedited type was copied");
+        for shipped in ["basic", "profile"] {
+            assert!(
+                !has(site, shipped),
+                "an unedited type was copied: {shipped}"
+            );
+        }
     }
     assert!(has("one", "event") && has("two", "event") && !has("default", "event"));
     let label: String = sqlx::query_scalar("SELECT label FROM item_type WHERE type = 'page'")
@@ -396,9 +384,10 @@ fn declared_settings(types: &Value) -> Value {
 /// starts, and never gets the plugin's required field.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operators_landing_page_stays_the_operators() {
-    let install = Install::on(trovato_test_utils::ScratchDb::create("bg57s5_landing").await);
+    let install = Install::on(
+        common::migrated_db::scratch_db_migrated_before("bg57s5_landing", MIGRATION).await,
+    );
     let pool = install.db.pool().clone();
-    migrate_to_before(&pool).await;
     bare_site(&pool, "one").await;
     let settings = json!({ "fields": [text_field("slogan", "Slogan")] });
     stored_type(&pool, "landing_page", "Our landing", "core", &settings).await;
@@ -439,9 +428,10 @@ async fn an_operators_landing_page_stays_the_operators() {
 /// is nobody's edit: no site gets a copy, and the type stays as it was.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_type_an_earlier_release_shipped_is_no_edit() {
-    let install = Install::on(trovato_test_utils::ScratchDb::create("bg57s5_page").await);
+    let install = Install::on(
+        common::migrated_db::scratch_db_migrated_before("bg57s5_page", MIGRATION).await,
+    );
     let pool = install.db.pool().clone();
-    migrate_to_before(&pool).await;
     bare_site(&pool, "one").await;
     let stored = install
         .rows("SELECT label, settings FROM item_type WHERE type = 'page'")
@@ -469,9 +459,10 @@ async fn a_page_type_an_earlier_release_shipped_is_no_edit() {
 /// is disabled and shipped another version makes copies. A changed label does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugins_type_of_an_older_version_is_no_edit() {
-    let install = Install::on(trovato_test_utils::ScratchDb::create("bg57s5_older").await);
+    let install = Install::on(
+        common::migrated_db::scratch_db_migrated_before("bg57s5_older", MIGRATION).await,
+    );
     let pool = install.db.pool().clone();
-    migrate_to_before(&pool).await;
     bare_site(&pool, "one").await;
     let old = declared_settings(&recipe(&["serves", "steps"]));
     stored_type(&pool, "s5_recipe", "Recipe", "cookbook", &old).await;
@@ -534,9 +525,10 @@ async fn a_plugins_type_of_an_older_version_is_no_edit() {
 /// items within the first start, with no job left to do it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_limited_text_is_out_of_the_search_after_the_first_start() {
-    let install = Install::on(trovato_test_utils::ScratchDb::create("bg57s5_limited").await);
+    let install = Install::on(
+        common::migrated_db::scratch_db_migrated_before("bg57s5_limited", MIGRATION).await,
+    );
     let pool = install.db.pool().clone();
-    migrate_to_before(&pool).await;
     let one = bare_site(&pool, "one").await;
     let mut hidden = text_field("body", "Body");
     hidden["settings"] = json!({ "access": { "view": true, "edit": true } });
@@ -592,9 +584,9 @@ async fn a_limited_text_is_out_of_the_search_after_the_first_start() {
 /// types, the one that found the work done by the other too.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_servers_starting_together_both_read_the_divided_types() {
-    let install = Install::on(trovato_test_utils::ScratchDb::create("bg57s5_two").await);
+    let install =
+        Install::on(common::migrated_db::scratch_db_migrated_before("bg57s5_two", MIGRATION).await);
     let pool = install.db.pool().clone();
-    migrate_to_before(&pool).await;
     let one = bare_site(&pool, "one").await;
     let settings = json!({ "fields": [text_field("place", "Place")] });
     stored_type(&pool, "event", "Event", "core", &settings).await;
@@ -650,9 +642,10 @@ async fn two_servers_starting_together_both_read_the_divided_types() {
 /// other site reads any of it, and a new site is given the changed type.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_import_before_the_first_start_is_the_main_sites() {
-    let install = Install::on(trovato_test_utils::ScratchDb::create("bg57s5_import").await);
+    let install = Install::on(
+        common::migrated_db::scratch_db_migrated_before("bg57s5_import", MIGRATION).await,
+    );
     let pool = install.db.pool().clone();
-    migrate_to_before(&pool).await;
     let one = bare_site(&pool, "one").await;
     let settings = json!({ "fields": [text_field("place", "Place")] });
     stored_type(&pool, "event", "Event", "core", &settings).await;
@@ -824,7 +817,9 @@ async fn a_start_and_a_site_that_drops_its_copy_take_turns() {
             let db = pool.clone();
             let dropping = tokio::spawn(tenant_scope::scope(scope_of(second), async move {
                 match what {
-                    "restore" => ItemType::restore(&db, "s5_recipe").await,
+                    "restore" => ItemType::restore(&db, "s5_recipe")
+                        .await
+                        .map(|lost| lost.is_some()),
                     "delete" => ItemType::delete(&db, "s5_recipe").await,
                     _ => Ok(sqlx::query("DELETE FROM tenant WHERE id = $1")
                         .bind(second)

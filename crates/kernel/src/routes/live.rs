@@ -19,17 +19,16 @@
 //! forward the rewritten request to the kernel routes and then the same live
 //! routes. Only a rebuild pays the cost of building routers.
 //!
-//! In `host` mode a site's own gathers (a gather first saved on the site's
-//! host, `gather_query.tenant_id`) are routed on that site only: each site
-//! that owns a gather gets its own router (the shared gathers and its own);
-//! every other site, and the network host, share one router of the shared
-//! gathers. Outside a `host` scope (a single site) one router serves every
-//! gather, as the startup router did.
+//! In `host` mode each site that has gathers of its own (the main site
+//! included) gets its own router: of its own, and of the catalogue's gathers it
+//! has not replaced, which together are what it serves. Every other site shares
+//! one router of the catalogue's. Outside `host` mode one router serves what the
+//! one site does.
 //!
 //! A rebuild builds only what changed (BG66a): a change to one site's own
 //! gathers rebuilds that site's router and no other, so a site saving its
 //! gathers in a loop pays for its own router only. A change to anything every
-//! router holds (a shared gather, a plugin's routes, a vocabulary owner)
+//! router holds (a catalogue gather, a plugin's routes, a vocabulary owner)
 //! rebuilds them all, as does every change outside `host` mode, where there is
 //! one router. [`RouteBuildCounts`] counts each router built.
 
@@ -50,21 +49,19 @@ use crate::state::AppState;
 /// The live routers, one per audience (see the module docs).
 #[derive(Clone)]
 struct RouteSet {
-    /// Every gather: a request outside a `host` scope (a single site).
-    unscoped: Router,
-    /// The shared gathers only: the network host and every site that owns
-    /// no gather of its own.
+    /// The catalogue's gathers: every site that owns none. Outside `host` mode,
+    /// what the one site serves.
     shared: Router,
-    /// A site that owns gathers: the shared ones and its own.
+    /// A site that owns gathers: its own, and the catalogue's it has not
+    /// replaced.
     sites: HashMap<Uuid, Router>,
 }
 
 impl RouteSet {
     fn for_tenant(&self, tenant: Option<Uuid>) -> &Router {
-        match tenant {
-            None => &self.unscoped,
-            Some(tenant) => self.sites.get(&tenant).unwrap_or(&self.shared),
-        }
+        tenant
+            .and_then(|tenant| self.sites.get(&tenant))
+            .unwrap_or(&self.shared)
     }
 }
 
@@ -230,7 +227,7 @@ impl LiveRoutes {
     fn rebuild_sites(&self, built: &Prints, prints: &Prints) -> anyhow::Result<()> {
         let state = &self.state;
         let menus: Vec<_> = state.menu_registry().all().cloned().collect();
-        let audiences = Audiences::of(state.gather());
+        let audiences = Audiences::of(state.gather(), is_host_mode(state));
         let probe = super::plugin_api::KernelProbe::new(&self.kernel);
         let build = |queries: &[GatherQuery]| {
             build_router(
@@ -257,25 +254,17 @@ impl LiveRoutes {
             if built.sites.get(tenant) == Some(print) {
                 continue;
             }
-            // A site whose every gather claims a shared path has none left
-            // to route: it is served the shared router.
-            let Some(own) = audiences.owned.get(tenant) else {
-                sites.remove(tenant);
-                skips.sites.remove(tenant);
-                feeds.sites.remove(tenant);
+            let Some(queries) = audiences.sites.get(tenant) else {
                 continue;
             };
-            let (router, own_skips) =
-                site_router(&build, &audiences.shared, *tenant, own, &skips.shared)?;
+            let (router, own_skips) = site_router(&build, *tenant, queries, &skips.shared)?;
             if own_skips.is_empty() {
                 skips.sites.remove(tenant);
             } else {
                 skips.sites.insert(*tenant, own_skips);
             }
             sites.insert(*tenant, router);
-            feeds
-                .sites
-                .insert(*tenant, FeedAdverts::of_site(&audiences.shared, own));
+            feeds.sites.insert(*tenant, FeedAdverts::of(queries));
             rebuilt.push(*tenant);
         }
         state.set_feeds(feeds);
@@ -308,41 +297,44 @@ pub async fn dispatch(live: Arc<LiveRoutes>, request: Request<Body>) -> Response
         .unwrap_or_else(|err| match err {})
 }
 
-/// Hashes of everything the live routes are built from: the shared gathers,
+/// Hashes of everything the live routes are built from: the catalogue's gathers,
 /// the plugins' menu entries and the vocabulary owners, which every router
-/// holds; and each site's own gathers, apart. Equal fingerprints build equal
-/// routers, so the periodic reload rebuilds nothing when nothing changed.
+/// holds; and each site's own gathers, apart (outside `host` mode what the one
+/// site serves is the first). Equal fingerprints build equal routers, so the
+/// periodic reload rebuilds nothing when nothing changed.
 fn fingerprints(state: &AppState) -> Prints {
-    let mut queries: Vec<(String, String)> = Vec::new();
-    let mut owned: BTreeMap<Uuid, Vec<(String, String)>> = BTreeMap::new();
-    for (query, owner) in state.gather().all_queries_with_owners() {
-        let json = serde_json::to_value(&query)
-            .map(|value| canonical(value).to_string())
-            .unwrap_or_default();
-        match owner {
-            None => queries.push((query.query_id, json)),
-            Some(site) => owned.entry(site).or_default().push((query.query_id, json)),
-        }
-    }
-    let sites = owned
-        .into_iter()
-        .map(|(site, mut queries)| {
-            queries.sort();
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            queries.hash(&mut hasher);
-            (site, hasher.finish())
-        })
-        .collect();
+    let (shared, sites) = routed_gathers(state.gather(), is_host_mode(state));
     Prints {
-        shared: shared_fingerprint(state, queries),
-        sites,
+        shared: shared_fingerprint(state, prints_of(&shared)),
+        sites: sites
+            .iter()
+            .map(|(site, own)| {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                prints_of(own).hash(&mut hasher);
+                (*site, hasher.finish())
+            })
+            .collect(),
     }
 }
 
-/// The hash of the shared gathers `queries`, the plugins' menu entries and
-/// the vocabulary owners: what every router holds.
-fn shared_fingerprint(state: &AppState, mut queries: Vec<(String, String)>) -> u64 {
-    queries.sort();
+/// Each of `queries` by id with its JSON, in id order.
+fn prints_of(queries: &[GatherQuery]) -> Vec<(String, String)> {
+    let mut prints: Vec<(String, String)> = queries
+        .iter()
+        .map(|query| {
+            let json = serde_json::to_value(query)
+                .map(|value| canonical(value).to_string())
+                .unwrap_or_default();
+            (query.query_id.clone(), json)
+        })
+        .collect();
+    prints.sort();
+    prints
+}
+
+/// The hash of the gathers `queries`, the plugins' menu entries and the
+/// vocabulary owners: what every router holds.
+fn shared_fingerprint(state: &AppState, queries: Vec<(String, String)>) -> u64 {
     let mut menus: Vec<String> = state
         .menu_registry()
         .all()
@@ -388,19 +380,16 @@ fn record_full(state: &AppState, set: &RouteSet) {
         .record(true, &built, |site| set.sites.contains_key(site));
 }
 
-/// The router of `tenant`, from the shared gathers and its `own`, and the
-/// plugin routes it skips beyond those every router skips (`shared_skips`):
-/// one site's router, the same whether every router is built at once or only
-/// this one.
+/// The router of `tenant`, of the gathers `queries` it serves, and the plugin
+/// routes it skips beyond those every router skips (`shared_skips`): one site's
+/// router, the same whether every router is built at once or only this one.
 fn site_router<T>(
     build: &impl Fn(&[GatherQuery]) -> anyhow::Result<(T, Vec<super::plugin_api::SkippedRoute>)>,
-    shared: &[GatherQuery],
     tenant: Uuid,
-    own: &[GatherQuery],
+    queries: &[GatherQuery],
     shared_skips: &[super::plugin_api::SkippedRoute],
 ) -> anyhow::Result<(T, Vec<super::plugin_api::SkippedRoute>)> {
-    let audience = format!("site {tenant}");
-    let (router, skips) = build_tolerant(build, shared, own.to_vec(), &audience)?;
+    let (router, skips) = build_tolerant(build, queries, &format!("site {tenant}"))?;
     let own_skips = skips
         .into_iter()
         .filter(|route| !shared_skips.contains(route))
@@ -408,91 +397,152 @@ fn site_router<T>(
     Ok((router, own_skips))
 }
 
-/// Build the router of `base` and `extra`. When their routes collide, the
-/// gathers of `extra` are added one at a time in query id order and each one
-/// whose routes collide with what is already in is left out and logged, so
-/// one site's gather never takes down the routes of anything else.
+/// Build the router of `queries`. When their routes collide, each one whose
+/// routes collide with those before it is left out and logged, so one gather
+/// never takes down the routes of anything else: a site's own come first.
 fn build_tolerant<T>(
     build: &impl Fn(&[GatherQuery]) -> anyhow::Result<T>,
-    base: &[GatherQuery],
-    mut extra: Vec<GatherQuery>,
+    queries: &[GatherQuery],
     audience: &str,
 ) -> anyhow::Result<T> {
-    let mut queries = base.to_vec();
-    queries.extend(extra.iter().cloned());
-    if let Ok(router) = build(&queries) {
+    if let Ok(router) = build(queries) {
         return Ok(router);
     }
-    extra.sort_by(|a, b| a.query_id.cmp(&b.query_id));
-    let mut kept = base.to_vec();
-    for query in extra {
-        let query_id = query.query_id.clone();
-        kept.push(query);
-        if let Err(e) = build(&kept) {
-            kept.pop();
+    let mut kept = Vec::with_capacity(queries.len());
+    // By halves: a site's owner can save one that collides, and each build
+    // costs a whole router.
+    let mut left: Vec<&[GatherQuery]> = vec![queries];
+    while let Some(batch) = left.pop() {
+        let before = kept.len();
+        kept.extend_from_slice(batch);
+        let Err(e) = build(&kept) else { continue };
+        kept.truncate(before);
+        if let [query] = batch {
             tracing::error!(
-                query_id = %query_id,
+                query_id = %query.query_id,
                 audience,
                 error = %e,
                 "not routing a gather whose routes collide with another's; change its paths"
             );
+        } else {
+            let (first, second) = batch.split_at(batch.len() / 2);
+            left.push(second);
+            left.push(first);
         }
     }
     build(&kept)
 }
 
-/// The gathers each audience is built from: the shared ones, and each
-/// site's own. A site's own gather that claims a path a shared gather already
-/// claims (a route, a feed or its Atom path) is left out and logged, so a site
-/// never takes over a shared route on its host, whatever the query ids.
-struct Audiences {
-    shared: Vec<GatherQuery>,
-    owned: BTreeMap<Uuid, Vec<GatherQuery>>,
-}
-
-impl Audiences {
-    fn of(gather: &crate::gather::GatherService) -> Self {
-        // The split the checks before a save compare by, too
-        // (`GatherService::validate_feed_paths_beside`).
-        let crate::gather::GatherAudiences { shared, mut owned } = gather.audiences();
-        let taken: std::collections::HashSet<String> =
-            shared.iter().flat_map(claimed_paths).collect();
-        for (tenant, own) in &mut owned {
-            own.retain(|query| {
-                let clash = claimed_paths(query).into_iter().find(|p| taken.contains(p));
-                if let Some(path) = &clash {
-                    tracing::error!(
-                        query_id = %query.query_id,
-                        site = %tenant,
-                        path = %path,
-                        "not routing a site's gather at a path a shared gather serves; \
-                         change its paths"
-                    );
-                }
-                clash.is_none()
-            });
-        }
-        owned.retain(|_, own| !own.is_empty());
-        Self { shared, owned }
+/// The catalogue's gathers and each site's own, as the live routes are built:
+/// outside `host` mode there is one site, and the first is all it serves.
+fn routed_gathers(
+    gather: &crate::gather::GatherService,
+    host_mode: bool,
+) -> (Vec<GatherQuery>, BTreeMap<Uuid, Vec<GatherQuery>>) {
+    let audiences = gather.audiences();
+    if host_mode {
+        (audiences.catalogue, audiences.sites)
+    } else {
+        let one = crate::models::tenant::DEFAULT_TENANT_ID;
+        let own = audiences.sites.get(&one).map_or(&[][..], Vec::as_slice);
+        (routed(&audiences.catalogue, own), BTreeMap::new())
     }
 }
 
-/// The paths `query` asks to be served at: its routes, its feed and the
-/// feed's Atom path.
-fn claimed_paths(query: &GatherQuery) -> Vec<String> {
+/// The gathers each router is built from.
+struct Audiences {
+    shared: Vec<GatherQuery>,
+    sites: BTreeMap<Uuid, Vec<GatherQuery>>,
+}
+
+impl Audiences {
+    fn of(gather: &crate::gather::GatherService, host_mode: bool) -> Self {
+        let (shared, sites) = routed_gathers(gather, host_mode);
+        let sites = sites
+            .into_iter()
+            .map(|(site, own)| (site, routed(&shared, &own)))
+            .collect();
+        Self { shared, sites }
+    }
+}
+
+/// What a site with the gathers `own` routes: what it is served
+/// ([`crate::gather::audience::served`]), a catalogue gather without an address
+/// one of the site's own has. A save refuses that address; an upgrade that brings
+/// a gather at it cannot, and the site's page stays.
+fn routed(catalogue: &[GatherQuery], own: &[GatherQuery]) -> Vec<GatherQuery> {
+    let taken: HashMap<String, &str> = own
+        .iter()
+        .flat_map(|query| {
+            claimed_paths(query)
+                .into_iter()
+                .map(|path| (shape_of(&path), query.query_id.as_str()))
+        })
+        .collect();
+    let mut queries: Vec<GatherQuery> = crate::gather::audience::served(catalogue, own)
+        .into_iter()
+        .cloned()
+        .collect();
+    for query in &mut queries[own.len()..] {
+        let query_id = query.query_id.clone();
+        let is_free = |path: &str| match taken.get(&shape_of(path)) {
+            Some(holder) => {
+                tracing::warn!(
+                    query_id = %query_id,
+                    path,
+                    served_by = %holder,
+                    "not routing a shipped gather at a path one of the site's own serves"
+                );
+                false
+            }
+            None => true,
+        };
+        query.display.routes.retain(|route| is_free(&route.path));
+        let feed_is_free = super::feed::served_paths(query)
+            .iter()
+            .all(|path| is_free(path));
+        if !feed_is_free {
+            query.display.feed = None;
+        }
+    }
+    queries
+}
+
+/// The paths `query` asks to be served at: its routes, its feeds and their
+/// Atom paths.
+pub(crate) fn claimed_paths(query: &GatherQuery) -> Vec<String> {
     let mut paths: Vec<String> = query
         .display
         .routes
         .iter()
         .map(|r| r.path.clone())
         .collect();
-    if let Some(feed) = &query.display.feed {
-        paths.push(feed.path.clone());
-        if let Some(atom) = super::feed::atom_path(&feed.path) {
-            paths.push(atom);
-        }
-    }
+    paths.extend(super::feed::served_paths(query));
     paths
+}
+
+/// `path` with its parameters' names taken out: two paths of one shape are one
+/// route.
+pub(crate) fn shape_of(path: &str) -> String {
+    let mut shape = String::with_capacity(path.len());
+    let mut rest = path;
+    while let Some(at) = rest.find(['{', '}']) {
+        shape.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let end = if rest.starts_with("{{") || rest.starts_with("}}") {
+            shape.push_str(&rest[..2]);
+            2
+        } else if let Some(close) = rest.find('}').filter(|_| rest.starts_with('{')) {
+            shape.push_str(if rest.starts_with("{*") { "{*}" } else { "{}" });
+            close + 1
+        } else {
+            shape.push_str(&rest[..1]);
+            1
+        };
+        rest = &rest[end..];
+    }
+    shape.push_str(rest);
+    shape
 }
 
 /// Whether `state` resolves sites by host (`host` mode): where each site's
@@ -521,20 +571,12 @@ impl FeedAdverts {
         let links = super::feed::feed_links_in(&plan, queries);
         Arc::new(Self { links, plan })
     }
-
-    /// The feeds of one site's host: the shared gathers' and its `own`.
-    fn of_site(shared: &[GatherQuery], own: &[GatherQuery]) -> Arc<Self> {
-        let mut queries = shared.to_vec();
-        queries.extend(own.iter().cloned());
-        Self::of(&queries)
-    }
 }
 
 /// [`FeedAdverts`] for each audience the live routes serve (see the module
 /// docs), from the same gathers as the routers.
 #[derive(Debug, Default)]
 pub struct FeedAudiences {
-    unscoped: Arc<FeedAdverts>,
     shared: Arc<FeedAdverts>,
     sites: HashMap<Uuid, Arc<FeedAdverts>>,
 }
@@ -543,35 +585,23 @@ impl FeedAudiences {
     /// The feeds of each audience of `gather`'s registry. In `host` mode no
     /// set mixes two sites' own gathers.
     pub fn from_gather(gather: &crate::gather::GatherService, host_mode: bool) -> Self {
-        Self::of(&Audiences::of(gather), host_mode)
+        Self::of(&Audiences::of(gather, host_mode))
     }
 
-    fn of(audiences: &Audiences, host_mode: bool) -> Self {
-        let shared = FeedAdverts::of(&audiences.shared);
-        let mut every = audiences.shared.clone();
-        let mut sites = HashMap::with_capacity(audiences.owned.len());
-        for (tenant, own) in &audiences.owned {
-            if !host_mode {
-                every.extend(own.iter().cloned());
-            }
-            sites.insert(*tenant, FeedAdverts::of_site(&audiences.shared, own));
-        }
-        let unscoped = if host_mode || audiences.owned.is_empty() {
-            Arc::clone(&shared)
-        } else {
-            FeedAdverts::of(&every)
-        };
+    fn of(audiences: &Audiences) -> Self {
         Self {
-            unscoped,
-            shared,
-            sites,
+            shared: FeedAdverts::of(&audiences.shared),
+            sites: audiences
+                .sites
+                .iter()
+                .map(|(tenant, queries)| (*tenant, FeedAdverts::of(queries)))
+                .collect(),
         }
     }
 
     /// A copy sharing every audience's adverts, to replace some sites' in.
     fn clone_shallow(&self) -> Self {
         Self {
-            unscoped: Arc::clone(&self.unscoped),
             shared: Arc::clone(&self.shared),
             sites: self.sites.clone(),
         }
@@ -579,10 +609,11 @@ impl FeedAudiences {
 
     /// The feeds for `tenant` (`None` outside a `host` scope).
     pub fn for_tenant(&self, tenant: Option<Uuid>) -> Arc<FeedAdverts> {
-        Arc::clone(match tenant {
-            None => &self.unscoped,
-            Some(tenant) => self.sites.get(&tenant).unwrap_or(&self.shared),
-        })
+        Arc::clone(
+            tenant
+                .and_then(|tenant| self.sites.get(&tenant))
+                .unwrap_or(&self.shared),
+        )
     }
 }
 
@@ -593,11 +624,7 @@ fn build_set(
 ) -> anyhow::Result<(RouteSet, Prints)> {
     let fingerprint = fingerprints(state);
     let menus: Vec<_> = state.menu_registry().all().cloned().collect();
-    let audiences = Audiences::of(state.gather());
-    // In `host` mode every request is scoped, so the router of every gather
-    // would never be read: the shared one stands in for it, and two sites'
-    // own gathers are never built into one router.
-    let host_mode = is_host_mode(state);
+    let audiences = Audiences::of(state.gather(), is_host_mode(state));
     // Asked once per build which paths the kernel answers: a plugin route
     // there is skipped (`plugin_api::RouteChecks::kernel`).
     let probe = super::plugin_api::KernelProbe::new(kernel);
@@ -605,36 +632,25 @@ fn build_set(
         build_router(state, kernel, &probe, gather_routes, queries, &menus)
     };
     let (shared_router, shared_skips) =
-        build_tolerant(&build, &[], audiences.shared.clone(), "shared gathers")?;
-    let mut every = Vec::new();
-    let mut sites = HashMap::with_capacity(audiences.owned.len());
+        build_tolerant(&build, &audiences.shared, "every site without its own")?;
+    let mut sites = HashMap::with_capacity(audiences.sites.len());
     let mut site_skips = BTreeMap::new();
-    for (tenant, own) in &audiences.owned {
-        if !host_mode {
-            every.extend(own.iter().cloned());
-        }
-        let (router, own_skips) =
-            site_router(&build, &audiences.shared, *tenant, own, &shared_skips)?;
+    for (tenant, queries) in &audiences.sites {
+        let (router, own_skips) = site_router(&build, *tenant, queries, &shared_skips)?;
         if !own_skips.is_empty() {
             site_skips.insert(*tenant, own_skips);
         }
         sites.insert(*tenant, router);
     }
-    let unscoped = if host_mode || audiences.owned.is_empty() {
-        shared_router.clone()
-    } else {
-        build_tolerant(&build, &audiences.shared, every, "every gather")?.0
-    };
     // The pages advertise exactly the feeds these routers serve, and the
     // API document and a site's plugin enabling read what they skipped.
-    state.set_feeds(FeedAudiences::of(&audiences, host_mode));
+    state.set_feeds(FeedAudiences::of(&audiences));
     state.set_plugin_route_skips(PluginRouteSkips {
         shared: shared_skips,
         sites: site_skips,
     });
     Ok((
         RouteSet {
-            unscoped,
             shared: shared_router,
             sites,
         },
@@ -648,7 +664,7 @@ fn build_set(
 /// not count as served (`plugin::site_plugins::enable_for_site`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginRouteSkips {
-    /// Skipped network wide: beside the kernel's routes and the shared
+    /// Skipped network wide: beside the kernel's routes and the catalogue's
     /// gathers'.
     pub shared: Vec<super::plugin_api::SkippedRoute>,
     /// Skipped only on one site, beside a gather the site owns, by site id.
@@ -915,6 +931,7 @@ async fn record_live_route(request: Request<Body>, next: axum::middleware::Next)
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{RouteBuildCounts, Uuid};
 
@@ -929,6 +946,43 @@ mod tests {
         assert_eq!(snapshot.site(a), 2);
         assert_eq!(snapshot.site(b), 0, "b has no router now");
         assert_eq!(snapshot.sites.len(), 1, "only the sites served are kept");
+    }
+
+    #[test]
+    fn a_shape_has_no_parameter_names() {
+        for (path, shape) in [
+            ("/trips", "/trips"),
+            ("/trips/{year}/{month}", "/trips/{}/{}"),
+            ("/feed/{slug}.xml", "/feed/{}.xml"),
+            ("/files/{*rest}", "/files/{*}"),
+            ("/trips/{{literal}}/{year}", "/trips/{{literal}}/{}"),
+            ("/odd/{open", "/odd/{open"),
+            ("/odd}/{x}", "/odd}/{}"),
+        ] {
+            assert_eq!(super::shape_of(path), shape, "{path}");
+        }
+    }
+
+    #[test]
+    fn colliding_gathers_are_left_out_and_the_earlier_stay() {
+        let query = |id: &str| crate::gather::GatherQuery {
+            query_id: id.to_string(),
+            ..Default::default()
+        };
+        let all: Vec<_> = ["a", "b", "c", "a2", "d", "b2"].map(query).to_vec();
+        // Two whose ids begin with one letter collide.
+        let build = |queries: &[crate::gather::GatherQuery]| {
+            let mut first = std::collections::HashSet::new();
+            for query in queries {
+                anyhow::ensure!(first.insert(query.query_id.as_bytes()[0]), "a clash");
+            }
+            Ok(queries
+                .iter()
+                .map(|q| q.query_id.clone())
+                .collect::<Vec<_>>())
+        };
+        let kept = super::build_tolerant(&build, &all, "a test").unwrap();
+        assert_eq!(kept, ["a", "b", "c", "d"]);
     }
 
     #[test]

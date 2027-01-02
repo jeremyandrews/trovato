@@ -8,7 +8,7 @@ every custom field in one column so that loading an item never joins a table
 per field.
 
 > **Target model.** This page describes the code as it is. Comments, category
-> tags, form submissions and user profiles are moving into the item model with
+> tags and form submissions are moving into the item model with
 > fields and generic field validation, as designed in
 > [everything-is-an-item.md](everything-is-an-item.md). Until those parts land,
 > the comment and category sections below describe the current code, and that
@@ -97,6 +97,22 @@ items in the one `item` table, told apart by a kind. A type has a kind
 
 The kinds are rows of a global `item_kind` registry table (`code`, `name`, `searchable`; no `tenant_id`), not code: a kind is registered by inserting one row, and `item_type.kind` is a foreign key to `item_kind.name`. The first five above are seeded by the item kinds migration; `media` is one more row, inserted by its own migration (BG15 part 2a), and so are `tile` (BG15 part 13), whose eight types the kernel seeds, `menu_link` (BG15 part 18), whose type `menu_link` the kernel seeds, and `translation` (BG167) with its type `translation`.
 
+A **profile** (BG11 part 14) is made by the kernel with its account and deleted
+with it: every person's account has one, a service account and the anonymous one
+have none. Its type `profile` is the one type of the kind, to which a site adds
+fields. It is on its account's site, its author is the account and never changes
+(`UNIQUE (author_id) WHERE kind = 4`), and it holds no name, address, password or
+state of the account. It is never among what the account wrote: no listing,
+count, export of posts or change of author meets it.
+
+A field of the profile type has one setting more than another field, `visibility`:
+`public` (whoever may see the profile), `members` (of them, who is signed in) or
+`private` (the person and holders of `administer users`), which is also what a field
+without the setting is. It is applied where every field access is decided, before a
+limit of the field and before `tap_field_access`, which can narrow it and never open
+it. The page `/user/{id}` shows the fields, and `/user/profile` edits them with the
+account.
+
 A `BEFORE INSERT OR UPDATE OF type, kind` trigger on `item` sets `kind` from the
 type, whatever the writer sent, so the writers that bypass `ItemService`
 (`trovato import`, config import, `trovato generate`, a stage publish) cannot
@@ -115,7 +131,7 @@ filter, never instead of it. A load by id, and a count that must include every
 kind (deletion, erasure, a type's item count before the type is deleted), are
 not listings and stay unfiltered. The indexes that only serve listings
 (`idx_item_listed_*`) leave translations out: PostgreSQL uses one where the
-statement itself says `kind = 0`, `kind <> 8` or `kind NOT IN (1, 7, 8)`, so a
+statement itself says `kind = 0`, `kind <> 8` or `kind NOT IN (1, 4, 7, 8)`, so a
 listing always says one of them. The design is in
 [everything-is-an-item.md](everything-is-an-item.md#item-kinds), with
 [every statement over `item`](everything-is-an-item.md#every-statement-over-item)
@@ -142,13 +158,86 @@ A comment is an item of the kernel's type `comment` (kind
 `comment_thread` (`crate::content::comment_kind`) are its operations. A generic
 create refuses the type, because a comment needs its host; so does config import.
 `trovato import` takes comments as records of their own type. Comment items are Live only, are in no listing, and
-fire the comment taps, never the item taps. The type is not offered where
-content types are listed.
+fire the comment taps, never the item taps. A comment type is not offered where
+content types are listed: the content types screen lists it apart, as a
+comment type.
+
+A site may give comments fields of its own
+(`crate::content::comment_fields`):
+
+- A comment type is an item type of kind `comment`. `comment` is the one the
+  kernel ships; an administrator of the main site makes others at
+  **Structure > Content types**, and gives any of them fields and rules on the
+  screens a content type has.
+- As with every item type, each site has its own. A site's owner changes the
+  comment types the site has, for that site alone, and puts `comment` back as
+  shipped there. A type a site writes itself is a content type, so its owner
+  makes no comment type: a new site gets a copy of each the main site made, and
+  `trovato site adopt-template` gives one to an older site.
+- `item_type.settings.comment_type` of a content type names the type of the
+  comments on its items, `comment` when it is absent. It is a type of the same
+  site: any other name is refused when the content type is saved, in the admin
+  and by config import, a content type a site adopts brings the comment type it
+  names, and a comment type that a content type names is not deleted. Changing it is for new comments: an older one keeps its type and its
+  fields, so one thread may hold comments of two types. A reply takes the type
+  its host names now, not its parent's.
+- The subject and the body keep their place, names and messages. The fields the
+  type adds come after the body, in the type's order, on the comment, reply,
+  edit and moderation forms, and are checked, limited to roles, drawn and
+  formatted as the fields of any item are.
+- `body`, `parent` and `tombstone` are the kernel's: they cannot be edited or
+  deleted there, and `parent` and `tombstone` are shown nowhere. A field may not
+  take the name of a control of the comment form (`subject`, `parent_id`,
+  `status` and the like), and a media, file or page builder field is not offered.
+- A required field added later is not asked of the comments made before it: an
+  edit that leaves it empty is saved.
+- A gather over comments drops an exposed filter or a sort on a field its viewer
+  may not see. One that chooses comments by such a field itself, in a filter a
+  visitor cannot change or in a relationship, or that reads one through a join
+  of `item`, finds no comment of the type that hides it: the rows, their order
+  and their number are the same whatever the field holds.
+- A link of a comment to an item is shown only to those who may open the item: in
+  the thread, in the API, in the edit form, in a gather's row and in an export. In
+  the edit form such a field is empty and not asked for, as one the comment never had.
+  Where a gather reads the field without a reader to ask about (a filter, a sort, a
+  part of the value such as `fields.see.title`, a join of `item`, an include matched
+  by it, the choices of a filter), a `Link` field of a comment that names an item
+  reads as empty for
+  everybody, an administrator too, also when everybody may open the item. A link to
+  an address is read there as any value is. A filter or a sort on the whole of
+  `fields` finds no fields in a comment that holds a link to an item, or a value left
+  under a name its type has no field for. A `Link` field of a profile is read by the
+  same rule (`gather/item_links.rs`); the links of content are found as they are stored.
+- A comment saved by somebody who may not open an item it links to keeps the link:
+  a field left out or cleared stays as it is, and a new value takes the place of the
+  link. So does a link to an item that is gone. An empty value for a link field in
+  which its writer is shown nothing is taken as not sent, whether a link is there or
+  not, so the answer is the same and the stored comment keeps what it has by the time
+  it is written. A form remembers the links it showed, for its own comment alone, and one
+  that comes back as it was, or empty where none was, is no change, whoever may open the
+  item by then: a link to an item never becomes the item's address. A field emptied in
+  the form takes away the link it showed while its item is still open to the writer: one
+  whose item was hidden or deleted since stays, and so does another link stored since. A
+  new text for that link is saved alike whether its item is hidden by then or gone, and a
+  field its condition hides is not written. A link somebody else stores while a save waits stays, unless the save has
+  a new one of its own. No answer tells of the link: the rules across fields judge the
+  comment as its writer sees it, and the link sent as it is stored is a value like any
+  other.
+- A name a comment type has ever used for a `Link` is never another kind of field on
+  that type, whatever its comments hold. The table `comment_link_name` remembers the
+  names, and a trigger on the types writes and reads it, so the field screens, a
+  config import, an adopted template, putting the type back as shipped, deleting a
+  site's copy and plain SQL are refused alike, with a message that says so. A site's
+  type is held to its own names and those of a type every site reads, and such a type
+  to every site's. A template is the main site's own type: its names are that site's,
+  and no other site minds them. The upgrade also remembers the names under which a
+  comment, or a past version of one, held a link to an item before. The names go with
+  their site, and when their site reads no type of that name any more.
 
 `CommentService` is a thin layer over these operations for the routes, the
 moderation screen, mail and votes. `comment`, the name of the table comments
-were in, is a view with its columns that refuses every write. The search vector
-of an item holds the words of the comments a visitor of it sees. See part 9 of
+were in, is a view with its columns that refuses every write. Each
+comment has a search entry of its own, by which a search finds its item. See part 9 of
 [everything-is-an-item.md](everything-is-an-item.md#comments-as-items).
 
 ### Tag items
@@ -171,6 +260,12 @@ ids: `category_tag` holds the workflow stages alone, `category_tag_hierarchy` is
 a view of the tags' parents with its columns, and `category_tag_rows` a view of
 the tag items and the stages under the columns of `category_tag`, which a
 gather or a plugin's read naming `category_tag` reads.
+
+A category's tag type may have fields beyond a tag's own
+(`tag_kind::OWN_FIELDS`). The tag admin form adds them as `FormBuilder` builds
+them for any item form, and saves them with the tag through `create_tag` and
+`update_tag` (`NewTag::fields`, `TagChange::fields`), judged by the type's field
+checks; a tag's config file carries them under `fields` when it has any.
 
 `item_tag_parent` holds one row per tag and parent, an index of the `parent`
 field written by every writer of an item row in the write's own transaction
@@ -745,7 +840,8 @@ is the answer:
    change or delete it, the viewer must hold the permission that changes the
    menus of its site (`services::site_menu::permission_here`), who also see
    every link of it; anybody else sees an enabled link they may follow, one to
-   an item they may view or to a path nothing closes to them. A translation item
+   an item they may view or to a path nothing closes to them, while it is on
+   Live. A translation item
    (kind `translation`, code 8) is decided by the translation rule (BG167,
    `crate::access::translation`), after the same two stage denials, by what the
    viewer may do with the item it is a translation of (`OriginalFacts`, which
@@ -753,7 +849,12 @@ is the answer:
    view the original; one that is not published is seen, and any is written, by
    who may translate the original, as `ItemService::may_translate` decides it
    (they may edit it, or it is content they may view and they hold `translate
-   content`); and it is deleted by who may delete the original. No
+   content`); and it is deleted by who may delete the original. A profile
+   (kind `profile`, code 4) is decided by the profile rule (BG11 part 14,
+   `crate::access::profile`), after the same two stage denials, as the
+   account's page `/user/{id}` is: its person and holders of `administer users`
+   see and change it, holders of `access user profiles` see that of an active
+   account (`ItemFacts::account_active`), and nobody creates one. No
    other kind has its rule yet, so each is denied (`AccessStep::KindDeny`);
    each kind's own part replaces the deny with its rule.
 2. **Stage.** An item whose stage cannot be found is denied. An item on an
@@ -905,8 +1006,8 @@ tag with the stage's `machine_name`, its `visibility` and whether it
 
 Live is a seeded tag with the fixed id `0193a5a0-0000-7000-8000-000000000001`.
 At most one stage is the default for new content. `item.stage_id` holds the
-stage tag's UUID, and `url_alias`, `menu_link` and `tile` carry a stage the
-same way. Moves between stages follow the `workflow.editorial` variable, and
+stage tag's UUID, and `url_alias` carries a stage the
+same way; a menu link is an item, and has the item's. Moves between stages follow the `workflow.editorial` variable, and
 the whole transition rule is in [stage-workflow.md](stage-workflow.md).
 
 ### How a change is held
@@ -926,7 +1027,9 @@ row until a publish.
 - **A deletion** is a `stage_deletion` row (`stage_id`, `entity_type`,
   `entity_id`, `deleted_at`, `deleted_by`). The item is not removed until the
   publish, and discarding the row undoes it. Aliases and menu links record
-  deletions the same way.
+  deletions the same way. The undo of a publish that made a menu link records the
+  link with its translations as they were: one added or published on Live since is a
+  conflict, as it is for an item. A draft over published words is not.
 - **An address** changed in a stage is the stage's pending revision's value
   (`item_revision.alias`), a `url_alias` row of the item on the stage, and a
   deletion record of the item's Live row. The stage's lookup reads its own

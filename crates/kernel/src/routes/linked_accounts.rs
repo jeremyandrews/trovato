@@ -2,6 +2,7 @@
 use super::external_login::{PREFIX, begin, buttons, failure};
 use crate::external_identity::Provider;
 use crate::routes::{admin_form, helpers};
+use crate::services::account_proof::{self, Purpose};
 use crate::{
     content::submission::PostedForm,
     form::{Form, FormElement},
@@ -24,8 +25,29 @@ pub(super) async fn page(State(state): State<AppState>, session: Session) -> Res
     let Some(user) = helpers::session_user(&state, &session).await else {
         return Redirect::to("/user/login?destination=/user/linked-accounts").into_response();
     };
-    let viewer = helpers::user_context_for(&state, &user).await;
-    let Ok(providers) = buttons(&state).await else {
+    render(&state, &session, &user, &[]).await
+}
+
+/// The id of the form that does `action`. An account form (`user_`), so that
+/// a plugin's alteration of it is discarded and no form tap, AJAX trigger
+/// included, hears the password or code the link form asks for.
+fn form_id(action: &str) -> String {
+    format!("user_external_{action}")
+}
+
+/// The page for `user`, with `link_errors` on the form that links a provider.
+///
+/// Linking asks for the proof the account gives (`services::account_proof`,
+/// B674): a provider linked from an open session alone would give whoever
+/// holds it a fresh sign in of their own.
+async fn render(
+    state: &AppState,
+    session: &Session,
+    user: &crate::models::User,
+    link_errors: &[crate::form::ValidationError],
+) -> Response {
+    let viewer = helpers::user_context_for(state, user).await;
+    let Ok(providers) = buttons(state).await else {
         return helpers::render_server_error("Unable to load providers.");
     };
     let Ok(links) = sqlx::query_as::<_, (Uuid, String, String)>(
@@ -39,6 +61,11 @@ pub(super) async fn page(State(state): State<AppState>, session: Session) -> Res
     else {
         return helpers::render_server_error("Unable to load linked accounts.");
     };
+    let Ok(proofs) = account_proof::accepted_for(state, user.id).await else {
+        return helpers::render_server_error("Unable to load linked accounts.");
+    };
+    let proofs = proofs.unwrap_or_default();
+    let recent = account_proof::signed_in_recently(session).await;
     let mut ctx = tera::Context::new();
     ctx.insert("links", &links);
     let add = providers
@@ -56,20 +83,25 @@ pub(super) async fn page(State(state): State<AppState>, session: Session) -> Res
         if options.is_empty() {
             continue;
         }
-        let form = Form::new(format!("external_{action}"))
+        let mut form = Form::new(form_id(action))
             .action(PATH)
             .element("action", FormElement::hidden().default_value(action))
             .element(
                 "choice",
                 FormElement::select(options).title(title).required(),
-            )
-            .element("op", FormElement::submit(title));
-        match admin_form::render_as(&state, &session, &viewer, form, &[]).await {
+            );
+        let mut errors: &[crate::form::ValidationError] = &[];
+        if action == "link" {
+            form = account_proof::form_fields(form, &proofs, Purpose::LinkProvider, recent);
+            errors = link_errors;
+        }
+        let form = form.element("op", FormElement::submit(title).weight(100));
+        match admin_form::render_as(state, session, &viewer, form, errors).await {
             Ok(html) => ctx.insert(action, &html),
             Err(response) => return response,
         }
     }
-    helpers::inject_site_context_for(&state, &session, &viewer, &mut ctx, PATH).await;
+    helpers::inject_site_context_for(state, session, &viewer, &mut ctx, PATH).await;
     match state
         .theme()
         .tera()
@@ -86,7 +118,9 @@ pub(super) async fn change(
     Extension(ip): Extension<ClientIp>,
     Posted(pairs): Posted<Vec<(String, String)>>,
 ) -> Response {
-    let posted = PostedForm(pairs);
+    let mut posted = PostedForm(pairs);
+    // Out of the submission before anything reads it, a form tap included.
+    let given = account_proof::take_given(&mut posted);
     let Some(user) = helpers::session_user(&state, &session).await else {
         return failure(&state, &ip.0).await;
     };
@@ -95,21 +129,38 @@ pub(super) async fn change(
         return failure(&state, &ip.0).await;
     }
     let viewer = helpers::user_context_for(&state, &user).await;
-    let validated = match admin_form::check_as(
-        &state,
-        &session,
-        &viewer,
-        &posted,
-        &format!("external_{action}"),
-        vec![],
-    )
-    .await
-    {
-        Ok(form) => form,
-        Err(Err(response)) => return response,
-        Err(Ok(_)) => return helpers::render_error("Submit the linked accounts form again."),
-    };
+    let validated =
+        match admin_form::check_as(&state, &session, &viewer, &posted, &form_id(action), vec![])
+            .await
+        {
+            Ok(form) => form,
+            Err(Err(response)) => return response,
+            Err(Ok(_)) => return helpers::render_error("Submit the linked accounts form again."),
+        };
     let choice = posted.get("choice").unwrap_or_default();
+    if action == "link" {
+        let asking = account_proof::Asking {
+            session: &session,
+            purpose: Purpose::LinkProvider,
+            ip: &ip.0,
+        };
+        if let Err(refused) = account_proof::check(&state, &user, asking, given).await {
+            use account_proof::Why;
+            return match refused.why {
+                Why::Limited(retry) => crate::middleware::rate_limit_response(retry),
+                Why::Failed => helpers::render_server_error("Unable to load linked accounts."),
+                _ => {
+                    let message = refused.message();
+                    let problem = match refused.field() {
+                        Some(field) => crate::form::ValidationError::field(field, message),
+                        None => crate::form::ValidationError::form(message),
+                    };
+                    let page = render(&state, &session, &user, &[problem]).await;
+                    (axum::http::StatusCode::UNPROCESSABLE_ENTITY, page).into_response()
+                }
+            };
+        }
+    }
     let result = if action == "link" {
         begin(&state, &session, choice.into(), None, Some(user.id), &ip.0).await
     } else {

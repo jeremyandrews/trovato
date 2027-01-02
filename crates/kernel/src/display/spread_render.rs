@@ -171,6 +171,7 @@ fn context(state: &AppState, page: &Page<'_>, heading_level: u8) -> Context {
         image_sizes: None,
         eager_first_image: false,
         card_link: false,
+        every_value: false,
     }
 }
 

@@ -112,7 +112,7 @@ changed or were wrong are marked **changed**.
   with a type and name filter and an `OFFSET` pager. `GET
   /api/v1/media/browse` (`crates/kernel/src/routes/api_v1.rs`) lists the same
   rows, also by `OFFSET`. Part 7 replaced the page with the media library; the
-  browse API is part 8's.
+  browse API is part 8's. **Built since (BG15i)**: it pages by cursor.
 - **Changed**: there is a picker, two in fact, both over files:
   `static/js/media-picker.js` (front end) and
   `static/js/admin-media-picker.js` (admin pages, a native `<dialog>` with
@@ -566,12 +566,18 @@ BG11a's Kind step requires.
   `/admin/content/media/add/{type}`), edit (`/admin/content/media/{id}/edit`)
   and delete use the ordinary item form built by `FormBuilder` from the media
   type, with the file upload as the source field's widget.
-- `/api/v1/media/browse` requires `access media overview` (as it requires a
-  signed in viewer with the file permission today), keeps its path and each
-  entry's keys (`id` stays the file id, an image's `url` stays the file URL)
-  and lists the media the viewer may use; it adds `media_id`, `type`, `alt`,
-  `decorative`, `thumbnail_url` and a `next` cursor, takes `after`, and
-  answers 400 for `page` above 1. It feeds the picker.
+- `/api/v1/media/browse` keeps its path and each entry's keys (`id` stays the
+  file id, an image's `url` stays the file URL) and lists the media the viewer
+  may use; it adds `media_id`, `type`, `alt`, `decorative`, `thumbnail_url`
+  and a `next` cursor, takes `after`, and answers 400 for `page` above 1. It
+  feeds the picker. It admits any signed in caller, so no editor's picker
+  stops working (the plan had it require `access media overview`; BG15i kept
+  today's admission instead): a holder of `access media overview`, `edit any
+  media` or `administer media` gets every media item's file, published or
+  not, and anyone else what it listed for them before (their own uploads and
+  the media an item they may view uses). An entry carries its media item's
+  keys only where the caller may view that media item, so a file
+  administrator without the media permissions sees the file alone.
 
 ## The Media field and the media picker
 
@@ -847,7 +853,7 @@ needs it.
   exported as `menu.<name>.yml`. Every distinct `menu_name` has a row, a
   trigger on `menu_link` makes a missing one, and the item form offers the
   menus its type names in `settings.menus`. The checks of part 19 read
-  `max_depth` (a menu is never deeper than the 16 levels the renderer draws),
+  `max_depth` (a menu is never deeper than the 16 levels; the renderer draws 17),
   and a config import that lowers it below the menu's links is refused.
   Nothing reads `link_types` yet.
 - **An editor made link is an item** of a type of kind `menu_link` (kind 7).
@@ -951,9 +957,9 @@ needs it.
   view, with the `menu` rows (their `max_depth` and code link overrides) and
   the stage overlay joined in the same statement; one for the aliases of the
   targets and paths, which is skipped when no link has one, as today; and, for
-  a language other than the default, one for the translations, reading the
-  link items' own translations and the targets' translated titles in one
-  statement. **Today**: `performance_counts/` records one cold menu
+  a language other than the default, one for the targets' translated titles and who may
+  see them. The link items' own translations come with the links, in the first.
+  **Today**: `performance_counts/` records one cold menu
   statement (`select:menu_link:17337ab4`) because its seed has no links, two
   with links, three in another language. **After**: the same, one, two and
   three. Warm pages run **0** menu statements, as today. Per viewer filtering
@@ -1662,8 +1668,8 @@ store), BG11u (stages for non content kinds).
    the first page. The rows' items follow by primary key, then the files a
    grid pictures or the authors a table names. Search's own statements ask
    for content by kind, so the vector of kind 5 changes no search result. Its
-   postings are in `idx_item_listed_search` too, which keeps every kind but
-   translations, so a public search for a word many media hold reads their
+   postings are in `idx_item_words` too, which keeps every kind but
+   translations and comments, so a public search for a word many media hold reads their
    postings before its kind test drops them; BG15i, which first reads the
    words, weighs that against the statements that list every kind.
    Scope: `GET /admin/content/media` and `GET /media`; `/admin/media` 301;
@@ -1682,7 +1688,28 @@ store), BG11u (stages for non content kinds).
    grid display and `/media` second.
    Waits on: BG15g. Unblocks: BG15i, BG15j, BG15l.
 
-8. **Library filters and the browse API (BG15i).**
+8. **Library filters and the browse API (BG15i).** **Built.** The filters are
+   `Filters` in `crates/kernel/src/content/media_library.rs`. Type is in every
+   sort's index, and one author ("mine", or another by name) has
+   `idx_item_media_author_created`, read newest or oldest first without a type.
+   Any other filter is a column of the page's one statement: the sort's index
+   is walked under `LIMIT 5000`, each row tested and numbered, and the page is
+   its first 50 matches (a 51st says that more follow), or the 5,000th row
+   when it got that far (the "continue searching" cursor). A page is one such
+   walk: one back to the start shows the matches it found there rather than
+   walking again from the start, and a page with no match links to the pages
+   on either side through the first row it examined. "Missing alt text" lists
+   a row only to a viewer who may read its alternative text and decorative
+   mark, and "mine" with another author's name is nobody's media. Words are
+   `@@` against kind 5's vector with
+   `plainto_tsquery`, tested per row the same way; no hint replaces the
+   results. The author field offers, through a `datalist`, the names that
+   start with what was typed and the authors the page names, so it needs no
+   script. `/api/v1/media/browse` stays a list of files (`id` the file's), with
+   today's scope and `total`, now read by keyset on the chosen sort with the
+   media item of each row joined by primary key; a holder of the three media
+   permissions reads every media item's file through `MediaViewer`, as since
+   BG15g. The two old pickers follow `next`.
    Scope: the filters (status, language, author, "mine", missing alt, words)
    with the 5,000 row bound and "continue searching"; the word search cap;
    `/api/v1/media/browse` on media items (permission, "may use", `after`, the
@@ -1766,12 +1793,11 @@ store), BG11u (stages for non content kinds).
       hidden since never blocks a save, also one that adds another.
     - Imports, configuration imports and comments have no writer to ask, or no
       form field: they are judged by kind, type and site alone.
-    - The widget is a select of the media chosen and the newest 50. BG15l
-      replaces it.
+    - The widget was a select of the media chosen and the newest 50. BG15l
+      replaced it.
 
-11. **The picker without JavaScript (BG15l).**
-    Scope: the widget's markup: the select of the chosen and the newest of
-    each allowed type, the "Find media" rebuild keeping form state, the upload
+11. **The picker without JavaScript (BG15l).** **Built.**
+    Scope: the widget's markup: the select of the chosen, the "Find media" rebuild keeping form state, the upload
     input with alt text creating the media item on submit; its server side
     handling for every cardinality.
     Migration: none.
@@ -1782,6 +1808,54 @@ store), BG11u (stages for non content kinds).
     with the other values kept and the select filtered; the select lists the
     newest of two allowed types merged. Fails on `main`.
     Waits on: BG15h, BG15k. Unblocks: BG15m.
+    As built:
+    - The first render lists the chosen media alone, in one statement for every
+      `Media` field of the form, and none when nothing is chosen. The newest are
+      listed once they are asked for. The number of statements that read the
+      chosen media is therefore the same however many fields and types the form
+      has; how long they take still grows with what is chosen. The size limit
+      of an upload is read once for the form, and only when a field that can be
+      changed takes a file.
+    - A search is one statement: for each allowed type one scan of
+      `idx_item_media_type_created`, or one of `idx_item_media_created` for a
+      field that takes every type, merged. The 5,000 rows are shared between the
+      types. The scan orders by site first, with the site given as a list of one,
+      so no index on the time alone can serve it and read through other items.
+    - "Show older" is offered when the list is full or the bound ended the
+      search. It goes on after the last media item listed, or the last looked
+      at, so there is no `OFFSET`. That place is kept in the form's state and is
+      not on the page, because it may name a media item the editor may not see.
+    - What each field lists is kept in the form's state, on the server. A form
+      shown again for any reason (a search, an error, a preview) lists the same
+      media, and a search changes only its own field. It also shows or hides each
+      field with a `visible_when` condition for what was posted, so with no
+      script a field another one opens is reached by any button that brings the
+      form back.
+    - A browser sends the form's first submit button for Enter. The form starts
+      with a hidden one that saves, or searches when the words of a field were
+      changed, as "Find media" stands before "Save". Which input Enter was pressed
+      in is not known to the server. The browser checks the required inputs
+      first, as for "Save"; "Find media" itself asks for none.
+    - A form that offers an upload is sent as `multipart/form-data`. Its body may
+      be as large as an upload only for a person who may create media. For anyone
+      else the bytes of a file are not read, and sending one is refused.
+    - `content::media_uploads` makes the media items in the transaction of the
+      item's save, after the same checks as any media item (`ItemService`), and
+      the tools `item_create` and `item_update` take them as `uploads`. Every
+      field that names one is held to its media type. The file
+      is stored just before, and removed when the save is refused.
+    - A refusal by the media type's rules is shown beside the part it is about:
+      the alternative text at its input, anything else at the file input.
+    - The type of an upload is the allowed type that takes its MIME type most
+      closely, and the source's default type when several do.
+    - A preview makes no media item, so it does not show an upload.
+    - Comments, tags and menu links offer no upload, as each is saved by its own
+      rules. The search works on the form of a menu link too.
+    - For the script of BG15m each part has a `data-` attribute and the group an
+      id: `data-media-field`, `data-cardinality` and `data-media-types` on the
+      fieldset `<field>--media`, then `data-media-select`, `data-media-words`,
+      `data-media-find`, `data-media-older`, `data-media-more`,
+      `data-media-upload`, `data-media-alt` and `data-media-decorative`.
 
 12. **The media picker dialog (BG15m).** The part later work waits on.
     Scope: one picker script replacing `media-picker.js` and
@@ -2025,7 +2099,7 @@ store), BG11u (stages for non content kinds).
     - A stored loop, or a menu already deeper than it allows, never blocks a
       repair: a write that makes neither worse passes. A loop takes in no link
       that was not in it, and a link already too deep goes no deeper.
-    - A menu is never deeper than 16 levels, the most the renderer draws,
+    - A menu is never deeper than 16 levels (the renderer draws 17),
       whatever its `max_depth`, so every read is bounded; a config import that
       lowers `max_depth` below the menu's links is refused.
     - A parent is written as a hyphenated lower case UUID string, the one form
@@ -2041,7 +2115,7 @@ store), BG11u (stages for non content kinds).
       when parts 20 and 21 open them, and must test them then.
     Waits on: BG15s. Unblocks: BG15u.
 
-20. **Menu links move (BG15u).**
+20. **Menu links move (BG15u).** **Built.**
     Scope: its first commit, on the old code: `performance_test`'s seed gains
     three links and a second language page, and the fixture records today's
     counts. Then the `_incompatible_` move of [Upgrades](#upgrades);
@@ -2059,6 +2133,28 @@ store), BG11u (stages for non content kinds).
     (two menus of 1,000 links and two of 3 give equal statement lists).
     **Split if needed**: the recorded counts and the migration first;
     navigation from link items and the `MenuLinkService` switch second.
+    As built:
+    - The recorded counts came first in a pull request of their own; the move is one
+      more, since no half of it draws every menu.
+    - `models::MenuLink` keeps its shape over the items (`models::menu_link_store`),
+      so the screens, the item form, stages, config and navigation read what they
+      read before. [menus.md](menus.md#links-are-items) has the fields and the three
+      keys only the store writes: how a link was written (`_path`), the link of
+      another menu it is under (`_under`) and the plugin that owns it (`_plugin`).
+    - A link written as an address leads where that address leads, and is drawn as it
+      was written for as long as it leads somewhere, so no menu changed at the
+      upgrade. Only then does it follow the page it led to last. The database keeps
+      `target_item` that page, by a trigger on `url_alias`.
+    - A link cut out of a loop is kept and not shown: no link of a loop was ever
+      drawn.
+    - A menu deeper than it says keeps its links and gets the depth they need. An
+      import does the same, and takes more than 10,000 links and a parent in
+      another menu, each with a warning.
+    - The trigger that refused a loop went with the table. The menu's row lock and
+      the checks under it hold for every write of the kernel.
+    - A link on a stage other than Live is seen only by who may change the menus.
+    - The menu pages draw is still `menu::navigation`, with the same statements and
+      its cache; `menu::item_links` stays unused by pages.
     Waits on: BG15t. Unblocks: BG15v.
 
 21. **Menu admin, item form and deletion (BG15v).**
@@ -2078,6 +2174,24 @@ store), BG11u (stages for non content kinds).
     **Split if needed**: the menu admin and the item form first; deletion with
     children promoted, old config import and overrides second.
     Waits on: BG15u. Unblocks: mega menu rendering, BG15zb.
+    As built:
+    - The menu screens and tools save a link through `ItemService`. The permission stays
+      `administer menus`, or `administer site menus` on a site's own host: no
+      permission on items lets somebody in or keeps somebody out.
+    - The link form is built by `FormBuilder` for the fields a site added. The page a
+      link leads to is picked by its title, and `max_depth` is on the menu's form.
+      [menus.md](menus.md#where-a-link-leads-to-the-people-who-edit-it) has the rules.
+    - The menu settings of an item's form stay on `MenuLinkService`: they write
+      a link beside the item's own save, on the item's stage.
+    - Deleting a page with its links, the children lifted, and the import of old
+      `menu_link.*.yml` came with BG15u.
+    - Overrides of plugin entries: `settings.overrides` of the menu, by the path of the
+      entry ([menus.md](menus.md#entries-of-plugins)). They are read with the links, in one
+      statement. Tests: `menu_override_test`, `menu_override_sites_test` and
+      `menu_admin_statements_test`. An entry its plugin keeps out of menus is not put in one.
+    - The weight of a link is edited on its form, and not in the list.
+    - Links are translated on the one screen of every kind, and every menu is drawn in the
+      language of the page ([menus.md](menus.md#languages)). Tests: `menu_translation_test`.
 
 ### Aliases and redirects
 

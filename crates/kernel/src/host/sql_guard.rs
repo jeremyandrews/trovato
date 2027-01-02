@@ -55,6 +55,7 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use super::sql_scope::ScopeRefusal;
+use super::with_names::WithNames;
 use super::{sql_functions, sql_text};
 use crate::plugin::DbPolicy;
 use crate::plugin::db_policy::{TableAccess, is_protected_table};
@@ -329,28 +330,28 @@ const CATEGORY_TAG: &str = "category_tag";
 ///
 /// # Errors
 ///
-/// A [`ScopeRefusal`] when the statement cannot be read or written back, and
-/// for a `WITH` query named as the table: the guard takes a name for such a
-/// query without asking the plugin's tables, so it must never become the view.
+/// A [`ScopeRefusal`] when the statement cannot be read or written back.
 pub fn moved_relations(sql: &str) -> Result<std::borrow::Cow<'_, str>, ScopeRefusal> {
     /// Reads every table `category_tag` of a statement from its view, under
     /// the table's own name when it had no alias: a column the statement or
     /// the site's filter (`sql_scope`) qualifies with the table's name still
-    /// names it.
-    struct Moved(bool);
+    /// names it. A `WITH` query named as the table is not it: the guard took the
+    /// name for the query without asking the plugin's tables, so it must never
+    /// become the view.
+    #[derive(Default)]
+    struct Moved {
+        with: WithNames,
+        any: bool,
+    }
     impl sqlparser::ast::VisitorMut for Moved {
         type Break = ScopeRefusal;
         fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-            let hidden = query.with.as_ref().is_some_and(|with| {
-                with.cte_tables
-                    .iter()
-                    .any(|cte| cte.alias.name.value.eq_ignore_ascii_case(CATEGORY_TAG))
-            });
-            if hidden {
-                return ControlFlow::Break(ScopeRefusal::Unsupported(
-                    "a WITH query named as the tag table",
-                ));
-            }
+            self.with.enter(query);
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+            self.with.leave(query);
             ControlFlow::Continue(())
         }
 
@@ -360,6 +361,7 @@ pub fn moved_relations(sql: &str) -> Result<std::borrow::Cow<'_, str>, ScopeRefu
         ) -> ControlFlow<Self::Break> {
             if let sqlparser::ast::TableFactor::Table { name, alias, .. } = factor
                 && last_ident(name).as_deref() == Some(CATEGORY_TAG)
+                && !self.with.defines(name)
             {
                 let own = name.0.last().and_then(|part| part.as_ident()).cloned();
                 if alias.is_none()
@@ -373,7 +375,7 @@ pub fn moved_relations(sql: &str) -> Result<std::borrow::Cow<'_, str>, ScopeRefu
                     });
                 }
                 *name = ObjectName::from(vec![sqlparser::ast::Ident::new("category_tag_rows")]);
-                self.0 = true;
+                self.any = true;
             }
             ControlFlow::Continue(())
         }
@@ -392,12 +394,12 @@ pub fn moved_relations(sql: &str) -> Result<std::borrow::Cow<'_, str>, ScopeRefu
     if writes_it {
         return Ok(std::borrow::Cow::Borrowed(sql));
     }
-    let mut moved = Moved(false);
+    let mut moved = Moved::default();
     if let ControlFlow::Break(refusal) = sqlparser::ast::VisitMut::visit(&mut statement, &mut moved)
     {
         return Err(refusal);
     }
-    if !moved.0 {
+    if !moved.any {
         return Ok(std::borrow::Cow::Borrowed(sql));
     }
     let printed = statement.to_string();
@@ -464,7 +466,7 @@ fn walk(
         depth: 0,
         targets,
         policy,
-        ctes: Vec::new(),
+        with: WithNames::default(),
         function: None,
         written: sql_functions::Written::default(),
     };
@@ -506,8 +508,8 @@ struct Guard<'a> {
     /// The names, in the statement itself, of the tables it writes.
     targets: &'a [&'a ObjectName],
     policy: &'a DbPolicy,
-    /// One entry for each query the walk is inside, outermost first.
-    ctes: Vec<Ctes>,
+    /// The `WITH` queries that can be named where the walk is.
+    with: WithNames,
     /// The name, in the statement itself, of the function the walk last found
     /// called where a table can stand (`FROM generate_series(1, 3)`).
     function: Option<*const ObjectName>,
@@ -515,52 +517,7 @@ struct Guard<'a> {
     written: sql_functions::Written,
 }
 
-/// The CTEs of one query, and which of them can be named at this point of the
-/// walk.
-#[derive(Default)]
-struct Ctes {
-    /// Each CTE's name as PostgreSQL folds it, and the address of its query,
-    /// which is how the walk knows that it has reached it.
-    named: Vec<(String, *const Query)>,
-    /// How many of them, from the first, are visible.
-    visible: usize,
-    /// `WITH RECURSIVE`: every one is visible to every other.
-    recursive: bool,
-}
-
-/// The name PostgreSQL reads: folded to lower case unless it is quoted.
-fn folded(ident: &Ident) -> String {
-    match ident.quote_style {
-        Some(_) => ident.value.clone(),
-        None => ident.value.to_ascii_lowercase(),
-    }
-}
-
 impl Guard<'_> {
-    /// Whether `relation` is a CTE of a query the walk is inside: a name with
-    /// no schema that is visible here.
-    fn is_cte(&self, relation: &ObjectName) -> bool {
-        let [part] = relation.0.as_slice() else {
-            return false;
-        };
-        let Some(name) = part.as_ident().map(folded) else {
-            return false;
-        };
-        self.ctes
-            .iter()
-            .any(|query| query.named[..query.visible].iter().any(|(n, _)| *n == name))
-    }
-
-    /// The position of `query` among the CTEs of the query it stands in.
-    fn cte_position(&self, query: &Query) -> Option<usize> {
-        self.ctes
-            .last()
-            .filter(|outer| !outer.recursive)?
-            .named
-            .iter()
-            .position(|(_, body)| std::ptr::eq(*body, query))
-    }
-
     /// Whether the plugin may use the table called `name` (as `spelled`, with
     /// its schema) as `access`.
     fn check(&self, name: String, spelled: &str, access: TableAccess) -> ControlFlow<RawSqlReject> {
@@ -631,28 +588,10 @@ impl Visitor for Guard<'_> {
         if self.mode == Mode::Read && !query.locks.is_empty() {
             return ControlFlow::Break(RawSqlReject::RowLock);
         }
-        // A CTE's own query sees the ones before it.
-        if let Some(at) = self.cte_position(query)
-            && let Some(outer) = self.ctes.last_mut()
-        {
-            outer.visible = at;
+        self.with.enter(query);
+        for cte in query.with.iter().flat_map(|with| &with.cte_tables) {
+            self.written.add_columns_behind(&cte.alias.name);
         }
-        let mut own = Ctes::default();
-        if let Some(with) = &query.with {
-            own.named = with
-                .cte_tables
-                .iter()
-                .map(|cte| (folded(&cte.alias.name), std::ptr::from_ref(&*cte.query)))
-                .collect();
-            for cte in &with.cte_tables {
-                self.written.add_columns_behind(&cte.alias.name);
-            }
-            own.recursive = with.recursive;
-            if own.recursive {
-                own.visible = own.named.len();
-            }
-        }
-        self.ctes.push(own);
         refuse_table_commands(&query.body)
     }
 
@@ -710,13 +649,7 @@ impl Visitor for Guard<'_> {
     }
 
     fn post_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
-        self.ctes.pop();
-        // Past a CTE's own query, it is visible to what follows.
-        if let Some(at) = self.cte_position(query)
-            && let Some(outer) = self.ctes.last_mut()
-        {
-            outer.visible = at + 1;
-        }
+        self.with.leave(query);
         ControlFlow::Continue(())
     }
 
@@ -751,7 +684,7 @@ impl Visitor for Guard<'_> {
             return ControlFlow::Break(RawSqlReject::DeniedFunction(name));
         }
         let written = self.targets.iter().any(|t| std::ptr::eq(*t, relation));
-        if !written && self.is_cte(relation) {
+        if !written && self.with.defines(relation) {
             return ControlFlow::Continue(());
         }
         let access = if written {
@@ -859,19 +792,33 @@ mod tests {
         ));
     }
 
-    /// A `WITH` query named as the tag table is judged by its name alone, so
-    /// it is refused and never read from the view of the tags: a plugin that
-    /// did not declare the table would read them through it.
+    /// A `WITH` query named as the tag table is that query, and never read from the
+    /// view of the tags: the guard judges the name without asking the plugin's
+    /// tables, so one that did not declare the table would read them through it.
     #[test]
-    fn a_with_query_named_as_the_tag_table_is_refused() {
+    fn a_with_query_named_as_the_tag_table_is_never_the_view() {
         for sql in [
             "WITH category_tag AS (SELECT 1 AS id) SELECT id FROM category_tag",
             "WITH Category_Tag AS (SELECT 1 AS id) SELECT id FROM category_tag",
             "SELECT * FROM (WITH category_tag AS (SELECT 1 AS id) SELECT id FROM category_tag) q",
             "INSERT INTO note (id) WITH category_tag AS (SELECT 1 AS id) SELECT id FROM category_tag",
         ] {
-            assert!(
-                matches!(moved_relations(sql), Err(ScopeRefusal::Unsupported(_))),
+            assert_eq!(moved_relations(sql).unwrap(), sql);
+        }
+        // Where the guard asks for the table, because the query is not visible, the
+        // name is the table's.
+        for sql in [
+            "WITH category_tag AS (SELECT id FROM category_tag) SELECT id FROM category_tag",
+            "WITH \"Category_tag\" AS (SELECT 1 AS id) SELECT id FROM category_tag",
+        ] {
+            let policy = DbPolicy::from_parts("reader", Vec::<String>::new(), false);
+            assert!(check_query_raw(sql, &policy).is_err(), "{sql}");
+            assert_eq!(
+                moved_relations(sql)
+                    .unwrap()
+                    .matches("category_tag_rows")
+                    .count(),
+                1,
                 "{sql}"
             );
         }

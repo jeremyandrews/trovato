@@ -39,7 +39,7 @@ Trovato has two search backends and one AI layer.
 | Piece | Where |
 |---|---|
 | The search service | `crates/kernel/src/search/mod.rs`: `SearchService::search` (counted in analytics), `search_unrecorded` (AI chat retrieval, MCP, tests) |
-| Indexing | Postgres triggers on `item` and `comment` keep the vector current inside the write's own transaction. `SearchService::reindex_item` and `reindex_bundle` recompute on demand (`mod.rs:452,470`). Field weights come from `search_field_config`, through `configure_field`. |
+| Indexing | Postgres triggers on `item` and `comment` keep the vector current inside the write's own transaction. `SearchService::reindex_item` and `reindex_own_type` recompute on demand. Field weights are each site's own (`search/weights.rs`), set through `configure_field`. |
 | Coverage (B106, merged in #218 and #219) | Every text field and every published comment. Two switches per type (`SearchSwitches`, `mod.rs:47`), edited at `/admin/structure/types/{type}/search` |
 | Snippets (B123, merged in #226) | `search::snippet::render` (`snippet.rs:62`): escaped exactly once |
 | Routes | `crates/kernel/src/routes/search.rs`: `/search` (the HTML page, and the no-JavaScript fallback), `/api/search`, `/api/v1/search` |

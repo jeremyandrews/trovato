@@ -338,7 +338,7 @@ by the screen as the boolean or number it holds.
 A `plugin.{your plugin}.{key}` your code reads or writes with no
 `[config.settings]` entry for it is your own runtime state, such as a timer's
 last fired time, and gets no screen: that is by design, the same reason there
-is no generic `site_config` editor (see `KNOWN-ISSUES.md`). Declare a setting
+is no generic `site_config` editor. Declare a setting
 only for a value an operator is meant to change.
 
 ### SQL Migrations
@@ -427,7 +427,14 @@ plugin's own install code, written once by the plugin author and run by the
 kernel's migration runner when the plugin installs (above); it is not an
 instruction for a site builder to run by hand. The kernel has no YAML seeding
 path for a plugin install today, so a migration is the only way a plugin ships
-a stored gather. A site builder who wants to define one themselves, with no
+a stored gather. The table `gather_query` holds what the kernel and the plugins
+ship, and nothing else: a row your migration writes serves on every site that runs
+your plugin. A site that changes your gather gets a copy of its own in another table,
+which your migrations neither see nor change, so write by `query_id` as shown and
+do not look for a site's version. A later migration changes the shipped gather
+only; a site that changed it keeps its own and can put yours back. A site's own
+gather keeps an address (a route or a feed path) it already had when yours asks for the same one.
+A site builder who wants to define one themselves, with no
 plugin involved, instead uses the admin gather builder or a
 `gather_query.<id>.yml` file with `trovato config import`, which validates the
 definition the same way the builder does.
@@ -474,7 +481,7 @@ What the kernel then does for a viewer without it, before the query runs:
 | `display.routes` path with `?format=json`, `/api/v1/query/{query_id}`, `/api/v1/query/{query_id}/execute` | 403, JSON `error` | 403, JSON `error` |
 | `display.feed` path | 403 | 403 |
 | `/api/v1/queries` | the gather is left out | the gather is left out |
-| `menu_link` rows pointing at any of the addresses above | not drawn | not drawn |
+| menu links pointing at any of the addresses above | not drawn | not drawn |
 
 Administrators pass, as they do everywhere, and an anonymous visitor passes if
 the anonymous role holds the permission. Rows are still filtered by item access
@@ -487,7 +494,7 @@ permission requires `access content`, the permission the published path of
 item access already asks for, so it is never public by accident. Declare a
 permission of your own for anything more specific.
 
-A `menu_link` row has no permission of its own. It is drawn for a viewer only
+A menu link has no permission of its own. It is drawn for a viewer only
 when the address it points at is one they could open: not a gather they may not
 run, and not a plugin route whose `tap_menu` permission they lack. A link under
 one that is not drawn is not drawn either.
@@ -503,7 +510,7 @@ the path it names and an Atom 1.0 document beside it:
     "title": "Blog",
     "description": "Recent blog posts",
     "items": 20,
-    "full_content": false
+    "full_content": true
 }
 ```
 
@@ -514,7 +521,7 @@ the path it names and an Atom 1.0 document beside it:
 | `title` | the gather's `label` | Channel and feed title. |
 | `description` | the gather's `description` | Channel description and Atom subtitle. |
 | `items` | 20 | Entries carried, at most 200. |
-| `full_content` | `false` | Also carry the body as HTML (RSS `content:encoded`, Atom `<content type="html">`). |
+| `full_content` | `true` | Carry each post in full as HTML as well as its summary (RSS `content:encoded`, Atom `<content type="html">`). `false` sends the summary alone, so readers follow the link to the site for the rest. Always written when the gather is saved or exported, so the choice is never lost. |
 
 The Atom document is at the path's `.atom` sibling: the last segment's extension
 replaced, or `.atom` appended when it has none, so `/blog/feed.xml` is also
@@ -548,12 +555,9 @@ would produce counts too: `/author/alice/feed` and `/author/{user}/feed.xml`
 both give `/author/alice/feed.atom` for Alice. Rename one of the two paths.
 
 On a hosted network (`host` mode) feed paths are unique within a site, not
-across the install. A site's own gather is compared with the shared gathers and
-that site's own, so two sites may each declare `/rss.xml` and each serves its
-own feed there. A shared gather is served on every site, so its path is
-reserved on every site: a shared gather is compared with every gather, and is
-refused naming the site whose own gather holds the path. A refusal naming a
-gather of the same site says `on this site`. On a single site every gather is
+across the install. A site's own gather is compared with that site's own and
+with the shipped gathers the site has not changed, so two sites may each declare
+`/rss.xml` and each serves its own feed there. On a single site every gather is
 compared with every other.
 
 A page reached with an argument advertises only the argument feeds the router
@@ -590,8 +594,24 @@ Every entry carries:
   or `field_description` the item has, otherwise its body (`field_body` or
   `body`) with the markup stripped and cut at a word boundary near 300
   characters;
-- with `full_content`, the body rendered through its text format, as the item
-  page renders it.
+- unless `full_content` is `false`, the full text: the fields after the first
+  of the `feed` lens (by default the body), drawn as the item page draws them,
+  the body through its text format. Every link and image address in it is
+  absolute, built from the site's address as the entry link is, and markup
+  that only works on the site (scripts, forms and their buttons) is left out.
+  A post with no text, only an image, carries the image.
+
+A full text feed carries fewer entries than `items` when its newest posts
+weigh more than 8 MiB of stored data together: the newest that fit, and
+always at least one. No entry is cut short.
+
+An entry is drawn from its whole item, its type, fields and text format,
+whatever columns the gather lists: an item gather that lists `id`, `title` and
+`fields.body.value` carries the same text as one that lists none. The
+gather's filters, order, size, stage and access are its own, and a field the
+viewer may not see is in neither the summary nor the content. A gather over
+another table, over a record type, or with grouped, aggregated or distinct
+rows is fetched as it is.
 
 Text is escaped exactly once, the rule the search snippet uses: extracted from
 the stored markup, then escaped for XML.
@@ -605,9 +625,9 @@ same as its page: an anonymous aggregator gets what an anonymous visitor would
 see, and a gather that requires a permission answers 403 (see the table above).
 Nothing is cached on the server between viewers.
 
-**Polling.** Each response carries an `ETag` and a `Last-Modified`. The `ETag`
+**Polling.** Each response carries an `ETag`, and a feed of content a `Last-Modified`. The `ETag`
 hashes the entries' ids, `changed` timestamps, links and author names, the
-terms each entry carries, the resolved channel link, and the feed's config, so
+terms each entry carries, the names of the fields the reader is shown of each, the resolved channel link, and the feed's config, so
 it moves on any of those. `Last-Modified` is the latest of: the newest entry's
 `changed` (or `created`); the gather's own `changed`, so editing the feed's
 title, description or other config moves it too, not only the `ETag`; and,
@@ -615,7 +635,11 @@ when the channel link resolves through a `url_alias` row rather than a fixed
 path (tier 3 above), that row's own `changed`, so repointing the link moves it
 as well. A request whose `If-None-Match` (or, without one, `If-Modified-Since`)
 still matches gets `304 Not Modified` before terms are loaded or anything is
-rendered. The query itself still runs, as the viewer, because that is what
+rendered. A feed of profiles, comments or any other kind than content sends no
+`Last-Modified`, as nothing records when a field was closed to somebody: without an
+`If-None-Match` it is always answered in full. A feed of content asked by
+`If-Modified-Since` alone still answers `304` after a field was closed to its reader,
+until an entry or the gather changes; the `ETag` tells of it at once. The query itself still runs, as the viewer, because that is what
 decides what the viewer may see. An anonymous response is
 `Cache-Control: public, max-age=300`; a response to a signed-in session is
 `private, no-cache`, since it ran with that viewer's access.
@@ -708,8 +732,7 @@ A tap or a plugin-served route (`tap_page`) may send and receive up to
 kernel refuses the call with a documented error rather than truncating it
 silently.
 
-8 MiB is comfortably above any real page — the motivating case was a 54 KB
-field the kernel's old 64 KB cap already refused to render — and well inside
+8 MiB is comfortably above any real page, and well inside
 the 64 MiB a plugin may use in total for its own code, data and working set in
 one call, so a call that uses the whole ceiling still leaves room to run.
 There is nothing to opt into: every tap and `tap_page` route gets the same
@@ -774,7 +797,8 @@ Every content and profile form goes through these taps: `item_add_{type}` and
 
 **`tap_form_alter`** receives the whole form and returns it. Plugins run in
 weight order and each receives what the previous one returned, so alterations
-compose. The form is `{form_id, action, method, elements, libraries, ...}`;
+compose. The Save button of these forms has the weight 1000: give an element a lower one to
+have it above the button. The form is `{form_id, action, method, elements, libraries, ...}`;
 `elements` is an object keyed by input name, and each element has a `type`
 (`textfield`, `textarea`, `select`, `checkbox`, `hidden`, `markup`, `input`,
 `widget`, `container`, ...), `weight`, and optional `title`, `description`,
@@ -812,6 +836,9 @@ Return `{}` to accept, or `{"errors": [...]}` where each error is either a
 string (shown at the top of the form) or `{"field": "field_x", "message":
 "..."}` (shown beside that input). Any error refuses the save; nothing is
 written and the editor sees the form again with what they typed.
+
+`tap_form_alter` and `tap_form_validate` of `user_profile_form` get the values of the
+person's own profile, private ones included, as they get the account's.
 
 **`tap_form_ajax`** answers an element whose `ajax` callback names a trigger
 the kernel does not handle (the kernel's own is `add_{field}`, "Add another").
@@ -981,6 +1008,18 @@ leave out what a site took away.
   and `site_item_type` is closed to plugins. Declare the change in
   `tap_item_info`: the next start merges it into the shipped type and into every
   copy, beside what each site changed.
+- **Every site has its own categories.** `category` is keyed by site and machine name
+  (`tenant_id`, `id`). The table is closed to plugins, to raw SQL and structured
+  calls alike: a plugin reads and makes categories through the host functions, which
+  answer for the request's site. Only a migration may name the table, and it is run
+  as it is written. To seed a category there, write `ON CONFLICT DO NOTHING`, which
+  works on this release and on the ones before it; `ON CONFLICT (tenant_id, id)`
+  works from this release on, and `ON CONFLICT (id)` up to the one before. A row that
+  names no site is the main site's. A join of tags to their category names both,
+  `c.id = i.category_id AND c.tenant_id = i.tenant_id`.
+- A name that a `WITH` query of a plugin's raw SQL defines is that query, also when a
+  kernel table has it: `WITH category AS (...) SELECT ... FROM category` runs as it is
+  written.
 - Raw SQL that reads `item_type` gets the types of the site the request is for,
   each name once, with the columns `type`, `label`, `description`, `has_title`,
   `title_label`, `plugin`, `settings` and `kind`. `site_item_type` is closed to
@@ -1498,10 +1537,7 @@ Look a digest's recipients up in batches of 100, not one at a time.
 
 `host::find_user_by_name` and `host::find_users_by_name_prefix` answer the
 same shape, by name instead of by id, so a plugin can resolve a name a person
-typed to the account it names — the groups plugin's "add member by name"
-could not do this before B179: it could only match names it had already seen
-in its own tables, so an account created straight on the site answered "no
-such user". Both need the same capability as `load_users`; no new manifest key.
+typed to the account it names, also one its own tables have never seen. Both need the same capability as `load_users`; no new manifest key.
 
 ```rust
 // Exact match, case-insensitive the same way login matches a name.
@@ -1562,7 +1598,8 @@ linking to `/user/mail/unsubscribe/{token}`; the same link is in its
 List-Unsubscribe=One-Click`, so a mail client's unsubscribe button works. The
 opt out is per member and per plugin. A member sees what they turned off on
 their account page and can resubscribe there; the plugin is only ever told
-`ERR_MAIL_OPTED_OUT`.
+`ERR_MAIL_OPTED_OUT`. It is told the same of a member who unticked "Notify me by
+email" there, which stops the mail of every plugin.
 
 Two buckets apply, and a refusal from either is `ERR_MAIL_RATE_LIMITED`:
 `mail_users`, 1000 messages an hour per plugin, and `mail_recipient`, 10 an
@@ -1896,7 +1933,8 @@ The access verdicts `AccessResult` and `FieldAccessResult` are
 `#[non_exhaustive]` for the same reason: return their variants as before and
 match them with a wildcard arm. Unreadable item and comment access answers count as Deny, including unknown
 variants and malformed JSON. An unreadable field vote hides that field. An
-unreadable batch hides every requested field because its coverage is unknown.
+unreadable batch is no answer at all and hides every field of the request, because
+its coverage is unknown ("Field access" below).
 These rules keep a broken or newer plugin from opening access.
 
 ### Reaching private addresses from plugins
@@ -2074,6 +2112,35 @@ it out. A plugin without the key gets the payload it always got, with no
   not. Media and comments have access rules of their own.
 - A comment fires `tap_item_insert`, `tap_item_update` and `tap_item_delete`,
   beside `tap_comment_insert`, `tap_comment_update` and `tap_comment_delete`.
+- A profile is made and deleted with its account, and neither fires an item tap.
+  Saving one fires `tap_user_update`, once, as a change of the account does, beside
+  `tap_item_update` for a plugin that names `profile`.
+
+A comment tap gets the whole comment: `id`, `item_id`, `parent_id`, `author_id`,
+`subject`, `body`, `body_format`, `status`, `created`, `changed`, `tombstone` and
+`depth`. A site may add fields to its comments. When the comment has a value in
+one, the payload also has `fields`, an object of the values by field name:
+
+```rust
+#[plugin_tap]
+pub fn tap_comment_insert(comment: serde_json::Value) -> serde_json::Value {
+    if let Some(rating) = comment["fields"]["rating"].as_i64() {
+        // A comment with a rating.
+    }
+    serde_json::json!({})
+}
+```
+
+The names are the site's, so read one only where a setting of your plugin names
+it. The values are all there, those limited to a role too: do not show them to
+somebody without asking. When the comment's type adds fields, the payload also has
+`public_fields`: what a visitor who is not signed in is shown of them, value by value
+under the field's name, and `null` for one that has nothing to show. A link to an
+item that visitor may not open is not in it, its text included. A link to one they
+may open has a `title`, its own or else the item's in the item's own language, and
+not the item's id. This holds for a link to an item picked as one: an address that was
+typed, `/item/<id>` too, is there as typed. A field that points at an item or a tag is
+left out. Send no other value to a service outside the site.
 
 ### Implementing Access Control
 
@@ -2160,8 +2227,7 @@ Besides the item's id, type, author, stage and the viewer, the input carries:
 audience ("members see trips") returns `Grant`, and the kernel counts it only
 on a published item, so the rule cannot open drafts by accident. A plugin that
 means to open an unpublished item, such as the author's own draft, returns
-`GrantUnpublished`. Before B411 a plain `Grant` opened unpublished items too;
-see `UPGRADING.md`.
+`GrantUnpublished`.
 
 **The published fast path does not ask plugins.** Viewing a published item on
 a stage that is not Internal is allowed to any viewer holding `access content`
@@ -2217,7 +2283,60 @@ the wrong item. When the group facts cannot be read the block is sent with
 
 `item` is optional with a serde default: a plugin built before it existed
 still parses the input. A field a plugin leaves out of its result is
-`NoOpinion`, which the kernel treats as visible; any `Deny` wins. See
+`NoOpinion`, which the kernel treats as visible; any `Deny` wins. A field of a
+person's profile that the site keeps from the viewer is not asked about: a plugin
+can hide a field that the site opened and not open one it keeps.
+
+**No answer is not "no opinion".** "Visible" is what the kernel makes of a plugin
+that answered and said nothing of a field. Only the plugin knows which fields it
+guards, so when it cannot be asked the kernel hides all of them:
+
+- **An enabled plugin that implements this tap and did not load** (its module is
+  missing or broken, its manifest does not parse or was refused, two directories
+  hold it) hides **every field of every type** from everyone but administrators,
+  for viewing and editing, until it is repaired or disabled and the server
+  restarted. Titles, addresses, authors and dates stay. On a network it does so on
+  the sites that run the plugin. The kernel reads whether the plugin implements the
+  tap from its manifest, else from what it stored when the plugin last loaded, and
+  when neither says so it assumes it does.
+- **A plugin that fails while answering** (it traps, runs out of time or memory, or
+  returns nothing readable) hides every field for the rest of that request, those
+  asked about elsewhere on the page included. The next request asks again.
+
+Saving an item meanwhile keeps the values its author cannot see and refuses a
+change to one. A person's own profile is no exception: they do not see its fields
+either. `/user/profile` still saves their account, leaves the profile's fields as
+they are, and says so when a form from before the failure had changed one. The
+kernel reads whether a person wants mail itself and asks no plugin, so nobody's
+mail goes on or off.
+
+The fields a site adds to its comments follow the same rule, on every page, form and
+answer that has a comment, and `public_fields` in a comment tap is then empty. A comment that gives a field a new value is refused meanwhile where a
+plugin hears of it by a comment tap, because `public_fields` could not say what
+everybody is shown of it. That holds for administrators too. So is every new comment of
+a type with a required field that is hidden, from everyone but administrators, and from
+them as well where a plugin hears of it; a reference field (to items or tags) is not
+in a comment tap, and keeps no administrator from commenting. Both say that comments cannot be taken at the
+moment. A comment form that was open when the plugin failed is refused too when
+something was typed into such a field, and keeps what was typed.
+
+The words of a comment stay on its pages: like a title, they are shown by
+the rules of the comment, and this tap is not asked about them there. What does ask
+about `body` leaves them out: listings made with Gather, the item tools, the version
+screens and the host functions that give a plugin an item. JSON sent to
+`/item/{id}/edit` with another `body` is refused. On a page, a gather whose own filter
+reads the `body`, `parent` or `tombstone` of comments goes on listing while a plugin
+fails, also where a plugin that hides one of them emptied it before; a filter its reader
+fills in, and an order, by one of them is left out. One with a filter that takes its
+value from the address lists nothing. A background export of such a gather
+may then hold no comments. No cache
+keeps a page made without its fields. The static search
+index leaves the fields out and gets them back with cron once the plugins answer.
+The log says which plugin and why, and **Plugins** (`/admin/plugins`) names it;
+`trovato plugin list` gives the reason of one that did not load. So return a result for every input you can parse, and
+answer `NoOpinion`, never a panic, for a type you do not know.
+
+See
 `plugins/trovato_field_access_ref` for the three rule patterns, including
 `group_role_rules`, and [Field tiers per group](groups.md#field-tiers-per-group).
 
@@ -2248,6 +2367,12 @@ fn tap_menu() -> Vec<MenuDefinition> {
 ```
 
 A path with a parameter (`:slug`, `*path` or `{slug}`) is a route only and never shows in navigation; only `{uid}`, filled with the viewer's id, becomes a link.
+
+An entry with no parent is in the main menu and one under `/user` is in the account menu. A
+site can [rename, move or hide it there](design/menus.md#entries-of-plugins), by the path you
+register, so keep that path from release to release. Your routes, their permissions, tabs and
+breadcrumbs stay as you declare them. Entries of one weight are drawn in the order you list
+them.
 
 ### Defining Permissions
 
@@ -2637,6 +2762,58 @@ than showing the JSON, as it does for `tap_item_view` output.
 `ApiResponse::form`, `ApiResponse::with_form`, `ApiRequest::form_values` and
 `ApiRequest::form_value` were added in 0.106.0 (B83b). Each is optional,
 so a plugin built before them is unchanged.
+
+### Your Page in the Visitor's Language
+
+Write a page's words in English. On a site with more than one language the
+kernel translates the interface text you hand it into the language the page
+is served in (`/it/contact` is Italian), through the same catalog and the
+same lookup its own words use; you call nothing. What it translates:
+
+- **The title of a themed page**, `ApiResponse::themed("Contact", ...)`: the
+  `<title>` and the page heading. On an admin path it is the viewer's admin
+  language.
+- **The words of a form you return in `ApiResponse::form`**: every element's
+  `title`, `description` and `placeholder`, a submit's `value`, the option
+  labels of a `select`, `checkboxes` or `radio`, and the form's own `title`
+  and `description`.
+- **Validation messages**: the "is required" message the kernel writes for an
+  empty required input (with your input's title translated in it), and every
+  `message` your `tap_form_validate` returns.
+
+Your English string is the msgid, exactly as written; a string the catalog
+has no translation of is shown as you wrote it. Write each one as a whole
+sentence, never one built with `format!` from pieces, or the catalog cannot
+hold it: a value filled into it (`"Your name is longer than 100
+characters."`) makes a different msgid for every value.
+
+What the kernel never translates is the site's data. A title made of an
+item's title, a group's name or anything a visitor typed is shown as it is
+only when you say so: `ApiResponse::themed(&group_name, body)
+.with_data_title()`. Option labels that are data are marked with
+`"data_options": true` on the element, as on the kernel's own forms. The body
+of your page is your own HTML and is served as you wrote it, as are status
+messages (`with_message`), which the kernel shows as plain text.
+
+**Shipping your strings.** A translator works from the gettext template
+`translations/trovato.pot`, which `scripts/extract-pot.pl` writes from the
+source tree. It picks up a plugin's `ApiResponse::themed("...")` and
+`themed_with_status(n, "...")` titles, its menu routes' `.title("...")`, and
+the `"title"`, `"description"`, `"placeholder"` and submit `"value"`
+literals of the forms it describes in JSON, and every `const` string in a
+module named `s` (`mod s { pub const GROUPS: &str = "Groups"; }`), for every
+`plugins/trovato_*` plugin in this repository. A sentence the extractor
+cannot see as a literal in one of those places, such as a validation message
+your `tap_form_validate` returns, goes in `mod s`. A plugin outside the tree
+ships its own `.pot` or `.po` beside it; a site loads the Italian one with
+`trovato locale import --language it it.po`, into the one catalog every
+string of the site is looked up in. There is no catalog per plugin.
+
+The automatic title translation and `ApiResponse::with_data_title` were added
+in 0.108.0 (B397), for a plugin whose manifest declares `api_version =
+"0.108"` or later. A plugin built for an earlier API keeps working and has
+its titles shown as written: it had no way to mark a title made of the
+site's data.
 
 ### Showing a Status Message
 
@@ -3394,7 +3571,8 @@ the tool's result, so one broken tool does not end a conversation.
 
 ## Owned vocabularies
 
-A vocabulary (a category) normally belongs to the site: one list of terms,
+A vocabulary (a category) normally belongs to the site: one list of terms, whose
+machine name is unique on that site,
 administered under `/admin/structure/categories` by whoever holds `administer
 categories`. A site plugin that models groups, clubs or projects can give each
 of them **their own vocabularies**, administered by that owner's managers with

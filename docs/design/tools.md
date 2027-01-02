@@ -120,7 +120,8 @@ from the review page (a session and a form token), never from a token or MCP.
 **Reviewing** is `/admin/proposals` (the list: state, tool, channel and
 requester filters) and `/admin/proposals/{id}` (summary, details, input with
 sensitive values replaced, risk, Apply and Reject). A person sees their own
-proposals, and everyone's with the permission `apply proposals`. `destructive`
+proposals, and everyone's with the permission `apply proposals` (one about a
+profile only with `administer users` too; it is deleted with the profile). `destructive`
 is high risk and its Apply needs a confirmation box. Every proposal and every
 decision is a `tool_invocation` row with the proposal id: `proposal` when it is
 stored, `ok` or the refusal's kind when applied, `rejected` when rejected.
@@ -202,6 +203,13 @@ input with `x-sensitive` values replaced by `"[redacted]"`, outcome (`ok`,
 `preview` for a describe call that changed nothing, `proposal`, or the error
 kind), proposal id, and duration.
 
+A person's profile is for them and holders of `administer users`, and a row has other
+readers. So `item_update` and `item_translation_save` keep the values they were
+given only where `id` names an item of the site that is no profile: otherwise, also where the
+caller named the account in its place, the row has the ids and the language alone.
+`item_create` of a profile, which is refused and never a proposal, keeps no value
+either.
+
 Writes, proposals, applies and denials are recorded on every surface. Reads are
 recorded for every caller that is not an interactive browser session. A call to a
 tool that does not exist is a denial too: it is recorded with effect `unknown`
@@ -265,7 +273,9 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `item_clone` | write | `access content` (the service requires `may_clone` and view access to the source) |
 | `item_bulk` | destructive | `access content` (each action's own permissions, asked before it runs and again per item) |
 | `search_query` | read | `search content` (and `access content`) |
+| `search_weights_restore` | destructive | `administer site`; on a site's own host `administer site item types`, over the types whose search weights that site set |
 | `content_type_list` | read | `access content` |
+| `gather_restore` | destructive | `administer site`; on a site's own host `administer site gathers`, over the gathers that site changed |
 | `content_type_restore` | destructive | `administer site`; on a site's own host `administer site item types`, over the types that site changed |
 | `field_access_set` | write | `administer site`; on a site's own host `administer site item types`, over the types that site has and its own roles, never `owner` or `system` (a non administrator may give only the access they hold; a role may not change a field it may not see) |
 | `image_style_create` | write | `administer image styles` (the `trovato_image_styles` plugin on) |
@@ -304,11 +314,12 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `menu_list` | read | `administer menus`; on a site's own host `administer site menus`, that site's own menus only |
 | `menu_get` | read | as `menu_list` (a menu of another site is no such menu) |
 | `menu_create` | write | as `menu_list` |
-| `menu_update` | write | as `menu_list` (the label and the description; the name never changes) |
+| `menu_update` | write | as `menu_list` (the label, the description and `max_depth`, how many levels its links may nest; the name never changes) |
 | `menu_delete` | destructive | as `menu_list` (refused while the menu has a link or a tile shows it, and for the menus every site has) |
-| `menu_link_create` | write | as `menu_list` (a path of the site, or a whole `http`, `https` or `mailto` address) |
-| `menu_link_update` | write | as `menu_link_create` (a field left out stays as it is; never a link a plugin owns) |
+| `menu_link_create` | write | as `menu_list` (`path`: a path of the site, or a whole `http`, `https`, `mailto` or `tel` address; or `page`: the id of a page the caller may view, followed at whatever address it has; `fields`: values of the fields the site added to its links) |
+| `menu_link_update` | write | as `menu_link_create` (a field left out stays as it is; a path the link has already changes nothing without `as_written`; with `revision`, only while the link is at that revision; never a link a plugin owns) |
 | `menu_link_delete` | destructive | as `menu_list` (never a link a plugin owns) |
+| `menu_override_set` | write | as `menu_list` (the title, weight, parent and visibility of an entry a plugin put in the menu; a field left out is as the plugin says, and with none of them nothing is said of it any more) |
 | `proposal_get` | read | `access content` (a caller sees only its own proposals) |
 
 ## JSON routes as adapters (B419d, in progress)

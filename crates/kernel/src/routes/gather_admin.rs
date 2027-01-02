@@ -13,10 +13,11 @@ use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
 use crate::gather::field_index::UnindexedField;
 use crate::gather::{
-    GatherQuery, GatherService, MAX_ITEMS_PER_PAGE, QueryDefinition, QueryDisplay,
+    GatherQuery, GatherService, MAX_ITEMS_PER_PAGE, QueryDefinition, QueryDisplay, Standing,
 };
 use crate::models::User;
 use crate::state::AppState;
+use crate::tools::gather_ops::GATHER_RESTORE;
 
 use super::admin_form;
 use super::admin_list::{ListQuery, page_of, sort_rows};
@@ -25,24 +26,22 @@ use super::helpers::{
 };
 
 /// Require `administer site` on the network host and a single site, and on a
-/// site's own host `administer site gathers`, which opens the site's own
-/// gathers alone: a gather named in the path that is not the site's own (a
-/// shared one, or another site's) answers as a missing one.
-async fn require_gather_admin(
-    state: &AppState,
-    session: &Session,
-    query_id: Option<&str>,
-) -> Result<crate::models::User, axum::response::Response> {
-    let Some(site) = crate::tenant_scope::site_host_tenant() else {
-        return require_permission(state, session, "administer site").await;
+/// site's own host `administer site gathers`, which opens every gather the site
+/// serves. One it does not serve is not in the registry a handler reads
+/// (`GatherService::get_query`), and a change of a shipped one makes the site's
+/// own copy.
+async fn require_gather_admin(state: &AppState, session: &Session) -> Result<User, Response> {
+    let permission = if crate::tenant_scope::site_host_tenant().is_some() {
+        "administer site gathers"
+    } else {
+        "administer site"
     };
-    let user = require_permission(state, session, "administer site gathers").await?;
-    if let Some(id) = query_id
-        && !state.gather().owned_by(id, site)
-    {
-        return Err(render_not_found());
-    }
-    Ok(user)
+    require_permission(state, session, permission).await
+}
+
+/// Whether the form offers "Copy to new sites": on the main site of a network.
+fn offers_copies(state: &AppState) -> bool {
+    super::live::is_host_mode(state) && crate::tenant_scope::site_host_tenant().is_none()
 }
 
 /// The listing, and where every form here returns.
@@ -60,6 +59,9 @@ const CLONE_FORM_ID: &str = "gather_clone_form";
 
 /// The delete confirmation form.
 const DELETE_FORM_ID: &str = "gather_delete_form";
+
+/// The form that puts a changed gather back as shipped.
+const RESTORE_FORM_ID: &str = "gather_restore_form";
 
 // =============================================================================
 // What the builder can show
@@ -342,6 +344,8 @@ struct QueryFormValues {
     definition_json: String,
     /// The display as JSON, which the builder script reads and writes.
     display_json: String,
+    /// Whether each new site is given a copy.
+    template: bool,
 }
 
 impl QueryFormValues {
@@ -354,6 +358,7 @@ impl QueryFormValues {
             description: value("description"),
             definition_json: value("definition_json"),
             display_json: value("display_json"),
+            template: posted.get("template").is_some_and(|v| !v.is_empty()),
         }
     }
 
@@ -389,7 +394,7 @@ fn builder_html(
     let mut context = tera::Context::new();
     context.insert("base_table_options", BASE_TABLE_OPTIONS);
     context.insert("spread_options", &spread_options());
-    context.insert("row_options", &row_options());
+    context.insert("row_options", &row_options(&page.values.display_json));
     context.insert("definition", page.definition);
     context.insert("unindexed_fields", page.unindexed);
     text.scope(|| {
@@ -413,8 +418,17 @@ fn spread_options() -> Vec<(String, String)> {
 }
 
 /// How each row may be drawn, `(value, label)`: as the spread chooses,
-/// as the gather's fields through their looks, or through a lens.
-fn row_options() -> Vec<(String, String)> {
+/// as the gather's fields through their looks, or through a lens the site draws
+/// with. The lens the display `stored` names, as JSON, is among them.
+fn row_options(stored: &str) -> Vec<(String, String)> {
+    let mut lenses = crate::display::lens::offered_lens_names();
+    let stored: serde_json::Value = serde_json::from_str(stored).unwrap_or_default();
+    lenses.extend(
+        stored["row"]["lens"]
+            .as_str()
+            .filter(|name| crate::display::lens::is_lens_name(name))
+            .map(str::to_string),
+    );
     let mut options = vec![
         (String::new(), "As the spread draws it".to_string()),
         (
@@ -423,7 +437,7 @@ fn row_options() -> Vec<(String, String)> {
         ),
     ];
     options.extend(
-        crate::display::lens::lens_names()
+        lenses
             .into_iter()
             .map(|lens| (format!("lens:{lens}"), format!("Through a lens: {lens}"))),
     );
@@ -574,6 +588,7 @@ fn query_form(
     text: &super::admin_nav::AdminText,
     page: &EditorPage<'_>,
     builder: String,
+    offers_copies: bool,
 ) -> crate::form::Form {
     let action = match page.editing {
         Some(id) => format!("{BASE}/{id}/save"),
@@ -644,6 +659,19 @@ fn query_form(
             spread_settings_element(&values.display_json),
         )
         .element("op", submit);
+    if offers_copies {
+        form = form.element(
+            "template",
+            FormElement::checkbox()
+                .title("Copy to new sites")
+                .description(
+                    "Each site made from now on starts with its own copy of this gather. \
+                     Sites that exist already are not changed.",
+                )
+                .default_value(if values.template { "1" } else { "" })
+                .weight(8),
+        );
+    }
     if page.cannot_show {
         form = form.element(
             "cannot_show",
@@ -678,7 +706,7 @@ async fn render_editor(
     let Some(builder) = builder_html(state, &text, page) else {
         return render_server_error("The form could not be displayed.");
     };
-    let form = query_form(&text, page, builder);
+    let form = query_form(&text, page, builder, offers_copies(state));
     let form_html = match admin_form::render(state, session, user, form, errors).await {
         Ok(html) => html,
         Err(response) => return response,
@@ -686,6 +714,12 @@ async fn render_editor(
     let mut context = tera::Context::new();
     context.insert("form", &form_html);
     context.insert("editing", &page.editing.is_some());
+    context.insert(
+        "restore",
+        &page
+            .editing
+            .filter(|id| state.gather().standing(id) == Some(Standing::Changed)),
+    );
     context.insert("label", &page.values.label);
     insert_builder_words(&mut context);
     context.insert(
@@ -775,15 +809,10 @@ fn read_query(
     (definition, display, errors)
 }
 
-/// A feed path of `display` that another gather's feed already declares, or
-/// whose derived Atom path another gather's already derives: refused here,
-/// naming that gather, rather than skipped by the router at the next start.
-///
-/// Compared by audience, as the live routes serve them: in `host` mode a
-/// site's own gather only with the shared gathers and that site's own, a
-/// shared gather with every gather. The owner is the one the save will store
-/// ([`GatherService::owner_on_save`]). A site is named from the domain
-/// directory in memory, so a refusal reads nothing more from the database.
+/// A feed path of `display` that the feed of another gather this site serves
+/// already declares, or whose derived Atom path another's already derives:
+/// refused here, naming that gather, rather than skipped by the router at the next
+/// start. Another site's gathers are never compared with, and so never named.
 fn feed_path_errors(
     state: &AppState,
     query_id: &str,
@@ -794,29 +823,15 @@ fn feed_path_errors(
     if display.feed.is_none() {
         return Vec::new();
     }
-    let gather = state.gather();
-    let audiences = gather.audiences();
-    let refusals = GatherService::feed_path_refusals(
+    let audiences = state.gather().audiences();
+    GatherService::feed_path_refusals(
         query_id,
         display,
-        gather.owner_on_save(query_id),
-        &audiences,
-        super::live::is_host_mode(state),
-    );
-    let domains = state.tenant_domains();
-    let site_name = |site: uuid::Uuid| {
-        domains
-            .address_of(site)
-            .and_then(|host| domains.lookup(&host))
-            .map_or_else(
-                || site.to_string(),
-                |tenant| tenant.machine_name.to_string(),
-            )
-    };
-    refusals
-        .iter()
-        .map(|refusal| ValidationError::form(refusal.message(&site_name)))
-        .collect()
+        audiences.of(crate::tenant_scope::write_tenant()),
+    )
+    .into_iter()
+    .map(ValidationError::form)
+    .collect()
 }
 
 // =============================================================================
@@ -840,7 +855,7 @@ async fn list_queries(
     session: Session,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let user = match require_gather_admin(&state, &session, None).await {
+    let user = match require_gather_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -901,6 +916,15 @@ async fn list_queries(
     forms.insert_into(&mut context);
     context.insert("list", &list);
     context.insert("queries", &queries);
+    let of_standing = |standing: Standing| -> Vec<&str> {
+        queries
+            .iter()
+            .map(|query| query.query_id.as_str())
+            .filter(|id| state.gather().standing(id) == Some(standing))
+            .collect()
+    };
+    context.insert("changed", &of_standing(Standing::Changed));
+    context.insert("own", &of_standing(Standing::Own));
     context.insert("clone_form", &clone_form);
     context.insert("clone_form_id", CLONE_FORM_ID);
     context.insert("path", BASE);
@@ -919,7 +943,7 @@ async fn list_queries(
 ///
 /// GET /admin/gather/create
 async fn create_form(State(state): State<AppState>, session: Session) -> Response {
-    let user = match require_gather_admin(&state, &session, None).await {
+    let user = match require_gather_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -931,6 +955,7 @@ async fn create_form(State(state): State<AppState>, session: Session) -> Respons
         description: String::new(),
         definition_json: serde_json::to_string(&definition).unwrap_or_default(),
         display_json: serde_json::to_string(&QueryDisplay::default()).unwrap_or_default(),
+        template: true,
     };
     let page = EditorPage {
         editing: None,
@@ -951,7 +976,7 @@ async fn create_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_gather_admin(&state, &session, None).await {
+    let user = match require_gather_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -969,7 +994,8 @@ async fn create_submit(
     if values.label.is_empty() {
         errors.push(ValidationError::field("label", "Label is required."));
     }
-    if state.gather().get_query(&values.query_id).is_some() {
+    // One the site has and does not show (its plugin is off here) is taken too.
+    if state.gather().standing(&values.query_id).is_some() {
         errors.push(ValidationError::field(
             "query_id",
             format!(
@@ -1023,7 +1049,8 @@ async fn create_submit(
         changed: now,
     };
 
-    match state.gather().register_query(query).await {
+    let template = offers_copies(&state).then_some(values.template);
+    match state.gather().register_query_as(query, template).await {
         Ok(()) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(query_id = %values.query_id, "gather query created");
@@ -1047,7 +1074,7 @@ async fn edit_form(
     session: Session,
     Path(id): Path<String>,
 ) -> Response {
-    let user = match require_gather_admin(&state, &session, Some(&id)).await {
+    let user = match require_gather_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1070,6 +1097,7 @@ async fn edit_form(
         description: query.description.clone().unwrap_or_default(),
         definition_json: serde_json::to_string(&query.definition).unwrap_or_default(),
         display_json: serde_json::to_string(&query.display).unwrap_or_default(),
+        template: state.gather().is_template(&id),
     };
     let page = EditorPage {
         editing: Some(&id),
@@ -1091,7 +1119,7 @@ async fn save_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_gather_admin(&state, &session, Some(&id)).await {
+    let user = match require_gather_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1154,7 +1182,8 @@ async fn save_submit(
         changed: now,
     };
 
-    match state.gather().register_query(query).await {
+    let template = offers_copies(&state).then_some(values.template);
+    match state.gather().register_query_as(query, template).await {
         Ok(()) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(query_id = %id, "gather query updated");
@@ -1225,7 +1254,7 @@ async fn clone_query(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_gather_admin(&state, &session, Some(&id)).await {
+    let user = match require_gather_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1264,6 +1293,15 @@ async fn clone_query(
     }
 }
 
+/// The gather `id` when this site made it. A shipped one is not its to delete,
+/// and a changed one is put back.
+fn deletable(state: &AppState, id: &str) -> Option<GatherQuery> {
+    let gathers = state.gather();
+    gathers
+        .get_query(id)
+        .filter(|_| gathers.standing(id) == Some(Standing::Own))
+}
+
 /// The delete confirmation form for the query `id`.
 fn delete_form_for(id: &str) -> crate::form::Form {
     crate::form::Form::new(DELETE_FORM_ID)
@@ -1284,11 +1322,11 @@ async fn delete_form(
     session: Session,
     Path(id): Path<String>,
 ) -> Response {
-    let user = match require_gather_admin(&state, &session, Some(&id)).await {
+    let user = match require_gather_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    let Some(query) = state.gather().get_query(&id) else {
+    let Some(query) = deletable(&state, &id) else {
         return render_not_found();
     };
     let form_html =
@@ -1314,7 +1352,7 @@ async fn delete_query(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_gather_admin(&state, &session, Some(&id)).await {
+    let user = match require_gather_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1326,6 +1364,9 @@ async fn delete_query(
             Err(Err(response)) => return response,
         };
 
+    if deletable(&state, &id).is_none() {
+        return render_not_found();
+    }
     match state.gather().delete_query(&id).await {
         Ok(true) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
@@ -1338,6 +1379,129 @@ async fn delete_query(
             render_server_error("Failed to delete gather query.")
         }
     }
+}
+
+/// The address of the page that puts the gather `id` back.
+fn restore_path(id: &str) -> String {
+    format!("{BASE}/{id}/restore")
+}
+
+/// Ask before putting a changed gather back as shipped.
+///
+/// GET /admin/gather/{id}/restore
+async fn restore_form(
+    State(state): State<AppState>,
+    session: Session,
+    Path(id): Path<String>,
+) -> Response {
+    let user = match require_gather_admin(&state, &session).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let gathers = state.gather();
+    let Some((own, shipped)) = gathers
+        .get_query(&id)
+        .and_then(|_| gathers.copy_and_shipped(&id))
+    else {
+        return render_not_found();
+    };
+    let taken = gathers.address_taken(crate::tenant_scope::write_tenant(), &shipped);
+    let path = restore_path(&id);
+    let form = crate::form::Form::new(RESTORE_FORM_ID)
+        .action(path.clone())
+        .element(
+            "op",
+            FormElement::submit("Put back as shipped")
+                .attribute("class", "button--danger")
+                .weight(10),
+        );
+    let form_html = match admin_form::render(&state, &session, &user, form, &[]).await {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    let addresses = |query: &GatherQuery| -> Vec<String> {
+        query
+            .display
+            .routes
+            .iter()
+            .map(|route| route.path.clone())
+            .chain(query.display.canonical_url.clone())
+            .chain(super::feed::served_paths(query))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    let before = addresses(&own);
+    let after = addresses(&shipped);
+    let gone: Vec<&String> = before.iter().filter(|a| !after.contains(a)).collect();
+    let viewer = super::helpers::user_context_for(&state, &user).await;
+    let mut context = tera::Context::new();
+    context.insert("query_id", &id);
+    context.insert("label", &own.label);
+    context.insert("shipped_label", &shipped.label);
+    context.insert("addresses", &after);
+    context.insert("addresses_gone", &gone);
+    if let Some(taken) = &taken {
+        context.insert("taken_path", &taken.path);
+        context.insert("taken_by", &taken.other);
+    }
+    context.insert("form", &form_html);
+    context.insert("path", &path);
+    render_admin_template(&state, &viewer, "admin/gather-restore.html", context).await
+}
+
+/// Put a changed gather back as shipped, through the tool
+/// [`GATHER_RESTORE`].
+///
+/// POST /admin/gather/{id}/restore
+async fn restore_submit(
+    State(state): State<AppState>,
+    session: Session,
+    Path(id): Path<String>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let user = match require_gather_admin(&state, &session).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let form_state = match admin_form::check(
+        &state,
+        &session,
+        &user,
+        &posted,
+        RESTORE_FORM_ID,
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
+        Err(Err(response)) => return response,
+    };
+    if let Err(error) = super::web_tool::run(
+        &state,
+        user.id,
+        GATHER_RESTORE,
+        serde_json::json!({ "query_id": id }),
+    )
+    .await
+    {
+        return match error {
+            crate::tools::ToolError::Internal => {
+                super::web_tool::failure(&error, "The gather could not be put back.")
+            }
+            error => super::web_tool::refusal(&error, "You cannot put this gather back."),
+        };
+    }
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
+    super::flash::set(
+        &session,
+        super::flash::Level::Status,
+        "The gather is as shipped again.",
+    )
+    .await;
+    Redirect::to(&format!("{BASE}/{id}/edit")).into_response()
 }
 
 /// Validate a query ID format.
@@ -1384,6 +1548,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/admin/gather/{id}/delete",
             get(delete_form).post(delete_query.erased()),
+        )
+        .route(
+            "/admin/gather/{id}/restore",
+            get(restore_form).post(restore_submit.erased()),
         )
         .layer(axum::middleware::from_fn(super::admin_confirm::ask_first))
 }

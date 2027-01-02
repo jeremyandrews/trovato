@@ -28,9 +28,11 @@ on:
       - '!**/*.md'
       - '!deploy/aws/sites/**'
       - 'KNOWN-ISSUES.md'
+      - 'README.md'
       - 'UPGRADING.md'
       - 'upgrading.d/*.md'
       - 'docs/admin/inventory.md'
+      - 'docs/design/Design-Plugin-System.md'
       - 'docs/design/tools-coverage.md'
       - 'docs/plugin-capabilities.md'
       - 'AGENTS.md'
@@ -44,9 +46,11 @@ on:
       - '!**/*.md'
       - '!deploy/aws/sites/**'
       - 'KNOWN-ISSUES.md'
+      - 'README.md'
       - 'UPGRADING.md'
       - 'upgrading.d/*.md'
       - 'docs/admin/inventory.md'
+      - 'docs/design/Design-Plugin-System.md'
       - 'docs/design/tools-coverage.md'
       - 'docs/plugin-capabilities.md'
       - 'AGENTS.md'
@@ -121,17 +125,20 @@ jobs:
   # What this run needs of Coverage and the Theme accessibility checks, the two
   # costliest groups of jobs (111 and 143 of a full run's 552 job minutes, run
   # 52307350749), of the Test shards' second pass (another 55), whether the
-  # Cluster job needs the release image built, and the modes of the Admin
-  # accessibility checks (B575ce). The one place that decides: the rule, its
+  # Cluster job needs the release image built, and whether the Admin
+  # accessibility checks run (B575cd) and in which modes (B575ce), and whether
+  # the Pagefind Harness runs (B575cf). The one place that decides: the rule, its
   # reasons and its tests are crates/ci-tools/src/changed_jobs.rs, and
   # docs/testing-ci.md, "What a pull request may skip", has the evidence. A list
-  # of files that cannot be read or is cut short runs everything. Coverage and
-  # the release image are skipped only on `false`, and the theme checks leave a
-  # theme out only on `none` or a list of themes, from a job that succeeded, so if this one fails, or is skipped, as on every event but a pull
-  # request, nothing is skipped for it: the administration too is then checked
-  # in every mode. `second_pass` is here for the job summary: a Test shard works
+  # of files that cannot be read or is cut short runs everything. Coverage,
+  # the release image and the harness are skipped only on `false`, and the theme
+  # checks leave a theme out only on `none` or a list of themes, and the admin
+  # checks a mode on `none` or a list of modes, from a job that succeeded, so if this one fails,
+  # or is skipped, as on every event but a pull request, nothing is skipped for
+  # it. `second_pass` is here for the job summary: a Test shard works
   # the same answer out for itself, so that no shard waits for this job to find
-  # a runner (scripts/ci-test-passes.sh).
+  # a runner (scripts/ci-test-passes.sh). The summary also says that the job
+  # Build, which reads no answer, is left to `main`.
   changes:
     name: Which checks this change needs
     if: github.event_name == 'pull_request'
@@ -146,6 +153,7 @@ jobs:
       release_image: ${{ steps.decide.outputs.release_image }}
       second_pass: ${{ steps.decide.outputs.second_pass }}
       admin_modes: ${{ steps.decide.outputs.admin_modes }}
+      harness: ${{ steps.decide.outputs.harness }}
     steps:
       # A pull request's checkout is its merge commit; the base is its first
       # parent, one commit deeper.
@@ -449,11 +457,17 @@ jobs:
                    && github.actor == 'jeremyandrews'
                    && inputs.build_tests_runner == 'ks-amd64')))
           && 'ks-amd64' || 'ubuntu-latest' }}
-    # BUDGET: expected time plus half, to catch a hang. Expected 8 minutes on
-    # GitHub's runners with a warm cache, and a cold one adds about six: 14 plus
-    # half is 21. On the self hosted runner 11 to 14 while it shares its machine
-    # with another run's job, which plus half is 21 too (B575cc).
-    timeout-minutes: 21
+    # Catches a hang only, so it holds the slowest job seen, not the usual one.
+    # The job takes about 8 minutes on GitHub's runners with a warm cache, 14
+    # with a cold one, and 11 to 14 on the self hosted runner while it shares
+    # its machine. The slowest claim of a cache slot took 14 minutes (run
+    # 53204063944) and the slowest cold job about 24 (B686): 38 together, and
+    # 60 leaves room. The 21 it was until B691 cancelled builds that were only
+    # slow, and every job that needs their output failed with them. A slow
+    # build or claim warns instead (the two WARN_OVER_SECONDS below). Every
+    # wait for this job is longer than this limit: raise one and raise the
+    # others, which scripts/ci-scripts-test.sh checks.
+    timeout-minutes: 60
     env:
       # The same as the shards had when they built, so the build, and the
       # cache key rust-cache hashes from the CARGO_ and RUST variables, are
@@ -475,6 +489,12 @@ jobs:
       # printed first, so a failure to claim still shows them.
       - name: Claim a cache slot (self hosted)
         if: runner.environment == 'self-hosted'
+        env:
+          # Over this (5 minutes; a claim takes under half a minute when a slot
+          # is free) the step warns and never fails: the wait for a slot is time
+          # the job spends building nothing (B691). Measured here because the
+          # claim script is the runner image's.
+          WARN_OVER_SECONDS: 300
         run: |
           echo "/cache: $(stat -c '%U:%G %a' /cache)"
           echo "cores: $(nproc)"
@@ -482,7 +502,13 @@ jobs:
             echo "::error::/cache is not writable by $(id -un) ($(id -u):$(id -g))"
             exit 1
           fi
+          start=$(date +%s)
           /opt/pozza/claim-slot.sh
+          took=$(($(date +%s) - start))
+          echo "the claim took $took s"
+          if [ "$took" -gt "$WARN_OVER_SECONDS" ]; then
+            echo "::warning title=The claim of a build slot is slow::it took $took s, over the $WARN_OVER_SECONDS s it should stay under. docs/testing-ci.md, \"Build tests on the self hosted runner\", says what the claim does."
+          fi
 
       # Self hosted only. The test binaries carry their build's paths
       # (CARGO_MANIFEST_DIR and CARGO_BIN_EXE_<name> are compiled in), and the
@@ -986,15 +1012,14 @@ jobs:
       packages: read
     # BUDGET: expected time plus half, to catch a hang, not to time a run,
     # in two parts since B219. The wait for Build tests' artifact has its
-    # own 40 minutes (its step below): Build tests' 21 minute cancel and
-    # 19 of queueing; it takes about eight and was queued up to eight more
-    # behind other runs' jobs (runs 48730882859, 48754170191). The 30
+    # own 79 minutes (its step below): Build tests' 60 minute cancel and
+    # 19 of queueing behind other runs' jobs (up to 18.5 minutes seen). The 30
     # after it are the cancel the shard budgets were always set against:
     # setup, download and unpacking (about three minutes) and the
     # two integration passes (`shard_wall` in .config/ci-budgets.txt keeps
     # them inside it). Before B219 each shard built its own binaries and
     # took 17 to 27 minutes under a 30 minute cancel.
-    timeout-minutes: 70
+    timeout-minutes: 109
     outputs:
       # The shard count, for the Test time budgets job.
       count: ${{ steps.count.outputs.count }}
@@ -1065,6 +1090,7 @@ jobs:
       - name: Make the database role
         env:
           SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_test
+          CI_DATABASE_TUNING: 1
         run: ./scripts/ci-database-role.sh
       # Before any step migrates a database: a version two migrations share
       # fails here, naming both files, not as sqlx's primary key error in
@@ -1134,23 +1160,25 @@ jobs:
       # Polls this run's artifacts for Build tests' (in the background of
       # every shard's setup above, Build tests has been building), and stops
       # with Build tests' own conclusion if it ends without one. A poll every
-      # 20 s and the job list every third: about 30 calls a shard for a
-      # build of eight minutes, and at most 160 over the step's whole 40, so
-      # several runs at once stay inside the token's 1,000 calls an hour.
+      # 20 s, every 60 s after the first 20 minutes, and the job list every
+      # third: about 30 calls a shard for a build of eight minutes, and at
+      # most 160 over the step's whole 79, which is what it was over 40 before
+      # the polls slowed down (B691). The token has 1,000 calls an hour for
+      # every shard of every run.
       # A listing whose count and list disagree (for a second or so as Build
       # tests' upload finishes) and a failed API call are asked again on the
       # next poll, never read as expired (B575y).
       #
-      # The step's 40 minutes are Build tests' own 21 minute cancel and 19
-      # of queueing behind other runs' jobs (it waited up to eight in B219's
-      # runs). Once Build tests has started, its cancel ends the wait first.
+      # The step's 79 minutes are Build tests' own 60 minute cancel and 19
+      # of queueing behind other runs' jobs (up to 18.5 seen). Once Build
+      # tests has started within those 19, its cancel ends the wait first.
       #
       # The artifact is kept a day (Build tests' upload). Re-running a failed
       # shard within the day reuses it; after that it is removed from the
       # list, and at this step's timeout the shard says to re-run all jobs,
       # which builds it again.
       - name: Wait for Build tests
-        timeout-minutes: 40
+        timeout-minutes: 79
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/ci-wait-prebuilt.sh "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
@@ -1598,6 +1626,7 @@ jobs:
       - name: Make the database role
         env:
           SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_test
+          CI_DATABASE_TUNING: 1
         run: ./scripts/ci-database-role.sh
       # As in the Test job, for the same 50-odd linked binaries.
       - name: Free up runner disk space
@@ -1806,6 +1835,7 @@ jobs:
       - name: Make the database role
         env:
           SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_test
+          CI_DATABASE_TUNING: 1
         run: ./scripts/ci-database-role.sh
       # Before any step migrates a database: a version two migrations share
       # fails here, naming both files, not as sqlx's primary key error in
@@ -2048,8 +2078,16 @@ jobs:
       - name: Test and Coverage build the same plugins
         run: ./scripts/ci-check-plugin-build-parity.sh
 
+  # The kernel compiled for release, and the plugins: on every push to main and
+  # every dispatched run, never on a pull request (B575cf), where it took 13
+  # minutes to compile what the run compiles anyway. Build tests builds the same
+  # plugins by the same script there, and nothing reads what this job makes (a
+  # unit test of crates/ci-tools holds both). A pull request still compiles the
+  # kernel for release, in Cluster image, when it changes what that build reads
+  # specially or a Rust file that names `debug_assertions`. Any other error only
+  # a release build brings out can show first on main.
   build:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.event_name != 'pull_request'
     name: Build
     runs-on: ubuntu-latest
     steps:
@@ -2095,8 +2133,18 @@ jobs:
   # too rather than skipping. The CLI release, the crate pin and the runtime
   # files vendored in crates/search-index/assets move together; see
   # docs/design/incremental-search-index.md.
+  #
+  # On every push to main and every dispatched run, and on a pull request that
+  # changes search code or what this job runs on, or for which the Flake gate
+  # selects one of its tests, whose binary the gate takes from here (B575cf). The
+  # `changes` job decides (crates/ci-tools/src/changed_jobs.rs). The harness
+  # builds the kernel too, so another kernel change that breaks it can show first
+  # on main.
   pagefind-harness:
-    if: github.event_name != 'schedule'
+    needs: changes
+    # Skipped only on the answer `false` of a `changes` job that succeeded, as
+    # Coverage is.
+    if: ${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.harness != 'false') }}
     name: Pagefind Harness
     runs-on: ubuntu-latest
     env:
@@ -2233,9 +2281,11 @@ jobs:
   # The administration in a real browser: axe (WCAG 2.0, 2.1 and 2.2, A and
   # AA) on every GET page in docs/admin/inventory.md, in four modes (light,
   # dark, 320 px wide, and the right-to-left pseudo locale), plus keyboard
-  # checks and accessibility-tree snapshots. A pull request that changes no
-  # stylesheet and nothing these jobs run on checks every page in two of the
-  # modes, light and right to left, and leaves the others to `main` (B575ce;
+  # checks and accessibility-tree snapshots. A pull request skips them when
+  # every file it changes is on the list of paths proven unable to change the
+  # administration (B575cd). Any other that changes no stylesheet and nothing
+  # these jobs run on checks every page in two of the modes, light and right to
+  # left, and leaves the others to `main` (B575ce;
   # crates/ci-tools/src/changed_jobs.rs, docs/testing-ci.md). A fresh site is
   # generated for it (tests/admin-a11y/scripts/seed-site.sh);
   # docs/admin/accessibility.md says how to run the same locally. The checks run in parts, each with a
@@ -2248,12 +2298,14 @@ jobs:
   #
   # The modes have a job of their own, beside `a11y-kernel`, so that the kernel,
   # which the theme checks and the Cluster job wait for too, never waits for the
-  # `changes` job. It takes seconds and is done long before the kernel is.
+  # `changes` job. It takes seconds and is done long before the kernel is. When
+  # it is skipped, so are the parts, and `a11y-kernel` is built all the same.
   admin-a11y-modes:
     name: Admin accessibility modes
     needs: changes
-    # Whatever became of `changes`: without its answer, every mode.
-    if: ${{ !cancelled() }}
+    # Skipped only on the answer `none` of a `changes` job that succeeded:
+    # without its answer, every mode.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.admin_modes != 'none') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -2284,7 +2336,7 @@ jobs:
     needs: [admin-a11y-modes, a11y-kernel]
     # Said outright: the default also asks for the success of `changes`, which
     # admin-a11y-modes waits for, and which is skipped on every event but a pull
-    # request.
+    # request. Skipped with admin-a11y-modes, when the checks are not needed.
     if: ${{ !cancelled() && needs.admin-a11y-modes.result == 'success' && needs.a11y-kernel.result == 'success' }}
     runs-on: ubuntu-latest
     # The CI mirror's images are packages of this repository (B620).
@@ -2407,7 +2459,10 @@ jobs:
           retention-days: 7
 
   # The one result to look for, or to require: every part passed, and between
-  # them they ran each test of the modes this run was to check once. The modes
+  # them they ran each test of the modes this run was to check once; or the
+  # `changes` job succeeded and said `none`, and no part ran (B575cd), which the
+  # summary then says. A skip for any other reason fails, and so does a kernel
+  # that failed, in either case: the theme checks leave it to this job. The modes
   # are worked out here again from the `changes` job's answer, and the list of
   # tests is read here afresh, not from the parts; the summary names the modes to
   # check and those left to `main`, and says they were checked only when they were. It runs even when the run is cancelled,
@@ -2425,12 +2480,19 @@ jobs:
       - name: Every part passed
         if: ${{ always() }}
         env:
+          RULE: ${{ needs.changes.outputs.admin_modes }}
+          CHANGES: ${{ needs.changes.result }}
           RESULTS: ${{ needs.admin-a11y-modes.result }} ${{ needs.a11y-kernel.result }} ${{ needs.admin-a11y.result }}
         run: |
-          echo "modes, kernel, parts: $RESULTS"
+          echo "changes: $CHANGES; modes, kernel, parts: $RESULTS"
+          if [ "$CHANGES $RULE" = "success none" ]; then
+            [ "$RESULTS" = "skipped success skipped" ] || { echo "::error::the Admin accessibility checks were to be skipped, but their kernel did not pass or a part was not skipped"; exit 1; }
+            exit 0
+          fi
           [ "$RESULTS" = "success success success" ] || { echo "::error::an Admin accessibility part, its kernel or the job that names the modes did not pass"; exit 1; }
       - uses: actions/checkout@v5
         if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' }}
+      # On a skip too: it then says so, and the steps that count tests do not run.
       - name: The parts ran in the modes this run was to check
         id: modes
         if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' }}
@@ -2440,18 +2502,18 @@ jobs:
           CHECKED: ${{ needs.admin-a11y-modes.outputs.modes }}
         run: ./scripts/ci-admin-a11y-result.sh "$RULE" "$CHANGES" "$CHECKED"
       - uses: actions/setup-node@v5
-        if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' }}
+        if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' && steps.modes.outputs.skip != 'true' }}
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: tests/admin-a11y/package-lock.json
       - uses: actions/download-artifact@v4
-        if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' }}
+        if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' && steps.modes.outputs.skip != 'true' }}
         with:
           pattern: admin-a11y-report-*
           path: ${{ runner.temp }}/parts
       - name: The parts ran every test once
-        if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' }}
+        if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' && steps.modes.outputs.skip != 'true' }}
         working-directory: tests/admin-a11y
         env:
           MODES: ${{ steps.modes.outputs.modes }}
@@ -2460,7 +2522,8 @@ jobs:
           set -o pipefail
           npm ci
           node scripts/parts.mjs verify "$RUNNER_TEMP/parts" "$PARTS" | tee -a "$GITHUB_STEP_SUMMARY"
-      # Last, and only when every step before it passed.
+      # Last, and only when every step before it passed; on a skip, that nothing
+      # was checked, and why.
       - name: Say which modes were checked
         env:
           LINE: ${{ steps.modes.outputs.checked }}
@@ -2808,8 +2871,9 @@ jobs:
   #
   #   release   the release Dockerfile's, built by Cluster image below: on every
   #             push to main, every dispatched run, and a pull request that
-  #             changes something the image build reads specially, or whose
-  #             changed files could not be read.
+  #             changes something the image build reads specially or a Rust file
+  #             that names `debug_assertions`, or whose changed files could not
+  #             be read.
   #   prebuilt  on any other pull request, the Dockerfile's runtime stage around
   #             the kernel of Accessibility kernel (dev profile) and the plugins
   #             of Build tests (scripts/ci-cluster-image.sh).
@@ -2978,7 +3042,8 @@ jobs:
   # place CI compiles the kernel as it ships. A job of its own so that one
   # Cluster job tests either image without waiting on a runner it does not use.
   # Skipped only on a pull request whose changed files were read and hold
-  # nothing the image build reads specially: only on the answer `false` of a
+  # nothing the image build reads specially, and no Rust file that names
+  # `debug_assertions`: only on the answer `false` of a
   # `changes` job that succeeded.
   #
   # The kernel crate in release is most of it: 11 to 16 minutes, with the

@@ -9,11 +9,14 @@
 //! else in the database reaches it.
 
 mod common;
+#[path = "common/profiles.rs"]
+mod profiles;
 
 use std::path::Path;
 use std::sync::Arc;
 
 use common::{TestApp, defer_cleanup, run_test, shared_app};
+use profiles::{forget_heard, heard_naming};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use trovato_kernel::content::ItemService;
@@ -67,7 +70,8 @@ async fn ensure_log(pool: &PgPool) {
 }
 
 /// Take what the fixture recorded of items of `item_type`: `(tap, payload)`,
-/// in the order the taps fired.
+/// in the order the taps fired. For a type of the test's own: every profile is of
+/// one type, so those are asked for by [`heard_naming`].
 async fn heard(pool: &PgPool, item_type: &str) -> Vec<(String, Value)> {
     heard_as_sent(pool, item_type)
         .await
@@ -306,7 +310,24 @@ fn a_plugin_that_names_no_kind_hears_of_content_alone() {
         common::ensure_translation_table(app);
         let items = content_plugin(app);
 
-        for kind in ["media", "tag", "form", "profile"] {
+        // A profile is made and deleted with its account; a save of it is an
+        // account's change (`profile_items_test.rs`) and no item tap.
+        let (account, profile) = person(app).await;
+        // The presave tap is given no id, so the title says whose save it is.
+        let title = format!("k5bt {}", Uuid::now_v7());
+        let change = json!({ "title": title, "fields": { "notify_push": true } });
+        let change = serde_json::from_value(change).unwrap();
+        let marks = [account.to_string(), profile.to_string(), title];
+        forget_heard(&app.db, &marks);
+        items
+            .update(profile, change, &admin())
+            .await
+            .expect("save the profile")
+            .expect("it is there");
+        let of_profiles = heard_naming(&app.db, &marks).await;
+        assert_eq!(taps(&of_profiles), ["user_update"]);
+
+        for kind in ["media", "tag", "form"] {
             let item_type = type_of(app, kind).await;
             if kind == "media" {
                 live_a_life(&items, &item_type).await;
@@ -346,6 +367,38 @@ fn a_plugin_that_names_no_kind_hears_of_content_alone() {
     });
 }
 
+/// An account of the test's own with its profile, removed when the test ends:
+/// `(account, profile)`.
+async fn person(app: &TestApp) -> (Uuid, Uuid) {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO users (id, name, pass, mail, status) \
+         VALUES ($1, 'k5bt_' || $1, '', $1 || '@example.invalid', 1)",
+    )
+    .bind(id)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let pool = app.db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+    });
+    sqlx::query("SELECT create_profiles(ARRAY[$1])")
+        .bind(id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let profile = sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1 AND kind = 4")
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    (id, profile)
+}
+
 /// Create and delete one tag of `item_type`, a type of kind tag, in a category
 /// of the test's own whose tags are of that type: a tag item is made in its
 /// category, never by a generic create.
@@ -380,6 +433,7 @@ async fn make_and_drop_tag(app: &TestApp, items: &ItemService, item_type: &str) 
                 weight: None,
                 parent_ids: Vec::new(),
                 owner_key: None,
+                fields: Default::default(),
             },
             &admin(),
         )
@@ -484,6 +538,16 @@ fn naming_a_kind_asks_the_plugin_for_no_access_answer() {
         let items = service_from(app, &copy_naming(&["media", "tag", "form", "profile"]));
         let viewer = UserContext::authenticated(Uuid::now_v7(), vec!["access content".into()]);
         for kind in ["content", "media", "tag", "form", "profile"] {
+            if kind == "profile" {
+                let (account, id) = person(app).await;
+                let marks = [account.to_string(), id.to_string()];
+                forget_heard(&app.db, &marks);
+                let item = items.load(id).await.unwrap().unwrap();
+                assert!(!items.check_access(&item, "view", &viewer).await.unwrap());
+                let asked = heard_naming(&app.db, &marks).await;
+                assert!(asked.is_empty(), "{:?}", taps(&asked));
+                continue;
+            }
             let item_type = type_of(app, kind).await;
             let id = Uuid::now_v7();
             sqlx::query(
@@ -664,6 +728,101 @@ fn a_command_loads_no_plugin_that_names_an_unknown_kind() {
             let kinds =
                 trovato_kernel::content::field_kinds::load_for_cli(&app.db, &[dir], &enabled).await;
             assert_eq!(!kinds.is_empty(), declared, "{kind}");
+        }
+    });
+}
+
+/// A plugin that asked for menu links is told of one as it is, but for the keys
+/// only the kernel reads (`_path`, `_plugin`, `_under`): how a link was written and
+/// whose it is are in no payload, of any tap, and a plugin that writes the link
+/// back as it was told of it loses none of them.
+#[test]
+fn no_payload_has_the_kernels_own_keys_of_a_menu_link() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_log(&app.db).await;
+        let items = service_from(app, &copy_naming(&["menu_link"]));
+        // Every site's links are of one type, so what is heard is asked for by this link:
+        // its id, and its title for the presave, which is given no id.
+        let title = format!("Told {}", suffix());
+        let again = format!("Told again {}", suffix());
+        let path = format!("/told-{}", suffix());
+        let link = items
+            .create_menu_link(
+                trovato_kernel::content::menu_link_kind::NewMenuLink::new(
+                    "main",
+                    &title,
+                    json!({ "uri": path }),
+                ),
+                &admin(),
+            )
+            .await
+            .expect("a menu link");
+        let id = link.id;
+        let marks = [id.to_string(), title.clone(), again.clone()];
+        forget_heard(&app.db, &marks);
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(id)
+                .execute(&db)
+                .await;
+        });
+        sqlx::query(
+            "UPDATE item SET fields = fields || jsonb_build_object('_path', $2::text, \
+             '_plugin', 'trovato_blog', '_under', $1::text) WHERE id = $1",
+        )
+        .bind(id)
+        .bind(&path)
+        .execute(&app.db)
+        .await
+        .expect("give it the kernel's keys");
+        items.invalidate(id);
+
+        let change = |title: &str| UpdateItem {
+            title: Some(title.to_string()),
+            ..serde_json::from_value(json!({})).unwrap()
+        };
+        items
+            .update(id, change(&again), &admin())
+            .await
+            .expect("change it")
+            .expect("the link");
+        // What a listing, a tool and a plugin's `get-item` read.
+        let stored = Item::find_by_id(&app.db, id)
+            .await
+            .unwrap()
+            .expect("the link");
+        let shown = items
+            .filter_page_for_view(vec![stored], &admin(), "view", 1)
+            .await;
+        assert_eq!(shown.len(), 1);
+        let seen = serde_json::to_string(&shown).unwrap();
+        let stored: Value = sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
+            .bind(id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        for key in ["_path", "_plugin", "_under"] {
+            assert!(stored.get(key).is_some(), "{key} is still stored: {stored}");
+            assert!(
+                !seen.contains(&format!("\"{key}\"")),
+                "{key} is shown: {seen}"
+            );
+        }
+        assert!(items.delete(id, &admin()).await.expect("delete it"));
+
+        let heard = heard_naming(&app.db, &marks).await;
+        let taps: Vec<&str> = heard.iter().map(|(tap, _)| tap.as_str()).collect();
+        assert_eq!(taps, ["presave", "insert", "presave", "update", "delete"]);
+        for (tap, payload) in &heard {
+            let payload = payload.to_string();
+            for key in ["_path", "_plugin", "_under"] {
+                assert!(
+                    !payload.contains(&format!("\"{key}\"")),
+                    "{tap} was sent {key}: {payload}"
+                );
+            }
         }
     });
 }

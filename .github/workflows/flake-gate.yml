@@ -147,7 +147,7 @@ jobs:
     name: Flake gate
     runs-on: ubuntu-latest
     # Catches a hang only. The wait for the CI run's Build tests has its own
-    # 50 minutes (the Test job's 40, and 10 for the run to appear); the gate
+    # 89 minutes (the Test job's 79, and 10 for the run to appear); the gate
     # takes about a minute for a pull request with a few new tests (B575n: 62
     # s for five), and on a pull request no longer than the slowest Test
     # shard (THE TIME BUDGET). The daily run plans at most four hours of
@@ -202,6 +202,7 @@ jobs:
       - name: Make the database role
         env:
           SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_test
+          CI_DATABASE_TUNING: 1
         run: ./scripts/ci-database-role.sh
 
       # Every step needs the toolchain: the lint, the selection and the gate are
@@ -293,7 +294,9 @@ jobs:
         id: wait
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         continue-on-error: ${{ steps.select.outputs.select == 'daily' }}
-        timeout-minutes: 50
+        # The Test job's 79 and 10 for the CI run to appear, so longer than Build
+        # tests' own 60 minute cancel (scripts/ci-scripts-test.sh checks it).
+        timeout-minutes: 89
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -368,6 +371,9 @@ jobs:
       # its limit; a step limit would count the time that job spent queued
       # for a runner (a backed-up queue held the Cluster job 28 minutes) and
       # turn a slow run into a rebuild. The job's 360 minutes catch a hang.
+      # Pagefind Harness is skipped on most pull requests, and runs on each this
+      # gate selects one of its tests for: the `changes` job of ci.yml asks the
+      # same selection (crates/ci-tools/src/changed_jobs.rs).
       #
       # A cancelled CI run is different: the gate ends (the next step) rather
       # than hold its runner.

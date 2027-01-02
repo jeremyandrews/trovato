@@ -820,3 +820,189 @@ fn the_tool_filter_offers_and_finds_a_plugin_tool() {
         );
     });
 }
+
+fn page_of(path: &str) -> Request<Body> {
+    Request::builder().uri(path).body(Body::empty()).unwrap()
+}
+
+/// What a person asked to write in their own profile is shown to them and to who
+/// administers accounts, not to everyone who may apply proposals: not in the
+/// list, its count or its filter, nor by address.
+#[test]
+fn a_proposal_about_a_profile_is_for_the_person_and_account_administrators() {
+    run_test(async {
+        let app = shared_app().await;
+        let (person, _) = common::user_holding(app, "prop_profile", &["access content"]).await;
+        let (_, reviewer) = common::user_holding(
+            app,
+            "prop_reviewer",
+            &[
+                "access content",
+                "access administration pages",
+                "apply proposals",
+            ],
+        )
+        .await;
+        let a = actors(app).await;
+        cleanup_for(app, person);
+        let mut conn = app.db.acquire().await.unwrap();
+        trovato_kernel::content::profile_kind::create_in(&mut conn, &[person])
+            .await
+            .unwrap();
+        drop(conn);
+        let profile: Uuid =
+            sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1 AND kind = 4")
+                .bind(person)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        let secret = format!("words{}", Uuid::now_v7().simple());
+        // The id as a caller may write it.
+        for id in [profile.to_string(), profile.to_string().to_uppercase()] {
+            let asked = json!({"id": id, "language": "it", "title": secret, "fields": {}});
+            mcp_proposal(app, person, "item_translation_save", asked).await;
+        }
+        // One cannot be made, so asking for one is no proposal.
+        let asked = json!({"content_type": "profile", "title": secret, "fields": {}});
+        let principal = token_principal(app, a.admin).await;
+        invoke(
+            &app.state,
+            &principal,
+            Channel::Mcp,
+            "item_create",
+            asked,
+            Mode::Execute,
+        )
+        .await
+        .expect_err("a profile is made with its account");
+        // Another person's that both may see, and one of an administrator.
+        let post = make_item(app, a.admin, "Reviewed").await;
+        mcp_proposal(app, a.admin, "item_publish", json!({"id": post})).await;
+        // A translation of anything but a profile has a title, or asking is no proposal.
+        let untitled = json!({"id": post, "language": "it", "fields": {}});
+        let admin = token_principal(app, a.admin).await;
+        let refused = invoke(
+            &app.state,
+            &admin,
+            Channel::Mcp,
+            "item_translation_save",
+            untitled,
+            Mode::Execute,
+        )
+        .await
+        .expect_err("a translation without a title");
+        assert!(format!("{refused:?}").contains("/title"), "{refused:?}");
+        let asked = json!({"id": profile, "language": "it", "title": secret, "fields": {}});
+        let theirs = mcp_proposal(app, a.admin, "item_translation_save", asked).await;
+        let made: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM tool_proposal WHERE user_id = $1 ORDER BY id")
+                .bind(person)
+                .fetch_all(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(made.len(), 2);
+        let requester: String = sqlx::query_scalar("SELECT name FROM users WHERE id = $1")
+            .bind(person)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let list = format!("/admin/proposals?requester={requester}");
+        for (cookies, sees) in [(&reviewer, false), (&a.admin_cookies, true)] {
+            let page = body_text(app.request_with_cookies(page_of(&list), cookies).await).await;
+            assert_eq!(page.contains(&secret), sees, "the list: {sees}");
+            for id in &made {
+                let request = page_of(&format!("/admin/proposals/{id}"));
+                let one = app.request_with_cookies(request, cookies).await;
+                assert_eq!(one.status() == StatusCode::OK, sees, "{id}");
+                assert_eq!(body_text(one).await.contains(&secret), sees, "{id}");
+            }
+        }
+
+        let viewer = |id, rights: &[&str]| {
+            let rights = rights.iter().map(|r| r.to_string()).collect();
+            trovato_kernel::tap::UserContext::authenticated(id, rights)
+        };
+        let filter = proposals::Filter {
+            requester: Some(requester),
+            ..Default::default()
+        };
+        let reviews = viewer(Uuid::now_v7(), &["apply proposals"]);
+        let administers = viewer(Uuid::now_v7(), &["apply proposals", "administer users"]);
+        let own = viewer(person, &[]);
+        for (who, counted) in [(&reviews, 0), (&administers, 2), (&own, 2)] {
+            let (rows, total) = proposals::list(&app.db, who, &filter, 10, 0).await.unwrap();
+            assert_eq!((rows.len(), total), (counted, counted as i64));
+        }
+        let names = proposals::tool_names(&app.db, &own).await.unwrap();
+        assert_eq!(names, ["item_translation_save"]);
+
+        // The person applies their own. With the profile, what others asked of it goes.
+        proposals::apply(&app.state, person, made[0], false)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(profile)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let theirs: Uuid = theirs.parse().unwrap();
+        assert!(proposals::find(&app.db, theirs).await.unwrap().is_none());
+        let kept: Vec<String> =
+            sqlx::query_scalar("SELECT input::text FROM tool_invocation WHERE user_id = ANY($1)")
+                .bind([person, a.admin])
+                .fetch_all(&app.db)
+                .await
+                .unwrap();
+        assert!(kept.len() >= 4, "{kept:?}");
+        assert!(kept.iter().all(|row| !row.contains(&secret)), "{kept:?}");
+    });
+}
+
+/// Two people who each asked for a change of the other's profile, and decided the
+/// other's proposals, leave at once: each deletion takes the proposals in one order,
+/// so neither waits for the other for ever.
+#[test]
+fn accounts_with_proposals_about_each_other_are_deleted_at_once() {
+    run_test(async {
+        let app = shared_app().await;
+        for round in 0..12 {
+            let mut people = Vec::new();
+            for _ in 0..2 {
+                let (person, _) = common::user_holding(app, "prop_leaves", &[]).await;
+                cleanup_for(app, person);
+                // One made by the build before profiles has none.
+                if round % 2 == 0 {
+                    let mut conn = app.db.acquire().await.unwrap();
+                    trovato_kernel::content::profile_kind::create_in(&mut conn, &[person])
+                        .await
+                        .unwrap();
+                }
+                people.push(person);
+            }
+            for n in 0..40 {
+                let (by, of) = (people[n % 2], people[(n / 2 + 1) % 2]);
+                sqlx::query(
+                    "INSERT INTO tool_proposal (id, tool, input, user_id, credential_kind, \
+                         channel, summary, effect, created, expires, decided_by) \
+                     SELECT gen_random_uuid(), 'item_update', jsonb_build_object('id', \
+                         (SELECT id FROM item WHERE author_id = $2 AND kind = 4)), $1, \
+                         'session', 'api', 'x', 'write', 1, 9999999999, $2",
+                )
+                .bind(by)
+                .bind(of)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            }
+            let leave = |id: Uuid| async move {
+                let mut tx = app.db.begin().await.unwrap();
+                trovato_kernel::models::User::delete_in(&mut tx, id).await?;
+                tx.commit().await?;
+                anyhow::Ok(())
+            };
+            let (one, two) = tokio::join!(leave(people[0]), leave(people[1]));
+            one.expect("the first leaves");
+            two.expect("the second leaves");
+        }
+    });
+}

@@ -17,8 +17,21 @@ is the same list in the site's theme, for editors who work there.
   text", and an icon for anything else. **Table** shows the name, type, author,
   status and when it was last changed. The choice is remembered for you, in
   both places.
-- Sort by newest, oldest, name (A to Z or Z to A) or recently changed, and
-  choose one type with **Type**.
+- Sort by newest, oldest, name (A to Z or Z to A) or recently changed.
+- Narrow the list with **Words** (in the name, alternative text, caption or
+  file name), **Type**, **Status**, **Language** (on a site of more than one),
+  **Author** (once the list is filtered by a name, the field offers the names
+  that start with it, and in the table the authors the page shows),
+  **Mine** and **Missing alt text** (images with no alternative text that are
+  not marked decorative, published or not; only those whose alternative text
+  you may read). The filters combine, and stay on the sorts and the pager:
+  **Mine** with someone else's name in **Author** lists nothing.
+- **Type** alone, and **Mine** or **Author** sorted by age without a type,
+  read an index. Any other filter searches at most 5,000 media items a page:
+  when it finds fewer than a page among them it shows those with **Continue
+  searching**, which goes on from where it stopped. A page that finds none
+  says so and keeps its links to the pages before and after it. Matches are
+  not ranked or counted.
 - A page holds 50, with "Next page" and "Previous page" and no page numbers.
   An older link to a numbered page opens the first one.
 - The name opens the edit form, for someone who may edit that media item.
@@ -43,7 +56,7 @@ nowhere else. A published image needs the text or the decorative mark.
 
 A **Media** field on an item type holds media items: the photos of a post, the
 programme of an event. Add one under **Structure**, the type, **Fields**, on
-any type. File is no longer offered for a new field; the File fields a site has
+any type. File is not offered for a new field; the File fields a site has
 keep working.
 
 The field's own page has two settings:
@@ -54,9 +67,26 @@ The field's own page has two settings:
 
 **Number of values** says how many media items it holds.
 
-On an item's form the field is a list to choose from: what the item holds
-already comes first and stays chosen, then the newest 50 media items of those
-types that you may use. A media item older than those is not offered yet.
+On an item's form the field lists the media the item holds. It works without
+JavaScript, in three ways:
+
+- **Find media** lists more to choose from: the newest 50 media items of the
+  field's types that hold the words you typed and that you may use, or simply the
+  newest when you typed none. What you chose stays chosen, and the rest of the
+  form keeps what you typed. When there may be more, the form says so and
+  **Show older** goes on from there. One search looks through 5,000 media items at
+  most, so for a rare word it can list none and still offer to go on.
+- **Upload a file** makes a media item from a file on your computer when you save
+  the item, and adds it to the field. The file's type decides the type of the
+  media item, and it is published or not by the rules of that type, not by the
+  item's. It is offered to people who may create media.
+- **Alternative text of the uploaded image** is beside the upload, with a
+  checkbox for an image that is decoration. A published image needs one of the
+  two: without them the form comes back with the message beside the text, and
+  nothing is saved. Choose the file again then, as a browser never sends it back.
+
+To choose several, or to leave one out, hold Ctrl (Command on a Mac) and click.
+A field that is full refuses one more, chosen or uploaded: leave one out first.
 
 On the page, an image is shown with the alternative text of its media item
 (empty when it is marked decorative), a document as a link with its size, audio

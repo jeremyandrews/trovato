@@ -150,6 +150,9 @@ pub struct ItemMeta {
     /// The search excerpt with the matches highlighted: markup the snippet
     /// renderer built from text it escaped once (`crate::search::snippet`).
     pub excerpt: Option<String>,
+    /// Whether it is a comment, for one a field points at: drawn as
+    /// [`Context::every_value`] says.
+    pub comment: bool,
 }
 
 /// An item's author as a byline shows it.
@@ -255,6 +258,11 @@ pub struct Context {
     /// Whether the lens is one link to its item ([`DisplayInput::card_link`]).
     /// In a fragment cache key.
     pub card_link: bool,
+    /// Whether every value of a list of plain values or texts is drawn, and
+    /// nothing, its label included, of a field that holds only spaces: a
+    /// comment's fields are drawn so. Content draws nothing of such a list, and
+    /// the label of such a text, as it always has. In a fragment cache key.
+    pub every_value: bool,
 }
 
 impl Context {
@@ -519,9 +527,18 @@ fn collect_tags(node: &LensNode, tags: &mut BTreeSet<String>) {
     }
 }
 
-/// The edge cache tag of a lens configuration.
+/// The edge cache tag of the request's site's lens: each site draws through its
+/// own, so a change of one purges no other site's page.
 pub fn lens_tag(item_type: &str, lens: &str) -> String {
-    format!("lens:{item_type}.{lens}")
+    lens_tag_of(crate::tenant_scope::write_tenant(), item_type, lens)
+}
+
+/// [`lens_tag`] of the site `site`.
+pub(crate) fn lens_tag_of(site: uuid::Uuid, item_type: &str, lens: &str) -> String {
+    match site {
+        crate::models::tenant::DEFAULT_TENANT_ID => format!("lens:{item_type}.{lens}"),
+        site => format!("lens:{site}/{item_type}.{lens}"),
+    }
 }
 
 /// Whether `key` is `<name>_format` for a field `<name>` the item type
@@ -730,10 +747,22 @@ fn plan_field(
     let field_type = definition.map(|d| &d.field_type);
     let type_name = field_type.map(super::lens::field_type_name).or(pseudo);
     let lens = input.lens.lens.as_str();
+    let every_value = input.context.every_value && pseudo.is_none();
+    // Nothing is in it, and the lens keeps its label.
+    let kept_empty = every_value && looks::is_blank(value);
+    if kept_empty && entry.hide_empty {
+        return None;
+    }
     let look_name = match &entry.look {
         Some(look) => look.clone(),
         None => match (field_type, pseudo) {
             (_, Some(pseudo)) => super::lens::pseudo_default_look(pseudo)?.to_string(),
+            (Some(field_type), None) if kept_empty => {
+                looks::default_look(lens, field_type).to_string()
+            }
+            _ if every_value && lens == super::lens::FULL => {
+                looks::look_for_every_value(field_type, value)?.to_string()
+            }
             // `full` draws what the item page drew, by value shape.
             _ if lens == super::lens::FULL => looks::look_for_value(field_type, value)?.to_string(),
             (Some(field_type), None) => looks::default_look(lens, field_type).to_string(),
@@ -838,7 +867,7 @@ fn plan_field(
             value["card_link"] = Value::Bool(true);
         }
     }
-    Some(FieldNode {
+    let mut node = FieldNode {
         field: entry.field.clone(),
         look: look_name,
         settings,
@@ -850,7 +879,51 @@ fn plan_field(
         hide_empty: entry.hide_empty,
         class: entry.class.clone(),
         html: String::new(),
-    })
+    };
+    if kept_empty {
+        node.values = Prepared::Empty;
+    } else if every_value && let Value::Array(list) = value {
+        several_texts(input, &mut node, definition, list);
+    }
+    Some(node)
+}
+
+/// Give `node`, whose look draws one text, each text of `list`, joined as its lens
+/// says: plain ones by a comma where it names no separator, long ones each in a
+/// block of its own. Any other look draws a list itself.
+fn several_texts(
+    input: &DisplayInput<'_>,
+    node: &mut FieldNode,
+    definition: Option<&FieldDefinition>,
+    list: &[Value],
+) {
+    if !matches!(node.look.as_str(), "text_plain" | "text_formatted") {
+        return;
+    }
+    let texts: Vec<String> = list
+        .iter()
+        .filter(|one| !looks::is_blank(one))
+        .filter_map(|one| {
+            let (look, settings) = (&node.look, &node.settings);
+            match prepare(input, look, settings, &node.field, definition, one) {
+                Prepared::Plain { text } => Some(text),
+                Prepared::Formatted { html } => Some(html),
+                _ => None,
+            }
+        })
+        .collect();
+    if texts.is_empty() {
+        return;
+    }
+    node.values = if node.look == "text_plain" {
+        Prepared::Plain {
+            text: looks::join(node, &texts, ", "),
+        }
+    } else {
+        Prepared::Formatted {
+            html: looks::join_blocks(node, &texts),
+        }
+    };
 }
 
 /// The text of a plain value: a string as it is, anything else as JSON.
@@ -1137,13 +1210,24 @@ fn plan_target(
         }
     };
     let visibility = FieldVisibility::of_filtered(&target.fields);
+    // By the rules of its own kind, whatever kind it is drawn in.
+    let own;
+    let context = if input.context.every_value == target.meta.comment {
+        input.context
+    } else {
+        own = Context {
+            every_value: target.meta.comment,
+            ..input.context.clone()
+        };
+        &own
+    };
     let nested = DisplayInput {
         item: target,
         lens: resolved,
         visibility: &visibility,
         locale: input.locale,
         support: input.support,
-        context: input.context,
+        context,
         path: input.path.enter(step),
     };
     Target::Lens {
@@ -1151,13 +1235,11 @@ fn plan_target(
     }
 }
 
-/// Compound sections in weight order, each drawn as text and its data
-/// escaped for a section template.
+/// Compound sections in the order their editor shows them, each drawn as text and its
+/// data escaped for a section template.
 fn prepare_sections(sections: &[Value]) -> Vec<Section> {
-    let mut sorted = sections.to_vec();
-    sorted.sort_by_key(|s| s.get("weight").and_then(Value::as_i64).unwrap_or(0));
-    sorted
-        .iter()
+    crate::content::compound::in_order(sections)
+        .into_iter()
         .map(|section| {
             let section_type = section
                 .get("type")
@@ -1277,4 +1359,34 @@ pub(crate) fn cache_key_material(input: &DisplayInput<'_>) -> Value {
                 .map(|s| (s.name.clone(), s.cache_version())),
         )),
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// As a form orders them: `compound`'s `sections_are_kept_in_the_order_of_their_weights`.
+    #[test]
+    fn sections_are_drawn_in_the_order_the_editor_shows_them() {
+        for (weights, order) in [
+            ([json!(5), json!(2), json!(9)], "BAC"),
+            ([json!(1), json!(1), json!(0)], "CAB"),
+            ([json!(3), Value::Null, json!(-1)], "CBA"),
+            ([json!(2.5), json!("2"), json!(1e12)], "BAC"),
+            ([json!("10"), json!("9"), json!(9.5)], "BCA"),
+        ] {
+            let all: Vec<Value> = ["A", "B", "C"]
+                .into_iter()
+                .zip(&weights)
+                .map(|(name, weight)| json!({ "type": name, "weight": weight }))
+                .collect();
+            let drawn: String = prepare_sections(&all)
+                .into_iter()
+                .map(|section| section.section_type)
+                .collect();
+            assert_eq!(drawn, order, "{weights:?}");
+        }
+    }
 }

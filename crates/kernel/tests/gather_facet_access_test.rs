@@ -45,6 +45,7 @@ use trovato_kernel::gather::{
 use trovato_kernel::group::{
     GroupContentType, GroupRole, GroupType, GroupVisibility, MemberState, RoleScope,
 };
+use trovato_kernel::models::item_type::{CreateItemType, ItemType};
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::{CreateTag, Item, Tag};
 use trovato_kernel::tap::UserContext;
@@ -81,6 +82,8 @@ struct World {
     app: &'static TestApp,
     sfx: String,
     doc: String,
+    /// The type of the comments of [`World::seed_comments`], with the fields of `doc`.
+    said: String,
     private_type: String,
     public_type: String,
     category: String,
@@ -205,6 +208,7 @@ impl World {
         let mut world = Self {
             app,
             doc: format!("b436d{sfx}"),
+            said: format!("b436k{sfx}"),
             private_type: format!("b436q{sfx}"),
             public_type: format!("b436p{sfx}"),
             category: format!("b436c{sfx}"),
@@ -386,6 +390,74 @@ impl World {
         .await;
     }
 
+    /// On each item of [`Self::seed`] a comment with its values, and on the one everybody
+    /// may open another by `author` that waits for review, which alone holds `unused`; and
+    /// this world with the comments in place of the items.
+    async fn seed_comments(&self, author: Uuid) -> Self {
+        let app = self.app;
+        let fields = app.state.content_types().get(&self.doc).expect("the type");
+        let settings = json!({ "fields": fields.fields });
+        ItemType::upsert(
+            &app.db,
+            CreateItemType {
+                type_name: self.said.clone(),
+                label: "B436 said".to_string(),
+                description: None,
+                has_title: Some(true),
+                title_label: Some("Subject".to_string()),
+                plugin: "core".to_string(),
+                settings: Some(settings.clone()),
+                kind: "comment".to_string(),
+            },
+        )
+        .await
+        .expect("store the comment type");
+        app.state
+            .content_types()
+            .replace(&self.said, "B436 said", None, settings)
+            .await
+            .expect("register the comment type");
+        sqlx::query(
+            "INSERT INTO item (id, type, kind, title, fields, status, author_id, stage_id, \
+                               created, changed, language, host_id, thread) \
+             SELECT gen_random_uuid(), $2, 1, '', \
+                    fields || CASE WHEN waits THEN $5 ELSE '{}'::jsonb END, \
+                    CASE WHEN waits THEN 2 ELSE 1 END, \
+                    CASE WHEN waits THEN $3 ELSE author_id END, $4, 0, 0, 'en', id, \
+                    CASE WHEN waits THEN '12' ELSE '11' END \
+             FROM item, unnest('{false,true}'::bool[]) AS waits \
+             WHERE type = $1 AND (NOT waits OR fields->>'color' = 'alpha')",
+        )
+        .bind(&self.doc)
+        .bind(&self.said)
+        .bind(author)
+        .bind(LIVE_STAGE_ID)
+        .bind(json!({ "color": "unused", "tags": [self.terms["unused"]] }))
+        .execute(&app.db)
+        .await
+        .expect("insert the comments");
+        let mut world = self.clone();
+        world.doc = self.said.clone();
+        world
+    }
+
+    /// The values of the comment on the private group's item in another comment, on an item
+    /// everybody may open, where this world is that of [`Self::seed_comments`].
+    async fn say_beta_in_public(&self) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO item (id, type, kind, title, fields, status, author_id, stage_id, \
+                               created, changed, language, host_id, thread) \
+             SELECT gen_random_uuid(), b.type, 1, '', b.fields, 1, b.author_id, b.stage_id, \
+                    0, 0, 'en', a.host_id, '13' \
+             FROM item a, item b WHERE a.type = $1 AND b.type = $1 \
+             AND a.fields->>'color' = 'alpha' AND b.fields->>'color' = 'beta' RETURNING id",
+        )
+        .bind(&self.said)
+        .fetch_one(&self.app.db)
+        .await
+        .expect("insert the comment")
+    }
+
     async fn user(&self, permissions: &[&str]) -> UserContext {
         let id = make_user(&self.app.db, &self.users).await;
         UserContext::authenticated(id, permissions.iter().map(|p| p.to_string()).collect())
@@ -406,6 +478,7 @@ impl World {
         serde_json::from_value(json!({
             "base_table": "item",
             "item_type": self.doc,
+            "kinds": if self.doc == self.said { vec!["comment"] } else { vec![] },
             "filters": [
                 { "field": COLOR, "operator": "equals", "value": null, "exposed": true,
                   "exposed_label": "Colour",
@@ -511,6 +584,7 @@ impl World {
             self.doc.clone(),
             self.private_type.clone(),
             self.public_type.clone(),
+            self.said.clone(),
         ];
         let users = self.users.lock().unwrap().clone();
         sqlx::query(
@@ -672,16 +746,125 @@ fn a_filter_offers_only_values_of_items_the_viewer_may_open() {
     });
 }
 
+/// The same of comments: each viewer is offered the values of those on the items they may
+/// open, in a group or on another stage too, and the value of one that waits for review
+/// is offered to who wrote it and who moderates, whoever has looked before. The list is
+/// read first and asked value by value, so it is asked in both orders and twice.
+#[test]
+fn a_filter_of_comments_offers_only_values_of_comments_the_viewer_may_see() {
+    run_test(async {
+        let items = World::new(shared_app().await).await;
+        let author = make_user(&items.app.db, &items.users).await;
+        items.seed(author).await;
+        let writer = items.user(&["access content"]).await;
+        let world = items.seed_comments(writer.id).await;
+
+        let live = vec![LIVE_STAGE_ID];
+        let staged = vec![world.internal, LIVE_STAGE_ID];
+        let member = world.user(&["access content"]).await;
+        world.join(world.private_group, member.id).await;
+        let moderator = world.user(&["access content", "administer comments"]).await;
+        let editor = world
+            .user(&["access content", "use stages", "view any content"])
+            .await;
+        let chief =
+            UserContext::administrator(make_user(&world.app.db, &world.users).await, vec![]);
+        let viewers = [
+            (
+                "an administrator",
+                &chief,
+                &live,
+                names(&["alpha", "beta", "gamma", "delta", "unused"]),
+            ),
+            ("a visitor", &anonymous(), &live, names(&["alpha"])),
+            ("who wrote it", &writer, &live, names(&["alpha", "unused"])),
+            ("a group member", &member, &live, names(&["alpha", "beta"])),
+            (
+                "a moderator",
+                &moderator,
+                &live,
+                names(&["alpha", "unused"]),
+            ),
+            (
+                "an editor",
+                &editor,
+                &staged,
+                names(&["alpha", "gamma", "delta"]),
+            ),
+            (
+                "who may read nothing",
+                &world.user(&[]).await,
+                &live,
+                names(&[]),
+            ),
+        ];
+        for (who, viewer, stages, of_size_one) in viewers.iter().chain(viewers.iter().rev()) {
+            let mut any_size = of_size_one.clone();
+            if !of_size_one.is_empty() {
+                any_size.insert("epsilon".to_string());
+            }
+            for (size, expected) in [(None, &any_size), (Some("one"), of_size_one)] {
+                let (colors, terms) = world.offered(viewer, stages, size).await;
+                assert_eq!(&colors, expected, "colours offered to {who}, size {size:?}");
+                assert_eq!(&terms, expected, "terms offered to {who}, size {size:?}");
+                assert_eq!(
+                    &world.shown(viewer, stages, size).await,
+                    expected,
+                    "colours shown to {who}, size {size:?}"
+                );
+            }
+        }
+
+        // No time left: nothing is offered, and nothing is said of what there is.
+        let access = world.access(&anonymous(), &live).await;
+        let late = world
+            .gather
+            .fetch_distinct_values(COLOR, &world.doc, &access.with_time_left(Duration::ZERO))
+            .await
+            .expect_err("the time is over");
+        assert!(
+            format!("{late:#}").contains("time for the choices"),
+            "{late:#}"
+        );
+    });
+}
+
+/// A value no comment the viewer may see holds is asked for once, which reads every
+/// comment, and not again until the lists are cleared: also with another filter active.
+/// Who is under another rule is asked for on theirs. In a database of its own, as a stage
+/// or a group type that another test makes changes every rule.
+async fn check_refusals(world: &World) {
+    let live = [LIVE_STAGE_ID];
+    let member = world.user(&["access content"]).await;
+    world.join(world.private_group, member.id).await;
+    let before = names(&["alpha", "epsilon"]);
+    let after = names(&["alpha", "beta", "epsilon"]);
+
+    let all = (before.clone(), before);
+    assert_eq!(world.offered(&anonymous(), &live, None).await, all);
+    let said = world.say_beta_in_public().await;
+    assert_eq!(world.offered(&anonymous(), &live, None).await, all);
+    let some = (names(&["alpha"]), names(&["alpha"]));
+    assert_eq!(world.offered(&anonymous(), &live, Some("one")).await, some);
+    let all = (after.clone(), after);
+    assert_eq!(world.offered(&member, &live, None).await, all);
+
+    world.gather.refresh_local().await.expect("clear the lists");
+    assert_eq!(world.offered(&anonymous(), &live, None).await, all);
+    sqlx::query("DELETE FROM item WHERE id = $1")
+        .bind(said)
+        .execute(&world.app.db)
+        .await
+        .expect("delete the comment");
+}
+
 /// The same viewers and values with every field read through its index: the
 /// option list is a walk down it, and a faceted one asks once per option. In
 /// a database of its own, since it builds indexes on `item`.
 #[test]
 fn the_indexed_lists_follow_the_same_rule() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("b436facet").await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("migrate");
+        let db = common::migrated_db::migrated_scratch_db("b436facet").await;
         let name: String = sqlx::query_scalar("SELECT current_database()")
             .fetch_one(db.pool())
             .await
@@ -723,6 +906,88 @@ fn the_indexed_lists_follow_the_same_rule() {
             "the fields are read from their indexes: {served:?}"
         );
         check_viewers(&world).await;
+
+        // A list of comments that is not read in its time is given up. The table is locked,
+        // which this database of its own can bear.
+        let world = world.seed_comments(Uuid::nil()).await;
+        let access = world.access(&anonymous(), &[LIVE_STAGE_ID]).await;
+        let access = access.with_time_left(Duration::from_secs(600));
+        let mut lock = app.db.begin().await.expect("begin");
+        sqlx::query("LOCK TABLE item IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .expect("lock the items");
+        let soon = access.clone().with_time_left(Duration::from_millis(100));
+        let late = world
+            .gather
+            .fetch_distinct_values(COLOR, &world.doc, &soon)
+            .await
+            .expect_err("the time is over");
+        assert!(
+            format!("{late:#}").contains("time for the choices"),
+            "{late:#}"
+        );
+        lock.rollback().await.expect("unlock");
+        // For a while nobody waits for it again.
+        let choices = async |access: FacetAccess| {
+            let gather = &world.gather;
+            let list = gather.fetch_distinct_values(COLOR, &world.doc, &access);
+            list.await.expect("values").values.clone()
+        };
+        assert!(choices(access.clone()).await.is_empty());
+        world.gather.refresh_local().await.expect("clear the lists");
+        assert_eq!(choices(access.clone()).await, ["alpha", "epsilon"]);
+
+        check_refusals(&world).await;
+
+        // Under a time limit, which only the choices are, a read of the comment that holds
+        // `beta` takes long. It is the last one, so that a question ends before it.
+        world.gather.refresh_local().await.expect("clear the lists");
+        let member = world.user(&["access content"]).await;
+        world.offered(&member, &[LIVE_STAGE_ID], None).await; // the candidates
+        for sql in [
+            "UPDATE item SET title = 'last' WHERE kind = 1 AND fields->>'color' = 'beta'",
+            "CREATE POLICY slow ON item USING (CASE WHEN kind = 1 \
+             AND fields->>'color' = 'beta' AND current_setting('statement_timeout') <> '0' \
+             THEN pg_sleep(3.1) IS NOT NULL ELSE TRUE END)",
+            "ALTER TABLE item ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE item FORCE ROW LEVEL SECURITY",
+        ] {
+            sqlx::query(sql).execute(&app.db).await.expect(sql);
+        }
+        // The read ends after two thirds of the time, when no more is asked, and well before
+        // all of it, when the database would cancel it.
+        // What was found is offered; then nothing is asked for a while.
+        let short = || access.clone().with_time_left(Duration::from_millis(4500));
+        assert_eq!(choices(short()).await, ["alpha"]);
+        assert!(choices(short()).await.is_empty());
+        // The page is shown, here with all its lists to read.
+        let path = register(app, &format!("b436_slow_{}", world.sfx), world.definition()).await;
+        let html = page(app, &path, "").await;
+        assert!(html.contains("Colour"), "{html}");
+        assert!(!html.contains("<option value=\"beta\""), "{html}");
+
+        // The refusal found before the time was over is kept.
+        sqlx::query("DROP POLICY slow ON item")
+            .execute(&app.db)
+            .await
+            .expect("drop the policy");
+        sqlx::query("ALTER TABLE item DISABLE ROW LEVEL SECURITY")
+            .execute(&app.db)
+            .await
+            .expect("read the items again");
+        world.say_beta_in_public().await;
+        let filtered = world.definition().filters;
+        let one = HashMap::from([(SIZE.to_string(), FilterValue::String("one".to_string()))]);
+        for expected in [&["alpha"][..], &["alpha", "beta"]] {
+            let list = world
+                .gather
+                .fetch_faceted_distinct_values(COLOR, &world.doc, &filtered, COLOR, &one, &access)
+                .await
+                .expect("values");
+            assert_eq!(list.values, expected);
+            world.gather.refresh_local().await.expect("clear the lists");
+        }
     });
 }
 

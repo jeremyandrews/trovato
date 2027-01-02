@@ -1303,9 +1303,8 @@ async fn config_import_refuses_a_type_and_an_item_that_break_their_rules() {
     use trovato_kernel::config_storage::DirectConfigStorage;
     use trovato_kernel::config_storage::yaml::import_config;
 
-    let db = trovato_test_utils::ScratchDb::create("fr_config_import").await;
+    let db = common::migrated_db::migrated_scratch_db("fr_config_import").await;
     let pool = db.pool();
-    trovato_kernel::db::run_migrations(pool).await.unwrap();
     let storage = DirectConfigStorage::new(pool.clone());
 
     let set = |label: &str, rule: Value, item: Option<(Uuid, &str, Value)>| {

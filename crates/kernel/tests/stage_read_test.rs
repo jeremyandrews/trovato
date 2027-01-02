@@ -36,7 +36,7 @@ async fn internal_stage(app: &TestApp) -> Uuid {
     defer_cleanup(move || async move {
         for sql in [
             "DELETE FROM url_alias WHERE stage_id = $1",
-            "DELETE FROM menu_link WHERE stage_id = $1",
+            "DELETE FROM item WHERE kind = 7 AND stage_id = $1",
             "DELETE FROM item WHERE stage_id = $1",
             "DELETE FROM stage_config WHERE tag_id = $1",
             "DELETE FROM category_tag WHERE id = $1",
@@ -163,7 +163,7 @@ async fn gather_for(app: &TestApp, marker: &str, per_page: u32) -> String {
     let pool = app.db.clone();
     let id = query_id.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+        let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
             .bind(&id)
             .execute(&pool)
             .await;

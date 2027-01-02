@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 use crate::catalogue::{self, DefinitionKind};
 use crate::content::declared;
+use crate::gather::{GatherQuery, store};
 use crate::models::ItemType;
 use crate::models::item_type::SharedItemType;
 use crate::models::tenant::DEFAULT_TENANT_ID;
@@ -213,19 +214,11 @@ pub async fn item_types(
     for (tenant, item_type, limited) in &own {
         if *limited {
             divided.reindexed +=
-                crate::search::reindex_type_in(&mut tx, Some(*tenant), item_type).await?;
+                crate::search::reindex_type_in(&mut tx, *tenant, item_type).await?;
         }
     }
     for (tenant, item_type, _) in own.into_iter().filter(|(_, _, limited)| !limited) {
-        crate::host::enqueue_for_tenant(
-            &mut *tx,
-            tenant,
-            VECTORS_PLUGIN,
-            VECTORS_QUEUE,
-            &serde_json::json!({ "type": item_type }),
-        )
-        .await
-        .context("failed to queue the search vectors of a site's own type")?;
+        queue_vectors_in(&mut tx, tenant, &item_type).await?;
     }
     finish(tx, kind).await?;
     info!(
@@ -416,6 +409,240 @@ pub(crate) async fn copy_to_sites(
     .with_context(|| format!("failed to give the sites their own '{}'", source.type_name))
 }
 
+/// What [`gathers`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DividedGathers {
+    /// How many gathers were as shipped.
+    pub shipped: usize,
+    /// The shipped gathers somebody had changed.
+    pub changed: Vec<String>,
+    /// The main site's own gathers, now templates.
+    pub templates: Vec<String>,
+    /// Gathers of a plugin that is none of this repository's, or changed ones of a
+    /// plugin of ours that is behind with its migrations or not on disk: left as
+    /// they are, as if shipped.
+    pub unread: Vec<String>,
+    /// How many copies the sites were given.
+    pub copies: u64,
+}
+
+/// Divide the gathers, unless that was done: `None` then. `behind` names the
+/// plugins with migrations to run, which are disabled: what they stored is of an
+/// earlier release, and the migration that brings it up to date writes the
+/// catalogue.
+///
+/// Before the gathers are loaded, so that no server serves them undivided.
+///
+/// # Errors
+///
+/// When a statement fails, or a stored gather does not parse; nothing is changed
+/// then.
+pub async fn gathers(
+    pool: &PgPool,
+    behind: &std::collections::HashSet<String>,
+    on_disk: &crate::migrate::PluginSet,
+) -> Result<Option<DividedGathers>> {
+    let kind = DefinitionKind::Gather;
+    let Some(mut tx) = begin(pool, kind).await? else {
+        return Ok(None);
+    };
+    let mut others: Vec<String> = sqlx::query_scalar("SELECT name::text FROM plugin_status")
+        .fetch_all(&mut *tx)
+        .await
+        .context("failed to read the plugins")?;
+    others.retain(|name| !names::is_bundled_only(name));
+    let rows: Vec<store::Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {} FROM gather_query ORDER BY query_id FOR UPDATE",
+        store::COLS
+    )))
+    .fetch_all(&mut *tx)
+    .await
+    .context("failed to read the gathers")?;
+
+    let now = chrono::Utc::now().timestamp();
+    let mut divided = DividedGathers::default();
+    for row in rows {
+        let row = row.parse()?;
+        let id = row.query_id.clone();
+        let of_kernel = row.plugin == names::CORE;
+        let owner = if of_kernel {
+            catalogue::KERNEL
+        } else {
+            &row.plugin
+        };
+        match shipped_gather(owner, &id)? {
+            Some(shipped) if same_gather(&row, &shipped) => divided.shipped += 1,
+            // Whether one that is not on disk is behind, nobody can tell.
+            Some(_)
+                if names_plugin(behind, &row.plugin)
+                    || !(of_kernel || names_plugin(on_disk.keys(), &row.plugin)) =>
+            {
+                divided.unread.push(id);
+            }
+            Some(shipped) => {
+                divided.copies += give_gather(&mut tx, &row, &shipped.plugin, true).await?;
+                store::put_shipped_in(&mut tx, &shipped, now).await?;
+                divided.changed.push(id);
+            }
+            // The kernel's ids are its own: one it shipped once. What a plugin that is
+            // not ours ships nobody here knows. One that names a plugin of ours that
+            // does not ship it is the operator's, whatever its row says.
+            None if (of_kernel && id.starts_with("core."))
+                || names_plugin(&others, &row.plugin) =>
+            {
+                divided.unread.push(id);
+            }
+            None => {
+                divided.copies += give_gather(&mut tx, &row, &row.plugin, false).await?;
+                sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await
+                    .context("failed to take the main site's gather from the catalogue")?;
+                divided.templates.push(id);
+            }
+        }
+    }
+    finish(tx, kind).await?;
+    for id in &divided.unread {
+        warn!(
+            query_id = %id,
+            "this gather is of a plugin outside this release, or of one that has migrations to \
+             run or is not in the plugins folder: it is left as it is and counts as shipped"
+        );
+    }
+    info!(
+        shipped = divided.shipped,
+        changed = divided.changed.len(),
+        templates = divided.templates.len(),
+        copies = divided.copies,
+        "every site has its own gathers"
+    );
+    Ok(Some(divided))
+}
+
+/// Whether `plugins` names `plugin`, with or without its `trovato_` prefix.
+fn names_plugin<'a>(plugins: impl IntoIterator<Item = &'a String>, plugin: &str) -> bool {
+    plugins
+        .into_iter()
+        .any(|name| names::unprefixed(name) == names::unprefixed(plugin))
+}
+
+/// The gather `id` as `owner` ships it, `None` when this repository has no such
+/// definition of its.
+fn shipped_gather(owner: &str, id: &str) -> Result<Option<GatherQuery>> {
+    catalogue::shipped_definition(owner, DefinitionKind::Gather, id)?
+        .map(|mut json| {
+            // The times are no part of what is shipped.
+            json["created"] = 0.into();
+            json["changed"] = 0.into();
+            serde_json::from_value(json)
+                .with_context(|| format!("the shipped gather '{id}' does not parse"))
+        })
+        .transpose()
+}
+
+/// Whether the two are one definition. Both are parsed, so a key that an older
+/// release left out, or wrote with its default, is no difference; nor is how the
+/// plugin's name is written.
+fn same_gather(row: &GatherQuery, shipped: &GatherQuery) -> bool {
+    let mut row = row.clone();
+    row.plugin.clone_from(&shipped.plugin);
+    store::definition_of(&row) == store::definition_of(shipped)
+}
+
+/// Give the gather stored as `row` in the catalogue to the sites that have none of
+/// its id, as one of `plugin`: a changed one to each, as every site had the edit; a
+/// template to the main site, which it is marked for, and to each other, recording
+/// its origin, unless no site is served it. How many sites were given one. The main
+/// site may have its own already, imported between the migration and this start: it
+/// stays, and is the template.
+async fn give_gather(
+    conn: &mut PgConnection,
+    row: &GatherQuery,
+    plugin: &str,
+    changed: bool,
+) -> Result<u64> {
+    let sites = changed || !store::is_networks(row);
+    let given: i64 = sqlx::query_scalar(
+        "WITH given AS ( \
+             INSERT INTO site_gather_query AS own \
+                 (tenant_id, query_id, label, description, definition, display, plugin, \
+                  created, changed, template, given) \
+             SELECT s.id, g.query_id, g.label, g.description, g.definition, g.display, $2, \
+                    g.created, g.changed, s.id = $4 AND NOT $3, s.id <> $4 \
+             FROM gather_query g \
+             CROSS JOIN (SELECT id FROM tenant ORDER BY id FOR KEY SHARE) s \
+             WHERE g.query_id = $1 AND ($5 OR s.id = $4) \
+             ON CONFLICT (tenant_id, query_id) DO UPDATE SET template = TRUE \
+                 WHERE EXCLUDED.template \
+             RETURNING tenant_id, query_id \
+         ), origins AS ( \
+             INSERT INTO template_origin (tenant_id, kind, template_id, template_sha256, copied) \
+             SELECT tenant_id, 'gather', query_id, $6, EXTRACT(EPOCH FROM NOW())::BIGINT \
+             FROM given WHERE NOT $3 AND tenant_id <> $4 \
+             ON CONFLICT (tenant_id, kind, template_id) DO NOTHING \
+         ) \
+         SELECT COUNT(*) FROM given",
+    )
+    .bind(&row.query_id)
+    .bind(plugin)
+    .bind(changed)
+    .bind(DEFAULT_TENANT_ID)
+    .bind(sites)
+    .bind(store::sha256(row))
+    .fetch_one(&mut *conn)
+    .await
+    .with_context(|| format!("failed to give the sites their own '{}'", row.query_id))?;
+    Ok(u64::try_from(given).unwrap_or(0))
+}
+
+/// Queue a build of the search vectors of `tenant`'s items of `item_type`, in the
+/// transaction of the change they follow. A job that waits for the same already is
+/// enough: it is locked here, so that no worker takes it before the change is
+/// there to be read.
+///
+/// # Errors
+///
+/// When a statement fails.
+pub(crate) async fn queue_vectors_in(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    item_type: &str,
+) -> Result<()> {
+    let payload = serde_json::json!({ "v": crate::batch::JOB_FORMAT, "type": item_type });
+    let waiting: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM plugin_queue \
+         WHERE plugin_name = $1 AND queue_name = $2 AND status = 'ready' AND payload = $3 \
+           AND attempts < max_attempts AND tenant_id IS NOT DISTINCT FROM $4 \
+         LIMIT 1 FOR UPDATE SKIP LOCKED",
+    )
+    .bind(VECTORS_PLUGIN)
+    .bind(VECTORS_QUEUE)
+    .bind(&payload)
+    .bind((tenant != DEFAULT_TENANT_ID).then_some(tenant))
+    .fetch_optional(&mut *conn)
+    .await
+    .context("failed to look for a waiting search vector job")?;
+    if waiting.is_none() {
+        crate::host::enqueue_for_tenant(
+            &mut *conn,
+            tenant,
+            VECTORS_PLUGIN,
+            VECTORS_QUEUE,
+            &payload,
+        )
+        .await
+        .context("failed to queue the search vectors of a site's type")?;
+    }
+    Ok(())
+}
+
+/// The item type a job of [`VECTORS_QUEUE`] names.
+pub(crate) fn vectors_job_type(payload: &serde_json::Value) -> Option<&str> {
+    payload.get("type").and_then(serde_json::Value::as_str)
+}
+
 /// Build the search vectors of the items of one site's own type again, as a job
 /// of [`VECTORS_QUEUE`] asks. In `tenant`'s scope.
 ///
@@ -427,13 +654,13 @@ pub(crate) async fn rebuild_vectors(
     tenant: Option<Uuid>,
     payload: &serde_json::Value,
 ) -> Result<()> {
-    let Some(item_type) = payload.get("type").and_then(serde_json::Value::as_str) else {
+    let Some(item_type) = vectors_job_type(payload) else {
         // A kernel-produced payload is always well-formed; discard the rest.
         warn!("malformed search vector job payload; discarding");
         return Ok(());
     };
     let tenant = tenant.unwrap_or(DEFAULT_TENANT_ID);
-    crate::search::reindex_type(pool, Some(tenant), item_type)
+    crate::search::reindex_type(pool, tenant, item_type)
         .await
         .map(|_| ())
 }

@@ -11,6 +11,8 @@
 //! Requires Postgres (a user allowed to create a database). Touches no other
 //! database, and drops each scratch one when it ends.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,10 +38,7 @@ struct World {
 
 async fn world(label: &str) -> World {
     trovato_test_utils::env::load_dotenv();
-    let scratch = ScratchDb::create(label).await;
-    trovato_kernel::db::run_migrations(scratch.pool())
-        .await
-        .expect("migrate");
+    let scratch = common::migrated_db::migrated_scratch_db(label).await;
     let pool = scratch.pool().clone();
     let permissions = PermissionService::new(
         pool.clone(),

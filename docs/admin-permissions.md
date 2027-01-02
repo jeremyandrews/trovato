@@ -304,11 +304,43 @@ works and the password signs in to the pages that set up a new one, and nothing
 else. If what they lost is their only passkey, tick the box that removes their
 passkeys: while one that works here is left, the password is refused.
 
+### Adding a passkey or an app asks who it is
+
+An open session is not enough to add a way into an account. Registering a passkey at
+`/user/passkeys`, setting up an app at `/user/two-factor`, making account recovery codes
+and linking an external provider at `/user/linked-accounts` each ask first, in the same
+step, for the proof the account gives:
+
+| The account | What it is asked for |
+|---|---|
+| has an authenticator app | a code from the app, or an unused recovery code; the password is not enough |
+| no app, a role requires a second factor, a passkey that works here | one of its passkeys; the password is not enough |
+| no app, a password | the current password, or one of its passkeys |
+| no app, no password, a passkey that works here | one of its passkeys |
+| none of these (signs in through an external provider, or only has passkeys of an old domain) | a sign in less than 10 minutes ago in this browser; otherwise sign out, sign in again and come back |
+
+The page shows the field it needs before the button is pressed. A wrong password or code
+counts toward the account's sign in lock and its limit of 5 a minute, as at sign in, and
+is recorded as `account.proof_refused` with the reason. A session held for a second factor
+(below) is asked the same, and adds nothing to an account that got a factor meanwhile.
+Somebody who has none of these and whose sign in is too old signs out and in again.
+
 ### Requiring a second factor
 
 The role form has **Requires a second factor**, on every role but `anonymous`, the
-administrator role included. It is off until somebody ticks it. "Applies the next
-time each person signs in. People signed in now are not affected until then."
+administrator role included. "Applies the next time each person signs in. People signed in
+now are not affected until then."
+
+**Who is asked by default.** Every role with the every permission setting (the network's
+`administrator`, and any other you give that setting), every hosted site's `owner` role, and
+every role made from now on, whether at the form (where the box starts ticked), by an API
+token, an MCP client, `trovato site role add` or a config import. Not `authenticated`, on the
+network or on a site: everybody with an account holds it, so it would ask every commenter for
+an app; an administrator may still tick it. Not a new site's `author` and `moderator` roles,
+which are what its ordinary members get, nor `anonymous` and `system`. Giving an existing role
+the every permission setting turns the requirement on with it, unless the same change turns it
+off. An administrator may untick it on any role. An upgrade turns it on for the administrator
+roles and site owner roles that exist and leaves every other role as it was.
 
 It counts for every role an account holds: a network role, a hosted site's own role
 on that site, and `authenticated`, which everybody signed in holds. The network's
@@ -326,7 +358,13 @@ account with such a role:
   and nothing else, until it has set up an app or registered a passkey there. A page
   leads there, anything else answers 403 `second_factor_setup_required`. Signing out
   works. An expired password is changed first. When it is done, the account's other
-  sessions end.
+  sessions end, and the page with the recovery codes leads on to the page the person
+  asked for when they signed in.
+
+A JSON sign in at `POST /user/login/json` that is held answers 200 with
+`required_action` and `location`, and the session it makes gets 403
+`second_factor_setup_required` everywhere else. API tokens and OAuth clients are never
+held.
 
 A passkey registered under another address, such as the one before a domain move, does
 not count: whoever had only that one is held, and the password alone sets up a new
@@ -344,21 +382,33 @@ reset, and `trovato user reset-second-factor`, still take it off.
 
 **What a server needs.** An authenticator app needs `ENCRYPTION_KEY`. Without it people
 can still register a passkey, and the role form warns. Where passkeys do not work
-either, the setting cannot be turned on.
+either, nobody could set a factor up, so nobody is locked out:
+
+- a requirement that came by default, from the upgrade or because the role was made with
+  it, holds nobody at sign in there. The status report, a message on every admin page and
+  a warning in the log at startup say so. The moment a factor can be set up (the key is
+  set, or the site is served where passkeys work), it holds again, at each person's next
+  sign in.
+- a requirement somebody ticked by hand on an existing role holds as it always did, and
+  ticking it there is refused.
 
 **Who may change it.** Only an administrator (on a hosted site, an owner) at the role's
 form in a browser; anybody else sees the box and cannot change it. The same goes for
-deleting a role that has it, which takes the requirement away. No API token, MCP client or
-assistant can do either, or propose to. Taking the role away from an account is still
+deleting a role that has it, by hand or by default, which takes the requirement away:
+a role made with the box left ticked is one only an administrator deletes. No API token, MCP client or
+assistant can turn it on or off, or propose to; a role one of them makes gets the default, and so
+does one made by somebody who manages roles without being an administrator, so only an
+administrator deletes those too.
+Taking the role away from an account is still
 whoever manages that account's to do. A change is recorded as
 `role.changed` with `requires_second_factor_was` and `requires_second_factor_now`; for a
-new role with the box ticked, look for the second, on its `role.created` or on a
-`role.changed` beside it. A config import, which
+new role that requires one, look for `requires_second_factor_now` on its `role.created`. A config import, which
 takes a shell, records neither.
 
-**Config files** carry it as `requires_second_factor` in `role.<id>.yml`. A file that
-does not say, such as one exported before the setting existed, leaves the role as it is:
-to turn it off by import, the file has to say `false`.
+**Config files** carry it as `requires_second_factor` in `role.<id>.yml`, and a value
+there always wins. A file that does not say, such as one exported before the setting
+existed, leaves a stored role as it is, and a role the import makes gets the default: to
+turn it off by import, the file has to say `false`, and it stays off at every later import.
 
 **If nobody can get in.** An administrator without a factor is held, not refused, and
 sets one up. One who lost the only passkey:
@@ -484,23 +534,23 @@ These screens have no more specific permission declared anywhere in the kernel
 or in a shipped plugin, so they take `administer site`, which is the declared
 catch-all. No parallel name was invented for them.
 
-This is still a real change: `administer site` is a grantable permission that a
-role can hold and a `role.*.yml` file can name, so a role no longer needs the
-administrator property to open these screens.
+`administer site` is a grantable permission that a role can hold and a
+`role.*.yml` file can name, so a role does not need the administrator property to
+open these screens.
 
 | Route | Method | Permission |
 |---|---|---|
 | `/system/ajax`, the `add_field` trigger only | POST | what its form asks: `administer site`; on a site's own host `administer site item types`, over the types that site has (every other trigger: see below) |
 | `/admin/structure/types` and its field routes, and the search switches | GET, POST | `administer site`; on a site's own host `administer site item types`, over the types that site has |
-| `/admin/structure/types/{type}/search/add`, `/search/{field}/delete` and `/search/reindex` | GET, POST | `administer site`, and a 404 on a site's own host |
+| `/admin/structure/types/{type}/search/add`, `/search/{field}/delete`, `/search/reindex`, and `/search/restore`, which goes back to the shipped search weights | GET, POST | `administer site`; on a site's own host `administer site item types`, over the types that site has and its own weights |
 | `/admin/structure/types/{type}/restore`, which puts a type the site changed back as shipped | GET, POST | `administer site`; on a site's own host `administer site item types`, over the types that site has |
 | `/admin/structure/types/{type}/access` | GET, POST | `administer site`; on a site's own host `administer site item types`, over the types that site has and its own roles |
 | `/admin/structure/records` and its listing routes | GET | `administer site` |
-| `/admin/structure/menus` and all the menu and link routes under it, and the item form's menu settings | GET, POST | `administer menus`; on a site's own host `administer site menus`, over that site's own menus only |
+| `/admin/structure/menus` and all the routes of menus, links and entries of plugins under it, and the item form's menu settings | GET, POST | `administer menus`; on a site's own host `administer site menus`, over that site's own menus only |
 | `/admin/structure/stages` and all its routes | GET, POST | `administer site` |
 | `/admin/structure/tiles` and all its routes | GET, POST | `administer site`; on a site's own host `administer site tiles`, over that site's own tiles only |
 | `/admin/structure/aliases` and all its routes | GET, POST | `administer site` |
-| `/admin/gather` and all its routes | GET, POST | `administer site` |
+| `/admin/gather` and all its routes, `/admin/gather/{id}/restore`, which puts a gather the site changed back as shipped, among them | GET, POST | `administer site`; on a site's own host `administer site gathers`, over the gathers that site has |
 | `POST /api/v1/gather/query`, the ad hoc gather the builder preview calls | POST | `administer site` |
 | `/admin/config/site` | GET, POST | `administer site`; on a site's own host `administer site settings`, over that site's own name, slogan, email address for replies, front page and `llms.txt` text only |
 | `/admin/config/site/test-email` | POST | `administer site`; not found on a site's own host |
@@ -542,6 +592,10 @@ A role that may change a field must also be able to see it, so a save that ticks
 A limit is stored with the field, so it travels with the content type when the site's configuration is exported. Who passes it is a permission on each role, `view field <type> <field>` or `edit field <type> <field>`. Those permissions appear on the permission grid under "Field access", only for fields that are limited, and a role's grants export with the role. Deleting a field, or a content type, takes its permissions from every role it concerned: for a site's own type that site's roles, for a network type every role but those of a site with a type of its own by that name.
 
 A limited field is withheld from everyone without the grant on every path that reads it (the item page, the edit form, the JSON API, the MCP tools, Gather listings, feeds, site search and the search index), and a save that changes it is refused. A field limited to see is left out of the search index, so no word in it finds the item. On a site's own host a long text field named `body` or `field_body` that is limited to see on one of the site's own types is left out of the search itself: such an item is found by its title alone. Any plugin that answers `tap_field_access` still votes on every field and deny wins.
+
+Of a comment type the screen lists the fields the type adds, and no others. The body of a comment, like its subject, is for everybody who may read the comment.
+
+In a person's own [data export](user-data-export.md), a comment they wrote has the added fields they may see, by their roles on the comment's site: a field limited to others is left out, also when a moderator filled it in, and so is what is kept from a field that was deleted. Their content has every field stored with it, limited ones too.
 
 Rules by role inside a group are not on this screen yet.
 
@@ -713,7 +767,7 @@ is built from one table, `routes::admin_nav::LINKS`, which names each screen
 and the permission its page asks for, so a delegated role sees only the links
 it may open.
 
-`/system/ajax` no longer asks for `administer site` (B71 Part 4). It serves the
+`/system/ajax` does not ask for `administer site` as such. It serves the
 AJAX callbacks of every form built by the form pipeline, so it checks the
 form's own access instead:
 - a valid `X-CSRF-Token`;

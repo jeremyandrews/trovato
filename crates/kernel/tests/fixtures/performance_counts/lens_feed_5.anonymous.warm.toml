@@ -1,6 +1,6 @@
 ["lens_feed_5.anonymous.warm"]
 queries = 8
-cache_gets = 15
+cache_gets = 14
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -12,9 +12,9 @@ renders = 0
 count = 1
 sql = "commit"
 
-["lens_feed_5.anonymous.warm".statements."select:category_tag_rows:404f40e0"]
+["lens_feed_5.anonymous.warm".statements."select:category_tag_rows:9c4b00e7"]
 count = 1
-sql = "select id, label from category_tag_rows where id = any($?)"
+sql = "select t.id, t.label, c.owner_type, c.owner_id from category_tag_rows t join category c on c.id = t.category_id and c.tenant_id = t.tenant_id where t.id = any($?)"
 
 ["lens_feed_5.anonymous.warm".statements."select:item:076749da"]
 count = 1

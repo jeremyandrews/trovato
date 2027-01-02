@@ -15,6 +15,7 @@
 # every one.
 #
 #   scripts/security-audit-issue.sh findings LOG    # what a failed cargo-audit log reports, as Markdown
+#   scripts/security-audit-issue.sh unreadable LOG  # exits 0, saying which pin to move, if cargo-audit could not read the database
 #   scripts/security-audit-issue.sh open BODY_FILE  # open the issue, or comment on the open one
 #   scripts/security-audit-issue.sh close MESSAGE   # close every open one; a failed lookup fails
 #
@@ -94,6 +95,20 @@ findings() {
     fi
 }
 
+# Whether cargo-audit could not read the advisory database it was given, as when
+# an advisory uses a format newer than it knows. For the pin bump alone, whose
+# cargo-audit is as old as its pinned installer: exits 0 and says to move that
+# pin, or 1, saying nothing, when the log shows no such failure.
+unreadable() {
+    local log="$1"
+    [ -f "$log" ] || { echo "security-audit-issue: no such log: $log" >&2; exit 2; }
+    grep -q "error loading advisory database" "$log" || return 1
+    echo "**The installed cargo-audit cannot read the advisory database, so nothing was audited.**"
+    echo "Its version is fixed by the pinned \`taiki-e/install-action\` commit in"
+    echo "\`.github/workflows/advisory-pin-bump.yml\`: move that pin to a newer release"
+    echo "(\`docs/RELEASING.md\`, \"Moving an action's pin\")."
+}
+
 # The open advisory issues, oldest first, one number a line.
 open_numbers() {
     gh issue list --label "$label" --state open --limit 100 --json number \
@@ -153,9 +168,10 @@ close_issue() {
     done
 }
 
-[ $# -eq 2 ] || die "usage: $0 findings LOG | open BODY_FILE | close MESSAGE"
+[ $# -eq 2 ] || die "usage: $0 findings LOG | unreadable LOG | open BODY_FILE | close MESSAGE"
 case "$1" in
     findings) findings "$2" ;;
+    unreadable) unreadable "$2" ;;
     open) open_issue "$2" ;;
     close) close_issue "$2" ;;
     *) die "unknown command: $1" ;;

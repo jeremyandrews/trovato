@@ -660,11 +660,7 @@ fn the_admin_form_refuses_a_feed_path_another_gather_serves() {
 
 /// A database for one import test, dropped when the test ends.
 async fn scratch_db(label: &str) -> trovato_test_utils::ScratchDb {
-    let db = trovato_test_utils::ScratchDb::create(&format!("b427_{label}")).await;
-    trovato_kernel::db::run_migrations(db.pool())
-        .await
-        .expect("migrate the scratch database");
-    db
+    common::migrated_db::migrated_scratch_db(&format!("b427_{label}")).await
 }
 
 /// A directory of config files, removed on drop.
@@ -734,7 +730,7 @@ fn import_refuses_a_feed_path_another_gather_serves() {
             .expect("store the existing gather");
 
         let count = || async {
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM gather_query")
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM site_gather_query")
                 .fetch_one(db.pool())
                 .await
                 .unwrap()

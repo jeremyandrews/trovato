@@ -532,6 +532,8 @@ pub fn delete_item(id: &str) -> Result<(), i32> {
 /// A host error code; see [`crate::host_errors`], "Item API". A user without
 /// `search content` and `access content` is
 /// [`ERR_ITEM_ACCESS_DENIED`](crate::host_errors::ERR_ITEM_ACCESS_DENIED).
+/// `query` may be 1000 bytes long and hold 32 different words and phrases: a longer one is
+/// [`ERR_PARAM_DESERIALIZE`](crate::host_errors::ERR_PARAM_DESERIALIZE).
 #[cfg(target_arch = "wasm32")]
 pub fn search_items(request: &serde_json::Value) -> Result<crate::types::SearchHits, i32> {
     let json = serde_json::to_string(request).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;

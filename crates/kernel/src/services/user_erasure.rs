@@ -154,7 +154,7 @@ pub const REGISTRY: &[Entry] = &[
     Entry {
         column: "item.author_id",
         action: Action::DeleteContent,
-        reason: "Remove authored items and their dependent content; a comment with replies keeps its place, empty and with no author.",
+        reason: "Remove authored items and their dependent content, the account's profile first and whatever becomes of its posts; a comment with replies keeps its place, empty and with no author.",
     },
     Entry {
         column: "item_revision.author_id",
@@ -597,11 +597,80 @@ async fn release_translations(
     Ok(())
 }
 
+/// Lock the menus of the links an erasure of `account` changes, before it locks an
+/// item (`menu_link_store::hold_menus_of_links_to`): those that lead to one of its
+/// pages or to the person's own, those it wrote, and those that name a file of its. At
+/// once for the whole erasure, which takes the pages in batches and holds each batch to
+/// its end.
+pub(crate) async fn hold_menus(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: uuid::Uuid,
+) -> anyhow::Result<()> {
+    let items: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM item WHERE author_id=$1 \
+         UNION SELECT media_id FROM file_managed WHERE owner_id=$1 AND media_id IS NOT NULL",
+    )
+    .bind(account)
+    .fetch_all(&mut **tx)
+    .await?;
+    crate::models::menu_link_store::hold_menus_of_links_to(
+        tx,
+        &items,
+        &[&format!("/user/{account}")],
+        &[],
+    )
+    .await?;
+    Ok(())
+}
+
+/// One end of `account` at a time: each way it is deleted or leaves its site takes this
+/// first. They hold the menus and the account in more than one order, as one of them
+/// tells the plugins between the two, and nothing else asks for this lock.
+///
+/// An import keeps what its earlier records locked until it ends, so one that has locked
+/// a menu may still be ended here, as a deadlock with another end of the same account. It
+/// has then written nothing and is run again.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn begin_end_of(
+    conn: &mut sqlx::PgConnection,
+    account: uuid::Uuid,
+) -> anyhow::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(9407, hashtext($1::text))")
+        .bind(account)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Hold the menus of the links that go with `account`, and then all of the account. Not
+/// the account first, nor a part of it: a writer of a link holds its menu and then
+/// refers to the account, and whoever refers to it may still change it.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn hold_whole(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: uuid::Uuid,
+) -> anyhow::Result<()> {
+    begin_end_of(tx, account).await?;
+    hold_menus(tx, account).await?;
+    sqlx::query("SELECT 1 FROM users WHERE id=$1 FOR UPDATE")
+        .bind(account)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn erase(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: uuid::Uuid,
     service: Option<(&crate::content::ItemService, &crate::tap::UserContext)>,
 ) -> anyhow::Result<Impact> {
+    hold_menus(tx, id).await?;
     let impact = impact(tx, id).await?;
     super::data_export::queue_account_parts(tx, id).await?;
     let hosts = crate::content::comment_kind::hold_hosts_of_author(tx, id).await?;
@@ -645,24 +714,22 @@ pub(crate) async fn erase(
                 .notify_account_item_deletes(tx, &items, actor)
                 .await?;
         }
-        // Promote surviving links through every deleted ancestor. The nearest
-        // surviving parent is the one repeated single link deletes would leave.
-        sqlx::query(
-            "WITH RECURSIVE paths AS (
-               SELECT tenant_id,'/item/' || id AS path FROM item WHERE id=ANY($1)
-             ), gone AS (
-               SELECT m.id,m.parent_id FROM menu_link m WHERE EXISTS (
-                 SELECT 1 FROM paths p WHERE m.tenant_id=p.tenant_id AND (m.path=p.path OR EXISTS
-                   (SELECT 1 FROM url_alias a WHERE a.source=p.path AND a.alias=m.path AND a.tenant_id=p.tenant_id)))
-             ), ancestry AS (
-               SELECT id,parent_id FROM gone
-               UNION SELECT a.id,g.parent_id FROM ancestry a JOIN gone g ON a.parent_id=g.id
-             ), promoted AS (
-               UPDATE menu_link child SET parent_id=a.parent_id,changed=extract(epoch FROM now())::bigint
-               FROM ancestry a WHERE child.parent_id=a.id AND NOT EXISTS
-                  (SELECT 1 FROM gone WHERE id=child.id OR id=a.parent_id)
-             ) DELETE FROM menu_link WHERE id IN (SELECT id FROM gone)",
-        ).bind(&ids).execute(&mut **tx).await?;
+        // The links to them go, those under one to the link it was under. By
+        // site: an address is another page on another one.
+        let paths: Vec<(uuid::Uuid, Vec<uuid::Uuid>, Vec<String>)> = sqlx::query_as(
+            "SELECT i.tenant_id, array_agg(DISTINCT i.id), \
+                    array_agg(DISTINCT '/item/' || i.id) \
+                    || COALESCE(array_agg(DISTINCT a.alias::text) FILTER (WHERE a.alias IS NOT NULL), '{}') \
+             FROM item i LEFT JOIN url_alias a \
+                  ON a.source = '/item/' || i.id AND a.tenant_id = i.tenant_id \
+             WHERE i.id = ANY($1) GROUP BY i.tenant_id ORDER BY i.tenant_id",
+        )
+        .bind(&ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (site, items, paths) in &paths {
+            crate::models::MenuLink::delete_to_in(tx, items, paths, Some(*site)).await?;
+        }
         sqlx::query("DELETE FROM url_alias a USING item i WHERE i.id=ANY($1) AND a.tenant_id=i.tenant_id AND a.source='/item/' || i.id")
             .bind(&ids).execute(&mut **tx).await?;
         let freed = crate::aggregate::release_everywhere(tx, &ids).await?;
@@ -704,6 +771,14 @@ pub(crate) async fn erase(
         "DELETE FROM ai_proposal WHERE user_id=$1",
         "UPDATE group_relationship SET owner_id=NULL WHERE owner_id=$1",
         "DELETE FROM ai_usage_log WHERE user_id=$1",
+        // The forms the account had open. What is kept of its own profile's is a digest of
+        // each value, which whoever reads the table could guess at. No index serves this:
+        // the table holds the forms of the last six hours. One that is locked is skipped:
+        // the cleanup of old forms is deleting it, and the two could wait for each other.
+        // What is missed here, such as a form drawn by a request that still runs, goes with
+        // that cleanup after six hours.
+        "DELETE FROM form_state_cache WHERE form_build_id IN (SELECT form_build_id FROM form_state_cache
+         WHERE state->>'user_id'=$1::text FOR UPDATE SKIP LOCKED)",
         "UPDATE security_audit_log SET ip_address=NULL WHERE user_id=$1 OR actor_id=$1",
         "DELETE FROM mail_outbox m USING users u WHERE u.id=$1 AND u.mail<>'' AND lower(m.recipient)=lower(u.mail)
          AND m.status IN ('queued','sending') AND m.dedupe_key IS DISTINCT FROM 'account-deleted:' || u.id",

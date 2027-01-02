@@ -60,7 +60,11 @@ async fn register_passkey(app: &TestApp, cookies: &str, device_name: Option<&str
         .request_with_cookies(
             Request::post("/user/webauthn/register/start")
                 .header("x-csrf-token", &csrf)
-                .body(Body::empty())
+                .header("content-type", "application/json")
+                // The proof that the account is its owner's (B674).
+                .body(Body::from(
+                    serde_json::json!({"current_password": "test-password-123"}).to_string(),
+                ))
                 .unwrap(),
             cookies,
         )
@@ -101,23 +105,20 @@ async fn user_id_of(app: &TestApp, username: &str) -> uuid::Uuid {
         .unwrap()
 }
 
-/// A logged-in user whose credential set starts empty, so the fixed usernames
-/// these tests use are repeatable against the persistent integration database.
-async fn fresh_user(app: &TestApp, username: &str) -> (uuid::Uuid, String) {
+/// A logged-in user of this test and this run alone: with no credential yet, and
+/// with the whole of the account's password limit, which the proof asked for
+/// before a passkey is added counts in. It is removed when the test ends.
+async fn fresh_user(app: &TestApp, prefix: &str) -> (uuid::Uuid, String) {
+    let username = common::username(prefix);
+    common::remove_account_on_exit(app, &username);
     let cookies = app
         .create_and_login_user(
-            username,
+            &username,
             "test-password-123",
             &format!("{username}@example.com"),
         )
         .await;
-    let user_id = user_id_of(app, username).await;
-    sqlx::query("DELETE FROM webauthn_credentials WHERE user_id = $1")
-        .bind(user_id)
-        .execute(&app.db)
-        .await
-        .unwrap();
-    (user_id, cookies)
+    (user_id_of(app, &username).await, cookies)
 }
 
 async fn credential_ids(app: &TestApp, user_id: uuid::Uuid) -> Vec<uuid::Uuid> {
@@ -550,8 +551,8 @@ fn a_self_service_password_change_is_audited() {
         TURN.hold().await;
         // The password-lifecycle emitter this story owns.
         let app = common::shared_app().await;
-        let username = "wa_mgmt_pwchange";
-        let (user_id, cookies) = fresh_user(app, username).await;
+        // An account of its own: one may change its password five times a minute.
+        let (user_id, cookies) = fresh_user(app, "wa_mgmt_pwchange").await;
 
         // The profile page carries its own CSRF token for the password form.
         let profile = app
@@ -592,12 +593,5 @@ fn a_self_service_password_change_is_audited() {
             audited >= 1,
             "a password change must land in the security audit stream"
         );
-
-        // Put the password back so the shared fixture user stays usable.
-        sqlx::query("UPDATE users SET pass = pass WHERE id = $1")
-            .bind(user_id)
-            .execute(&app.db)
-            .await
-            .unwrap();
     });
 }

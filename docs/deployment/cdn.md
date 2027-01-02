@@ -124,14 +124,21 @@ CDN itself is not modeled.
 
 ## The tag vocabulary
 
-Four kinds of tag, carried in the configured tag header:
+Six kinds of tag, carried in the configured tag header:
 
 - `site`: every response this layer marks public carries it. Menus, tiles,
   aliases, site settings, the theme and the language all render on every
   page, so a write to any of them purges every cached page at once.
+- `site:<uuid>`: beside `site`, which of the sites of a hosted network the
+  response is of (`TENANT_RESOLUTION=host` only). A change that concerns one
+  site's pages alone, a gather of its own, purges this tag and leaves every
+  other site's pages cached.
 - `items`: carried by a response that ran a listing query (a Gather
   listing, the default front page when it is one, or the search page, even
   when it reports no results).
+- `profiles`: carried beside `items` by a listing of accounts' profiles, or of
+  translations, which may be of one. Blocking an account, or opening it, purges
+  this tag, so a sign up leaves every other listing cached.
 - `item:<uuid>`: one per item loaded while serving the response (an item
   page, a tile that shows a specific item).
 - `/files/<path>`: carried by an uploaded file's own answer and by each image
@@ -148,7 +155,7 @@ single, unpurgeable key. Any other configured name (`Cache-Tag`,
 Akamai's convention.
 
 If the joined header would exceed 8 KiB, the `item:` tags are dropped and
-`items`/`site` are kept, whether or not a listing query actually ran: once
+`items`/`site` are kept (and `profiles`, where it was there), whether or not a listing query actually ran: once
 the per-item tags are gone, the page's dependency on any one of them can no
 longer be named, so it falls back to depending on all of them. Comment
 writes purge `items` as well as the commented item's own tag for the same
@@ -163,10 +170,12 @@ reason: a page large enough to hit this cap may have already lost its own
 | Media item unpublished or deleted, or its author's account deleted | also `/files/<path>` of each file the media item holds, which covers the file and all its derivatives |
 | File deleted in the admin | `/files/<path>` of the file |
 | Comment create, update, delete | `item:<the commented item's uuid>`, `items` |
+| Account blocked or opened | `profiles`, `item:<its profile's uuid>`. A response so large that its `item:` tags were left out of the header, and which refers to that profile, stays until its time is up |
 | Tile create, update, delete | `site` |
 | Menu link write, URL alias write, config import of either | `site` |
 | Site setting write (`site_config`), except a runtime-state key (`installed`, the update check's own state) or a plugin variable (`plugin.<name>.<key>`) | `site` |
-| Theme choice, language write, redirect write, Gather query definition write, category/term write, text format write, content type write | `site` |
+| Theme choice, language write, redirect write, category/term write, text format write, content type write | `site` |
+| Gather query definition write | `site`; on a hosted network `site:<uuid>` of the site it is of |
 | A role's permissions changed | `site` |
 | Stage publish | everything (items, aliases and menus all moved onto Live at once) |
 | Manual purge from the admin | whatever the operator named, or everything |
@@ -215,8 +224,8 @@ plugin enabled (nothing to purge), and a process that exits with tags pending
 `verification/tla/EdgeCacheDrain.tla` models this (writes, the pending set and
 its cap, overlapping drains, plugin failures) and TLC checks that a written tag
 is never dropped (`NeverDropped`) and is eventually purged
-(`EventuallyPurged`); the design before B405, which dropped a failed dispatch,
-fails `NeverDropped`. See [cache invalidation](../design/cache-invalidation.md)
+(`EventuallyPurged`); a design that drops a failed dispatch
+(`EdgeCacheDrain_before.cfg`) fails `NeverDropped`. See [cache invalidation](../design/cache-invalidation.md)
 for the in-process caches' side and how the specs are run.
 
 ## The two shipped plugins

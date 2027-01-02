@@ -86,7 +86,7 @@ static PLUGIN_MARKUP: std::sync::LazyLock<ammonia::Builder<'static>> =
     });
 
 /// `html` as [`PLUGIN_MARKUP`] cleans it, and whether that changed it.
-fn clean_markup(html: &mut String) -> bool {
+pub(crate) fn clean_markup(html: &mut String) -> bool {
     let cleaned = PLUGIN_MARKUP.clean(html).to_string();
     if cleaned == *html {
         return false;

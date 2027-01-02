@@ -839,9 +839,11 @@ pub async fn load_details(
         }
     }
     let staged: BTreeSet<Uuid> = snapshot.menu_links.iter().map(|l| l.id).collect();
-    let rows = sqlx::query(
-        "SELECT id, title, menu_name, weight, hidden FROM menu_link WHERE id = ANY($1)",
-    )
+    let rows = sqlx::query(concat!(
+        "SELECT id, title, menu_name, weight, hidden FROM ",
+        crate::models::menu_link_store::links!(),
+        " menu_link WHERE id = ANY($1)"
+    ))
     .bind(&links)
     .fetch_all(&mut **tx)
     .await
@@ -1599,6 +1601,13 @@ fn describe_conflict(
                 ITEM => (
                     format!("Skip keeps {quoted} on Live and the deletion on this stage."),
                     format!("Overwrite deletes {quoted}, losing {edit}."),
+                ),
+                // Only the undo of the publish that made the link asks this.
+                MENU_LINK => (
+                    format!("Skip keeps the Live {quoted}."),
+                    format!(
+                        "Overwrite deletes the Live {quoted} with its translations as they are now."
+                    ),
                 ),
                 _ => (
                     format!("Skip keeps the Live {quoted}."),

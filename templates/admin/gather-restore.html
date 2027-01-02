@@ -1,0 +1,31 @@
+{% extends "page--admin.html" %}
+
+{% block page_title %}{{ t(s="Put {name} back as shipped", name=label) }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Check what will happen before going on.") }}</p>{% endblock page_intro %}
+
+{% block content %}
+<div class="admin-card confirm">
+    <p class="confirm__question">{{ t(s="Put this gather back as it came with the system or its plugin? Every change this site made to what it lists, how it shows it and its addresses is lost.") }}</p>
+    {% if label != shipped_label %}
+    <p>{{ t(s="It is named {name} again.", name=shipped_label) }}</p>
+    {% endif %}
+    {% if addresses_gone %}
+    <p>{{ t(s="It no longer answers at:") }}</p>
+    <ul>
+        {% for address in addresses_gone %}<li><code>{{ address }}</code></li>{% endfor %}
+    </ul>
+    {% endif %}
+    {% if addresses %}
+    <p>{{ t(s="It answers at:") }}</p>
+    <ul>
+        {% for address in addresses %}<li><code>{{ address }}</code></li>{% endfor %}
+    </ul>
+    {% endif %}
+    {% if taken_by %}
+    <div class="notice notice--warning" role="status"><strong class="notice__label">{{ t(s="Warning:") }}</strong> {{ t(s="It cannot be put back yet: another gather, {id}, has its address {path}. Give that one another address first.", id=taken_by, path=taken_path) }}</div>
+    {% endif %}
+    <p>{{ t(s="The content it lists stays.") }}</p>
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+    <p><a href="/admin/gather/{{ query_id }}/edit">{{ t(s="Cancel") }}</a></p>
+</div>
+{% endblock content %}

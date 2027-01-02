@@ -79,9 +79,8 @@ const EPOCH_FIELD: &str = "_epoch";
 const SEQ_FIELD: &str = "_scoped_seq";
 
 /// The most distinct sites of one kind a watcher clears one by one in a poll;
-/// past it the whole kind goes. Each site's clear leaves a pending predicate
-/// in the cache that every read must pass until the cache has swept it, so
-/// the number bounds that work.
+/// past it the whole kind goes. Each site's clear reads the whole cache once,
+/// so the number bounds that work.
 const SCOPED_COLLAPSE: usize = 32;
 
 /// The most owed per site bumps one poll sends; past it they are sent as
@@ -237,16 +236,16 @@ impl CacheKind {
             "item" | "item_revision" | "item_translation" => CacheKind::Items,
             "item_type" | "site_item_type" => CacheKind::ContentTypes,
             "category" | "category_tag" | "category_tag_hierarchy" => CacheKind::Categories,
-            "gather_query" => CacheKind::Gather,
+            "gather_query" | "site_gather_query" => CacheKind::Gather,
             "redirect" => CacheKind::Redirects,
             "locale_string" => CacheKind::Locale,
-            "menu" | "menu_link" | "url_alias" => CacheKind::Menus,
+            "menu" | "url_alias" => CacheKind::Menus,
             "text_format" => CacheKind::TextFormats,
             "site_config" => CacheKind::SiteConfig,
             "language" => CacheKind::Languages,
             "tenant_domain" => CacheKind::TenantDomains,
             "group_type" => CacheKind::GroupTypes,
-            "lens_config" => CacheKind::Lenses,
+            "lens_config" | "site_lens_config" => CacheKind::Lenses,
             "vote_kind" => CacheKind::VoteKinds,
             "plugin_site_policy" | "plugin_tenant" => CacheKind::SitePlugins,
             "image_style" | "image_set" => CacheKind::ImageStyles,
@@ -976,7 +975,7 @@ impl Generations {
                     }
                 }
                 // Many sites of one kind in one poll: the whole kind, which
-                // leaves no pending predicate behind in the cache.
+                // does not read the cache once for each.
                 let mut sites: HashMap<CacheKind, HashSet<Uuid>> = HashMap::new();
                 for (kind, tenant) in &current.scoped {
                     sites.entry(*kind).or_default().insert(*tenant);
@@ -1182,7 +1181,7 @@ impl Generations {
 }
 
 /// The kind and site a stream entry's fields (`k`, kind; `t`, site) name.
-fn parse_entry(fields: &[String]) -> Option<(CacheKind, Uuid)> {
+pub(crate) fn parse_entry(fields: &[String]) -> Option<(CacheKind, Uuid)> {
     let (mut kind, mut tenant) = (None, None);
     for pair in fields.chunks_exact(2) {
         match pair[0].as_str() {

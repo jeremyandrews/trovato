@@ -7,19 +7,34 @@
 //! A kind that has no screens of its own yet (tags, until they are items) is
 //! under the content list, as every item was.
 
+use trovato_sdk::types::FieldDefinition;
 use uuid::Uuid;
 
 use super::item_tasks::edit_path;
 use crate::content::TRANSLATE_CONTENT;
 use crate::content::kind::{CONTENT_CODE, MEDIA_CODE, MENU_LINK_CODE, TILE_CODE};
+use crate::content::moderation::ModerationWorkflow;
+use crate::content::translation::Part;
+use crate::form::ValidationError;
 use crate::i18n::UiMessage;
 use crate::models::Item;
+use crate::models::MenuLink;
+use crate::services::menu_edit::CORE_PLUGIN;
 use crate::state::AppState;
 use crate::tap::UserContext;
 
 /// What the tile screens keep of a tile beside its fields: the same in every
 /// language, as the fields that are.
 const TILE_FACTS: [&str; 3] = ["Region", "Weight", "Visibility"];
+
+/// What the forms and the tools of a link name besides its fields, none of which a
+/// translation has.
+const LINK_NAMES: [&str; 4] = ["menu_name", "hidden", "parent_id", "path"];
+
+/// Why such a value is refused.
+const SHARED_VALUE_MESSAGE: &str = "A translation has words only. The menu, the parent link, \
+     the weight, where the link leads and whether it is shown are the same in every language. \
+     Change them on the original.";
 
 /// Whether this site translates at all: the plugin that serves the screen is
 /// on, and there is a language to translate into.
@@ -35,8 +50,12 @@ pub(super) fn offered(state: &AppState) -> bool {
 /// content and lacks it translates with the tools and goes back in the history
 /// ([`crate::content::ItemService::may_translate`]). Any other kind asks that
 /// rule alone, which is who may edit the item: `translate content` opens none.
+///
+/// No screen translates a profile yet.
 pub(super) async fn may_open(state: &AppState, viewer: &UserContext, item: &Item) -> bool {
-    if item.kind == CONTENT_CODE {
+    if item.kind == crate::content::kind::PROFILE_CODE {
+        false
+    } else if item.kind == CONTENT_CODE {
         viewer.can(TRANSLATE_CONTENT)
     } else {
         state.items().may_translate(item, viewer).await
@@ -94,17 +113,24 @@ impl Home {
             }
             MENU_LINK_CODE => {
                 let menus = "/admin/structure/menus";
-                let menu = crate::content::menu_link_kind::menu_of(state.db(), item.id)
+                let link = MenuLink::find_by_id(state.db(), item.id)
                     .await
                     .map_err(unread)
                     .ok()
                     .flatten();
-                let original = match menu {
-                    Some(menu) => format!("{menus}/{menu}"),
+                let list = match &link {
+                    Some(link) => format!("{menus}/{}", link.menu_name),
                     None => menus.to_string(),
                 };
+                let original = match &link {
+                    Some(link) if link.plugin == CORE_PLUGIN => {
+                        format!("{list}/{}/edit", link.id)
+                    }
+                    // The link of a plugin has no form.
+                    _ => list.clone(),
+                };
                 Self {
-                    under: Some(original.clone()),
+                    under: Some(list),
                     original,
                 }
             }
@@ -128,6 +154,38 @@ impl Home {
 /// What is the same in every language of an item of kind `kind` and is no field
 /// of it, as English labels.
 pub(super) fn shared_facts(kind: i16) -> Vec<UiMessage> {
-    let facts: &[&'static str] = if kind == TILE_CODE { &TILE_FACTS } else { &[] };
-    facts.iter().map(|label| UiMessage::new(*label)).collect()
+    match kind {
+        TILE_CODE => TILE_FACTS
+            .iter()
+            .map(|label| UiMessage::new(*label))
+            .collect(),
+        // Its address, its parent and its weight are fields.
+        MENU_LINK_CODE => vec![UiMessage::new("Menu"), UiMessage::new("Shown in the menu")],
+        _ => Vec::new(),
+    }
+}
+
+/// Why the values `posted` for the translation of an item of kind `kind` are refused: for a
+/// menu link, one of them is the same in every language. Nothing is saved then, for who
+/// sent it meant to change more than words. Other kinds leave such a value out.
+pub(super) fn refuse_shared_values<'a>(
+    kind: i16,
+    definitions: &[FieldDefinition],
+    mut posted: impl Iterator<Item = &'a str>,
+) -> Option<ValidationError> {
+    let shared = |name: &str| match definitions.iter().find(|field| field.field_name == name) {
+        Some(field) => Part::of(field) != Part::Whole,
+        None => LINK_NAMES.contains(&name),
+    };
+    (kind == MENU_LINK_CODE && posted.any(shared))
+        .then(|| ValidationError::form(SHARED_VALUE_MESSAGE))
+}
+
+/// The workflow the translations of `item` go through. A menu link has none, whatever its
+/// type is set to: it is shown or it is not, and so are its words.
+pub(super) async fn workflow_of(state: &AppState, item: &Item) -> Option<ModerationWorkflow> {
+    if item.kind == MENU_LINK_CODE {
+        return None;
+    }
+    state.items().moderation_workflow(&item.item_type).await
 }

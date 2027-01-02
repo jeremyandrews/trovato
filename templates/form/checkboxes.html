@@ -1,6 +1,6 @@
-<div class="form-item form-item--checkboxes">
+<div class="form-item form-item--checkboxes" role="group"{% if element.title %} aria-labelledby="label-{{ name }}"{% endif %}{% if element.description or element.note or field_error %} aria-describedby="{% if element.description %}description-{{ name }}{% endif %}{% if element.note %}{% if element.description %} {% endif %}{{ element.note.id }}{% endif %}{% if field_error %}{% if element.description or element.note %} {% endif %}error-{{ name }}{% endif %}"{% endif %}>
     {% if element.title %}
-    <span class="form-item__label{% if element.required %} form-item__label--required{% endif %}">
+    <span id="label-{{ name }}" class="form-item__label{% if element.required %} form-item__label--required{% endif %}">
         {{ t(s=element.title) }}
     </span>
     {% endif %}
@@ -16,13 +16,18 @@
                 class="form-checkbox"
                 {% if element.default_value is defined and element.default_value is containing(option.0) %}checked{% endif %}
                 {% if element.disabled %}disabled{% endif %}
+                {% if field_error %}aria-invalid="true"{% endif %}
             >
             <label for="{{ name }}_{{ loop.index0 }}">{% if element.data_options is defined and element.data_options %}{{ option.1 }}{% else %}{{ t(s=option.1) }}{% endif %}</label>
         </div>
         {% endfor %}
     </div>
 
-    {% if element.description %}
-    <p class="form-item__description">{{ t(s=element.description) }}</p>
+    {% if field_error %}
+    <div id="error-{{ name }}" class="form-item__error" role="alert">{{ t(s=field_error) }}</div>
     {% endif %}
+
+    {% if element.description %}
+    <p id="description-{{ name }}" class="form-item__description">{{ t(s=element.description) }}</p>
+    {% endif %}{% if element.note %}{% include "form/note.html" %}{% endif %}
 </div>

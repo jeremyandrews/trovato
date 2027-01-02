@@ -98,7 +98,11 @@ refers to:
 {"type":"redirect","id":"0192f0a0-0000-7000-8000-000000000401","source":"/node/101","destination":"/news/moving-the-archive","created":"2019-03-04T09:00:00Z"}
 ```
 
-The reply names its parent, so it is threaded under it. The alias serves the
+The reply names its parent, so it is threaded under it. A new comment is of the
+comment type its item's content type names. When that type adds fields, give
+their values in `fields`, as for an item: `"fields":{"rating":4}`.
+
+The alias serves the
 article at `/news/moving-the-archive`, and the redirect sends the old site's
 `/node/101` there with a 301. Redirects are stored on any site, but served only
 while the `trovato_redirects` plugin is enabled; an import on a site without it

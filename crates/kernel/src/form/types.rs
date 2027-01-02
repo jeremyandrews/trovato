@@ -197,6 +197,7 @@ impl Form {
                     ElementType::Fieldset { .. } | ElementType::Container => {}
                     ElementType::Markup { .. }
                     | ElementType::Submit { .. }
+                    | ElementType::HumanCheck { .. }
                     | ElementType::Password => continue,
                     _ => out.push(base(name).to_string()),
                 }
@@ -306,6 +307,10 @@ pub struct FormElement {
     /// template translates and shows after the input, which it describes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+
+    /// What the element says of itself besides its help text, and describes its input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<FormNote>,
 
     /// AJAX callback configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -430,6 +435,16 @@ impl FormElement {
         })
     }
 
+    /// The human check widget for a validated description, or the notice
+    /// that the form cannot be sent when there is none. Only
+    /// `FormService::build` makes one.
+    pub(crate) fn human_check(widget: Option<&crate::services::human_check::Widget>) -> Self {
+        Self::new(ElementType::HumanCheck {
+            script: widget.map(|w| w.script.clone()),
+            widget_attributes: widget.map(|w| w.attributes.clone()).unwrap_or_default(),
+        })
+    }
+
     /// The value of attribute `name`, if set.
     pub fn attr(&self, name: &str) -> Option<&Value> {
         self.attributes.as_ref().and_then(|a| a.get(name))
@@ -464,6 +479,7 @@ impl FormElement {
             prefix: None,
             suffix: None,
             unit: None,
+            note: None,
             ajax: None,
             data_options: false,
             option_groups: Vec::new(),
@@ -563,6 +579,23 @@ impl FormElement {
         self.unit = Some(unit.into());
         self
     }
+
+    /// Set the note the element has besides its help text.
+    pub fn note(mut self, note: FormNote) -> Self {
+        self.note = Some(note);
+        self
+    }
+}
+
+/// A sentence that belongs to a form element besides its help text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormNote {
+    /// The HTML id it is drawn under, which its inputs are described by.
+    pub id: String,
+    /// The sentence, in English, which the template translates; `None` for an input that
+    /// another element's note describes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 /// Element type variants with type-specific configuration.
@@ -633,6 +666,23 @@ pub enum ElementType {
         /// The widget name.
         widget: String,
     },
+
+    /// The human check widget (`form.human_check`, `services::human_check`),
+    /// rendered by `form/human_check.html`. Only the kernel adds it, after
+    /// every alteration, and it takes any a plugin put on a form out first.
+    /// Its contents are the provider's description as the kernel validated
+    /// it; `script` is `None` when the description was refused, and the form
+    /// then says it cannot be sent.
+    HumanCheck {
+        /// The provider's script, an `https` URL.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        script: Option<String>,
+        /// The element's `class` and `data-*` attributes (apart from the
+        /// form element's own `attributes`, which the wrapper carries).
+        /// Always written, even empty: the template walks it.
+        #[serde(default)]
+        widget_attributes: Vec<(String, String)>,
+    },
 }
 
 impl ElementType {
@@ -654,6 +704,7 @@ impl ElementType {
             ElementType::Container => "container",
             ElementType::Input { .. } => "input",
             ElementType::Widget { .. } => "widget",
+            ElementType::HumanCheck { .. } => "human_check",
         }
     }
 }

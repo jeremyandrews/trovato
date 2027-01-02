@@ -12,6 +12,7 @@ pub mod language;
 pub mod legacy_password;
 pub mod menu;
 pub mod menu_link;
+pub mod menu_link_store;
 pub mod password_policy;
 pub mod password_reset;
 pub mod role;
@@ -34,8 +35,8 @@ pub mod workflow;
 pub use ai_provider_key::AiProviderKey;
 pub use assistant::{Conversation, STATUS_CLOSED, STATUS_OPEN, TranscriptEntry};
 pub use category::{
-    Category, CreateCategory, CreateTag, Tag, TagHierarchy, TagTreeNode, TagWithDepth,
-    UpdateCategory, UpdateTag,
+    Category, CategoryRefused, CreateCategory, CreateTag, Tag, TagHierarchy, TagTreeNode,
+    TagWithDepth, UpdateCategory, UpdateTag,
 };
 pub use comment::{Comment, CommentStatus, CreateComment, UpdateComment};
 pub use email_verification::EmailVerificationToken;

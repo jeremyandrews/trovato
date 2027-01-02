@@ -316,7 +316,8 @@ pub async fn seed(
     for (name, display_name, admin) in people.chain([("demo_admin", "Demo administrator", true)]) {
         sqlx::query(
             "INSERT INTO users (id, name, display_name, pass, mail, status, created, \
-             pass_changed) VALUES ($1, $2, $3, $4, $2 || '@example.invalid', 1, to_timestamp(1672531200), NOW())",
+             pass_changed) VALUES ($1, $2, $3, $4, $2 || '@example.invalid', 1, to_timestamp(1672531200), NOW()) \
+             RETURNING create_profiles(ARRAY[id])",
         )
         .bind(id(&format!("user:{name}")))
         .bind(name)
@@ -437,7 +438,8 @@ pub async fn seed(
                  SELECT $1, name, display_name, pass, mail, status, created, pass_changed, $3 \
                  FROM users WHERE id = $2 \
                  ON CONFLICT (id) DO UPDATE SET pass = EXCLUDED.pass, \
-                 pass_changed = EXCLUDED.pass_changed",
+                 pass_changed = EXCLUDED.pass_changed \
+                 RETURNING create_profiles(ARRAY[id])",
             )
             .bind(own)
             .bind(source)
@@ -706,6 +708,7 @@ pub async fn seed(
                     &crate::content::comment_kind::ImportedComment {
                         id: comment_id,
                         host_id: item,
+                        item_type: crate::content::comment_kind::COMMENT_TYPE,
                         parent_id: parents.last().copied(),
                         author_id: crate::services::tenant_service::site_account_id(
                             tenant,
@@ -769,22 +772,30 @@ pub async fn seed(
                 .apply(pool, tenant)
                 .await?;
             }
-            for (weight, link) in menu.link.iter().enumerate() {
-                sqlx::query(
-                    "INSERT INTO menu_link (id, menu_name, path, title, parent_id, weight, \
-                     created, changed, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, 0, 0, $7)",
-                )
-                .bind(link_id(&link.path))
-                .bind(&menu.name)
-                .bind(&link.path)
-                .bind(&link.title)
-                .bind(link.parent.as_deref().map(link_id))
-                .bind(i32::try_from(weight)?)
-                .bind(tenant)
-                .execute(pool)
+            let links = menu
+                .link
+                .iter()
+                .enumerate()
+                .map(|(weight, link)| {
+                    Ok(crate::models::MenuLink {
+                        id: link_id(&link.path),
+                        menu_name: menu.name.clone(),
+                        path: link.path.clone(),
+                        title: link.title.clone(),
+                        parent_id: link.parent.as_deref().map(link_id),
+                        weight: i32::try_from(weight)?,
+                        hidden: false,
+                        plugin: crate::plugin::names::CORE.to_string(),
+                        stage_id: crate::models::stage::LIVE_STAGE_ID,
+                        follows_page: false,
+                        created: 0,
+                        changed: 0,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            crate::models::menu_link_store::add_set(pool, tenant, &menu.name, &links)
                 .await
                 .with_context(|| format!("the {} menu of {}", menu.name, site.machine_name))?;
-            }
         }
         crate::theme::default_tiles::place(pool, tenant, &site.tile).await?;
     }

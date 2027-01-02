@@ -6,10 +6,6 @@ on a conference and follows it. You choose who may register, approve the new
 account, set how comments work on each content type, moderate them, and see
 what the site does about mail when it has no mail server.
 
-> **Coming change.** A comment is an item, with a subject and a body. Adding
-> fields of your own to comments has no screen yet; see
-> [everything-is-an-item.md](../design/everything-is-an-item.md).
-
 | | |
 | :- | :- |
 | You need | Part 5 finished, and a browser that can create a passkey |
@@ -146,8 +142,8 @@ works now.
 Dan's header has two links about him.
 
 **Account** opens `/user/profile`, the kernel's account page: username, email
-address and timezone, a password change, **Download my data (JSON)** (once an
-hour), API tokens, and **Delete my account**.
+address and timezone, how Dan wants to be told of things, a password change,
+**Download my data (JSON)** (once an hour), API tokens, and **Delete my account**.
 
 **Your profile** opens `/user/bio`, which Ritrovo's `ritrovo_forms` plugin adds:
 a short bio, which only Dan sees for now, and a link to the conferences Dan
@@ -225,6 +221,35 @@ leaves comments open on them. Edit the page type
 (`/admin/structure/types/page/edit`), set **Comments** to **Hidden: not shown,
 no new comments**, and click **Save content type**. The front page loses its
 empty thread.
+
+### Add a rating to comments
+
+A comment has a subject and a body. You can give it fields of your own, so that a
+comment on a conference also says how good it was. This is an addition you can
+skip: the rest of the part works without it, and its pictures show comments
+without a rating.
+
+The fields belong to a comment type. Every content type starts with the one
+named **Comment**, so make another and leave the pages' comments as they are:
+
+1. Open **Structure > Content types** and click **Add comment type**. Name it
+   `Review`, with the machine name `review`, and save it.
+2. On its **Manage fields** screen, add a field: label `Rating`, name `rating`,
+   type **Integer**. Open **Edit** beside it, tick **Required**, set the
+   smallest value to 1 and the largest to 5, and save.
+3. Edit **Conference**, and under **Comment settings** choose **Review** as the
+   **Comment type**. Save.
+
+The comment form on every conference now asks for a **Rating** under the comment.
+Type 6 and post it: the form comes back with what you typed and says, beside the
+field, "Rating must be at most 5." Type 4 and the thread shows the rating under
+the comment.
+
+![A comment form refusing a rating of 6](images/part-06/comment-rating-refused.png)
+
+Comments made before the change have no rating. They stay in the thread and
+their authors can still edit them. To go back, choose **Comment** again: the
+reviews keep their ratings, and new comments have none.
 
 ## Step 7: Post, reply and edit
 

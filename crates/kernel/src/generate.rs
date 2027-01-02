@@ -28,18 +28,19 @@
 //!   default) the marker is the one a site generated before the option holds;
 //! - `--menu-links` menu link items in the `main` menu, ten to a branch: one at
 //!   the top and nine under it. Of every four, three lead to a post and one to a
-//!   path; one in twenty is disabled. Pages draw their menus from the
-//!   `menu_link` table, so none of them shows yet. With `--menu-links 0` (the
-//!   default) the marker is the one a site generated before the option holds;
+//!   path; one in twenty is disabled. Pages draw
+//!   them. With `--menu-links 0` (the default) the marker is the one a site
+//!   generated before the option holds;
 //! - the site marked installed, its front page set to `/blog`;
 //! - an `account.created` security event for every account, the
 //!   administrator's with `details.admin`, in the transaction that writes them.
 //!
 //! The `trovato_blog` plugin's own gathers give the site its listing (`/blog`), term
 //! pages (`/blog/tag/<slug>`) and feeds. Search vectors are built by the
-//! item trigger as each post is written. Comments are written with the
-//! triggers that fold a comment into its post off: their text is not in the
-//! posts' search vectors.
+//! item trigger as each post is written. A comment has its search
+//! entry from the same trigger, so a search finds a post by what its comments
+//! say. The triggers that queue the post of a written comment for the static
+//! index are off.
 //!
 //! It does nothing when the same site is already there, and refuses any other
 //! database that is not empty: a different generated site, a run that did not
@@ -483,6 +484,15 @@ pub async fn generate(
     .execute(&mut *tx)
     .await
     .context("writing the administrator")?;
+    // The database held no account but the service ones, so these are the two
+    // statements' own: each with its profile.
+    sqlx::query(
+        "SELECT create_profiles(array_agg(id)) FROM users \
+         WHERE service_kind IS NULL AND name LIKE 'gen\\_%'",
+    )
+    .execute(&mut *tx)
+    .await
+    .context("writing the profiles")?;
     // The administrator holds the `administrator` role, the one privilege
     // `generate` gives, and the administrator's event says so (`admin`).
     sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -632,9 +642,9 @@ pub async fn generate(
     // Comments: comment `n` belongs to post `1 + (n - 1) % items`, so the
     // newest posts have the most, and is a second older than the one before,
     // so a post's first comment is the last of its numbers. Written as the
-    // move of the comment table writes them: with the triggers that fold a
-    // comment's words into its post off, for these statements alone, and the
-    // counts after.
+    // move of the comment table writes them: with the triggers that queue a
+    // comment's post for the static index off, for these statements alone, and
+    // the counts after.
     if comments > 0 {
         let started = Instant::now();
         let comment_sql = format!(
@@ -927,10 +937,10 @@ async fn already_generated(pool: &PgPool, wanted: &serde_json::Value) -> Result<
         );
     }
     // A migrated database starts with the anonymous user, the service accounts, the default site
-    // and the Live stage tag, and the tiles of its standard menus (items of kind 6), and nothing else
-    // any of these tables hold.
+    // and the Live stage tag, the tiles of its standard menus and the links of its
+    // first menu (items of kinds 6 and 7), and nothing else any of these tables hold.
     let has_content: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM item WHERE kind <> 6) \
+        "SELECT EXISTS (SELECT 1 FROM item WHERE kind NOT IN (6, 7)) \
          OR EXISTS (SELECT 1 FROM users WHERE id <> '00000000-0000-0000-0000-000000000000' AND service_kind IS NULL) \
          OR EXISTS (SELECT 1 FROM category_tag WHERE id <> $1) \
          OR EXISTS (SELECT 1 FROM file_managed) \

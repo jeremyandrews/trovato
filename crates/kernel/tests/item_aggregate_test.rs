@@ -283,7 +283,7 @@ async fn stage(app: &TestApp, prefix: &str) -> Uuid {
             "DELETE FROM stage_item_revision WHERE stage_id = $1",
             "DELETE FROM stage_deletion WHERE stage_id = $1",
             "DELETE FROM url_alias WHERE stage_id = $1",
-            "DELETE FROM menu_link WHERE stage_id = $1",
+            "DELETE FROM item WHERE kind = 7 AND stage_id = $1",
             "DELETE FROM item WHERE stage_id = $1",
             "DELETE FROM stage_publish WHERE stage_id = $1",
             "DELETE FROM stage_config WHERE tag_id = $1",
@@ -968,7 +968,7 @@ fn the_tag_page_pages_by_cursor_with_no_total() {
             .expect("register the gather");
         let pool = app.db.clone();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+            let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
                 .bind(&query_id)
                 .execute(&pool)
                 .await;
@@ -1329,10 +1329,7 @@ fn numbered_and_offset_tag_reads_keep_the_counted_path() {
 #[test]
 fn the_keyset_read_visits_one_page_at_a_deep_cursor() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("bg11p7_plans").await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("migrate");
+        let db = common::migrated_db::migrated_scratch_db("bg11p7_plans").await;
         let pool = db.pool();
         let tenant: Uuid = sqlx::query_scalar("SELECT id FROM tenant ORDER BY created LIMIT 1")
             .fetch_one(pool)

@@ -1,0 +1,110 @@
+<div class="comment-page comment-page--edit">
+    <h1>Edit comment</h1>
+    <p class="comment-page__item"><a href="&#x2F;item&#x2F;ID">On HOST</a></p>
+
+    
+    
+
+<article class="comment" id="comment-ID">
+    <h2 class="comment__heading">
+        <span class="comment__author">WRITER</span>
+        <time>WHEN</time>
+        <span class="comment__subject">Said</span>
+    </h2>
+    
+    <div class="comment__body">
+        First remark 
+    </div>
+    
+</article>
+
+    
+
+    
+    
+
+    
+    <form id="comment_edit" action="/comment/ID/edit" method="post" class="form comment-form" data-form-pipeline>
+    
+    <input type="hidden" name="_token" value="TOKEN">
+    <input type="hidden" name="_form_build_id" value="BUILD">
+    
+
+    
+
+    
+
+    
+
+    <div class="form-item form-item--textfield">
+    
+    <label for="subject" class="form-item__label">
+        Subject (optional)
+    </label>
+    
+
+     
+
+    <input
+        type="text"
+        id="subject"
+        name="subject"
+        class="form-text"
+        value="Said"
+        
+        
+        
+        maxlength="255"
+        
+        
+        
+    >
+
+     
+
+    
+
+    
+</div>
+<div class="form-item form-item--textarea">
+    
+    <label for="body" class="form-item__label">
+        Comment
+    </label>
+    
+
+     
+
+    <textarea
+        id="body"
+        name="body"
+        class="form-textarea"
+        rows="8"
+        
+        
+        
+        
+        
+    >First remark</textarea>
+
+     
+
+    
+
+    
+</div>
+<div class="form-actions">
+    <button
+        type="submit"
+        id="op"
+        name="op"
+        class="form-submit button button--primary"
+        
+        
+    >
+        Save
+    </button>
+    <a href="/item/ID#comment-ID" class="button">Cancel</a> 
+</div>
+ 
+</form>

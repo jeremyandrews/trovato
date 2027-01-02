@@ -29,10 +29,6 @@ pub fn network_only(entity_type: &str) -> Option<&'static str> {
         ),
         entity_types::LANGUAGE => Some("languages are the network's"),
         entity_types::STAGE => Some("stages are the network's"),
-        entity_types::LENS => Some("display lenses are keyed by type name alone, so the network's"),
-        entity_types::SEARCH_FIELD_CONFIG => {
-            Some("search field configurations are keyed by type name alone, so the network's")
-        }
         entity_types::VOTE_KIND => Some("vote kinds are the network's"),
         _ => None,
     }
@@ -133,6 +129,13 @@ fn holders_sql(entity_type: &str) -> Option<(&'static str, bool)> {
                 true,
             ));
         }
+        // Nor a gather's id.
+        entity_types::GATHER_QUERY => {
+            return Some((
+                "SELECT query_id, tenant_id FROM site_gather_query WHERE query_id = ANY($1)",
+                true,
+            ));
+        }
         entity_types::TEXT_FORMAT => {
             return Some((
                 "SELECT format, tenant_id FROM site_text_format WHERE format = ANY($1) \
@@ -140,12 +143,39 @@ fn holders_sql(entity_type: &str) -> Option<(&'static str, bool)> {
                 true,
             ));
         }
-        entity_types::CATEGORY => "SELECT id, tenant_id FROM category WHERE id = ANY($1)",
+        entity_types::CATEGORY => {
+            return Some((
+                "SELECT id, tenant_id FROM category WHERE id = ANY($1)",
+                true,
+            ));
+        }
+        // Nor a lens's, or a weight's: what is shipped is read until the site
+        // writes its own.
+        entity_types::LENS => {
+            return Some((
+                "SELECT item_type || '.' || lens, tenant_id FROM site_lens_config \
+                 WHERE item_type || '.' || lens = ANY($1)",
+                true,
+            ));
+        }
+        // A shipped weight that a site's own set leaves out is that site's to
+        // have taken away.
+        entity_types::SEARCH_FIELD_CONFIG => {
+            return Some((
+                "SELECT id::text, tenant_id FROM site_search_field_config \
+                 WHERE id::text = ANY($1) AND field_name <> '' \
+                 UNION ALL \
+                 SELECT c.id::text, o.tenant_id FROM search_field_config c \
+                 JOIN site_search_field_config o ON o.item_type = c.bundle AND o.field_name = '' \
+                 WHERE c.id::text = ANY($1) AND NOT c.superseded \
+                   AND NOT EXISTS (SELECT 1 FROM site_search_field_config f \
+                                   WHERE f.tenant_id = o.tenant_id AND f.item_type = c.bundle \
+                                     AND f.field_name = c.field_name)",
+                true,
+            ));
+        }
         entity_types::TAG => {
             "SELECT id::text, tenant_id FROM category_tag_rows WHERE id::text = ANY($1)"
-        }
-        entity_types::GATHER_QUERY => {
-            "SELECT query_id, tenant_id FROM gather_query WHERE query_id = ANY($1)"
         }
         entity_types::URL_ALIAS => {
             "SELECT id::text, tenant_id FROM url_alias WHERE id::text = ANY($1)"
@@ -169,7 +199,7 @@ fn holders_sql(entity_type: &str) -> Option<(&'static str, bool)> {
             ));
         }
         entity_types::MENU_LINK => {
-            "SELECT id::text, tenant_id FROM menu_link WHERE id::text = ANY($1)"
+            "SELECT id::text, tenant_id FROM item WHERE id::text = ANY($1) AND kind = 7"
         }
         _ => return None,
     };
@@ -240,36 +270,6 @@ pub struct Holders {
     pub network: HashSet<String>,
     /// Keys stored on another site.
     pub other_site: HashSet<String>,
-}
-
-/// The machine names, of `names`, that a tile of another site or the network
-/// holds and none of this site's does: a new tile may not take one. A theme
-/// places a tile of the same name on every site using it, so the site's own
-/// tile of that name can always be imported again. The tiles every site is made
-/// with hold their names from nobody (`services::standard_menus`).
-pub async fn tile_names_held_elsewhere(
-    pool: &PgPool,
-    site: Uuid,
-    names: &[String],
-) -> Result<HashSet<String>> {
-    let held: Vec<String> = sqlx::query_scalar(
-        "SELECT p.machine_name FROM tile_placement p \
-         WHERE p.machine_name = ANY($1) AND p.tenant_id <> $2 AND p.machine_name <> ALL($3) \
-         AND NOT EXISTS (SELECT 1 FROM tile_placement own \
-                         WHERE own.machine_name = p.machine_name AND own.tenant_id = $2)",
-    )
-    .bind(names)
-    .bind(site)
-    .bind(
-        crate::services::standard_menus::ALL
-            .iter()
-            .map(|menu| menu.tile)
-            .collect::<Vec<_>>(),
-    )
-    .fetch_all(pool)
-    .await
-    .context("failed to read which sites hold these tile machine names")?;
-    Ok(held.into_iter().collect())
 }
 
 #[cfg(test)]

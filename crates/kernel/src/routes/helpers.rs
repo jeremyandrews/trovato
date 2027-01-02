@@ -481,7 +481,7 @@ async fn inject_site_context_with_sections_boxed(
     // theme has always had keeps its shape; `menus_by_name` and
     // `menus_by_parent` are the same links as trees.
     //
-    // `main_menu_owned` says whether the site has a `menu_link` main menu at
+    // `main_menu_owned` says whether the site has a `main` menu of its own at
     // all, which is what decides that the plugin menu is not drawn. Without it
     // a viewer who may follow none of the links would get the plugin menu the
     // site replaced, rather than the site's menu with nothing in it.
@@ -936,6 +936,7 @@ async fn render_admin_template_boxed(
         context.insert("csrf_token", &token);
     }
     add_site_problems_banner(state, viewer, &mut context);
+    add_second_factor_banner(state, viewer, &mut context).await;
     // Where this viewer works, and the switcher (B431), for a holder of
     // `use stages`: once per page.
     if let Some(session) = super::flash::request_session()
@@ -980,6 +981,37 @@ pub fn add_site_problems_banner(
                 "host": crate::site_problems::request_public_host(),
             }),
         );
+    }
+}
+
+/// Tell the people who manage roles or the site, on every admin page, that
+/// nobody can set up a second factor where this request is, so the one that
+/// administrators and site owners need by default is not asked for (B676):
+/// sets `second_factor_unasked` to the warning for `page--admin.html`, on a
+/// kernel admin page and a plugin's alike. The cheap checks come first: a
+/// server with `ENCRYPTION_KEY`, or a viewer who would not see it, reads
+/// neither the site's passkey address nor the database.
+pub async fn add_second_factor_banner(
+    state: &AppState,
+    viewer: &UserContext,
+    context: &mut tera::Context,
+) {
+    if state.secret_box().is_some()
+        || !(viewer.can("administer site")
+            || viewer.can(crate::services::people::permission_here()))
+    {
+        return;
+    }
+    let here = state.factors_here();
+    match crate::services::second_factor::defaults_unasked(state.db(), here).await {
+        Ok(true) => context.insert(
+            "second_factor_unasked",
+            crate::services::second_factor::DEFAULTS_UNASKED,
+        ),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read whether a second factor goes unasked");
+        }
     }
 }
 
@@ -2360,16 +2392,10 @@ async fn resolve_item_references(
     }
     let ids: Vec<Uuid> = wanted.iter().map(|(_, id)| *id).collect();
     let loaded = match state.items().load_many(&ids).await {
-        // A menu link or a translation is no item a page shows, as
-        // `ItemService::load_shown` decides for a single item.
+        // As `ItemService::load_shown` decides for a single item.
         Ok(items) => items
             .into_iter()
-            .filter(|item| {
-                !matches!(
-                    item.kind,
-                    crate::content::kind::MENU_LINK_CODE | crate::content::kind::TRANSLATION_CODE
-                )
-            })
+            .filter(|item| crate::content::kind::shown_alone(item.kind))
             .collect(),
         Err(e) => {
             tracing::warn!(error = %e, "failed to load a page's referenced items");
@@ -2426,6 +2452,7 @@ async fn resolve_item_references(
                     }),
                 type_label: None,
                 excerpt: None,
+                comment: item.kind == crate::content::kind::COMMENT_CODE,
             },
             item_type: item.item_type.clone(),
             title: item.title.clone(),

@@ -495,8 +495,7 @@ async fn archive_round_trip(s3: bool) {
     trovato_test_utils::env::load_dotenv();
     // Initialize the shared fixture's once-only migration on its own database.
     common::ensure_database_migrated(&trovato_test_utils::env::database_url()).await;
-    let db = trovato_test_utils::ScratchDb::create("export").await;
-    trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+    let db = common::migrated_db::migrated_scratch_db("export").await;
     let tmp = tempfile::tempdir().unwrap();
     // Boxed: the app builder's future is large, and held in this test's own
     // future it overflows the test thread's 2 MiB stack in a debug build.
@@ -607,6 +606,7 @@ async fn archive_round_trip(s3: bool) {
         retention_hours: 168,
         dispatcher: app.state.tap_dispatcher().clone(),
         tap_services: app.state.tap_services().clone(),
+        permissions: app.state.permissions().clone(),
     };
     worker.run().await.unwrap();
     let parts: serde_json::Value = sqlx::query_scalar(

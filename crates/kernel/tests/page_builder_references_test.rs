@@ -530,6 +530,65 @@ fn a_reference_to_a_translation_item_is_left_out() {
     });
 }
 
+/// A profile is shown at its account's page, to those who may see it there, never as
+/// a card: an editor may type its id, and the viewer here may see every profile.
+#[test]
+fn a_reference_to_a_profile_is_left_out() {
+    run_test(async {
+        let site = Site::new().await;
+        let original = site.post("original", json!({})).await;
+        let account = app()
+            .state
+            .users()
+            .create(
+                trovato_kernel::models::CreateUser {
+                    name: format!("{}_ada", site.marker),
+                    password: "test-password-123".to_string(),
+                    mail: format!("{}@example.com", site.marker),
+                    display_name: String::new(),
+                },
+                &admin(),
+                "admin",
+            )
+            .await
+            .expect("an account")
+            .id;
+        let db = app().db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(account)
+                .execute(&db)
+                .await;
+        });
+        let profile: Uuid =
+            sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1 AND kind = 4")
+                .bind(account)
+                .fetch_one(&app().db)
+                .await
+                .expect("its profile");
+        let page = site
+            .page(
+                layout(vec![card_grid(&[original, profile], json!({}))]),
+                json!({}),
+            )
+            .await
+            .unwrap();
+        let (_, cookies) = common::user_holding(
+            app(),
+            "pbr_sees",
+            &["access content", "access user profiles", "administer users"],
+        )
+        .await;
+        let html = view(page, &cookies).await;
+        assert!(
+            html.contains(&format!("{} original", site.marker)),
+            "{html}"
+        );
+        assert!(!html.contains(&format!("/item/{profile}")), "{html}");
+        assert!(!html.contains(&format!("{}_ada", site.marker)), "{html}");
+    });
+}
+
 #[test]
 fn a_page_with_thirty_item_references_draws_all_thirty() {
     run_test(async {

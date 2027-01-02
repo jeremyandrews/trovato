@@ -9,4 +9,7 @@
 {% if link %}{{ link | safe }} {# SAFE: kernel form renderer escapes all labels and values #}{% endif %}
 {% if unlink %}{{ unlink | safe }} {# SAFE: kernel form renderer escapes all labels and values #}{% endif %}
 </div>
+{# Asks for a passkey before the form is sent, when that is the proof the
+   account gives: static/js/account-proof.js. #}
+<script src="/static/js/account-proof.js?v={{ asset_version() }}" defer></script>
 {% endblock %}

@@ -207,9 +207,9 @@ impl Site {
     }
 
     async fn link_id(&self, path: &str) -> Uuid {
-        sqlx::query_scalar(
-            "SELECT id FROM menu_link WHERE tenant_id = $1 AND menu_name = 'main' AND path = $2",
-        )
+        sqlx::query_scalar(common::menu_links::sql(
+            "SELECT id FROM {links} l WHERE tenant_id = $1 AND menu_name = 'main' AND path = $2",
+        ))
         .bind(self.tenant)
         .bind(path)
         .fetch_optional(&app().db)
@@ -221,10 +221,10 @@ impl Site {
 
 /// A tenant's live `main` menu: title, path and weight, in order.
 async fn main_menu(db: &PgPool, tenant: Uuid) -> Vec<(String, String, i32)> {
-    sqlx::query_as(
-        "SELECT title, path, weight FROM menu_link \
+    sqlx::query_as(common::menu_links::sql(
+        "SELECT title, path, weight FROM {links} l \
          WHERE tenant_id = $1 AND menu_name = 'main' AND stage_id = $2 ORDER BY weight, title",
-    )
+    ))
     .bind(tenant)
     .bind(LIVE_STAGE_ID)
     .fetch_all(db)
@@ -275,9 +275,9 @@ async fn put_link(tenant: Uuid, menu: &str, path: &str) -> Uuid {
 
 /// Every stored link, to show that a refused change stored nothing.
 async fn all_links(tenant: Uuid) -> Vec<(Uuid, String, String, Option<Uuid>, i32)> {
-    sqlx::query_as(
-        "SELECT id, title, path, parent_id, weight FROM menu_link WHERE tenant_id = $1 ORDER BY id",
-    )
+    sqlx::query_as(common::menu_links::sql(
+        "SELECT id, title, path, parent_id, weight FROM {links} l WHERE tenant_id = $1 ORDER BY id",
+    ))
     .bind(tenant)
     .fetch_all(&app().db)
     .await
@@ -758,9 +758,9 @@ fn an_owner_reaches_no_other_sites_links() {
             before.push(all_links(tenant).await);
         }
         let network_row = |id: Uuid| async move {
-            sqlx::query_as::<_, (String, Option<Uuid>)>(
-                "SELECT title, parent_id FROM menu_link WHERE id = $1",
-            )
+            sqlx::query_as::<_, (String, Option<Uuid>)>(common::menu_links::sql(
+                "SELECT title, parent_id FROM {links} l WHERE id = $1",
+            ))
             .bind(id)
             .fetch_one(&app().db)
             .await
@@ -1133,7 +1133,7 @@ fn a_site_restores_its_exported_menu() {
         );
         for sql in [
             common::tiles::REMOVE_OF_SITE,
-            "DELETE FROM menu_link WHERE tenant_id = $1",
+            "DELETE FROM item WHERE kind = 7 AND tenant_id = $1",
         ] {
             sqlx::query(sql)
                 .bind(a.tenant)
@@ -1149,9 +1149,9 @@ fn a_site_restores_its_exported_menu() {
     });
 }
 
-/// The network's own export holds no other site's seeded menu, which no
-/// database could load beside its own, and loading it back takes nothing from
-/// the main site for another site's links.
+/// The network's own export holds no other site's menu, seeded or not: it is the
+/// main site's. Loading a set with another site's links takes nothing from the main
+/// site for them.
 #[test]
 fn a_network_export_leaves_out_the_sites_seeded_menus() {
     run_test(async {
@@ -1170,7 +1170,7 @@ fn a_network_export_leaves_out_the_sites_seeded_menus() {
                 .await
                 .unwrap();
         }
-        insert_link(pool, site, "main", "/made-by-hand", false).await;
+        insert_link(pool, site, "main", "/made-by-hand").await;
         let storage = DirectConfigStorage::new(pool.clone());
         let dir = tempfile::tempdir().unwrap();
         config_yaml::export_config(&storage, pool, dir.path(), false)
@@ -1185,20 +1185,28 @@ fn a_network_export_leaves_out_the_sites_seeded_menus() {
                 })
                 .count()
         };
-        // The main site's seeded link and the one the site's owner made; the main
-        // site's own tiles, the main menu's and those of the menus every site has
+        // The main site's seeded link, and not the one the other site's owner made; the
+        // main site's own tiles, the main menu's and those of the menus every site has
         // a tile for.
-        assert_eq!((count("menu_link."), count("tile.")), (2, 4));
+        assert_eq!((count("menu_link."), count("tile.")), (1, 4));
 
         // A set with that site's link alone replaces nothing of the main site's.
+        let own = tempfile::tempdir().unwrap();
+        tenant_scope::scope(
+            scope_of(site),
+            config_yaml::export_config(&storage, pool, own.path(), false),
+        )
+        .await
+        .expect("export the site");
         let only = tempfile::tempdir().unwrap();
-        for file in std::fs::read_dir(dir.path()).unwrap() {
+        for file in std::fs::read_dir(own.path()).unwrap() {
             let file = file.unwrap().path();
             let text = std::fs::read_to_string(&file).unwrap_or_default();
             if text.contains("/made-by-hand") {
                 std::fs::copy(&file, only.path().join(file.file_name().unwrap())).unwrap();
             }
         }
+        assert_eq!(std::fs::read_dir(only.path()).unwrap().count(), 1);
         config_yaml::import_config(&storage, pool, only.path(), false)
             .await
             .expect("import it back");
@@ -1263,7 +1271,8 @@ async fn migrate(pool: &PgPool, limit: Option<i64>) {
     migrator.run(pool).await.expect("migrate");
 }
 
-async fn insert_link(pool: &PgPool, tenant: Uuid, menu: &str, path: &str, hidden: bool) {
+/// A link of a site made before menu links were items.
+async fn insert_old_link(pool: &PgPool, tenant: Uuid, menu: &str, path: &str, hidden: bool) {
     sqlx::query(
         "INSERT INTO menu_link (id, menu_name, path, title, hidden, created, changed, tenant_id) \
          VALUES (gen_random_uuid(), $2, $3, 'Theirs', $4, 0, 0, $1)",
@@ -1277,9 +1286,16 @@ async fn insert_link(pool: &PgPool, tenant: Uuid, menu: &str, path: &str, hidden
     .expect("a link from before");
 }
 
+async fn insert_link(pool: &PgPool, tenant: Uuid, menu: &str, path: &str) {
+    common::menu_links::put(
+        pool,
+        &[common::menu_links::Link::new(tenant, menu, path, "Theirs")],
+    )
+    .await;
+}
+
 type Rows = Vec<Vec<Value>>;
 
-const LINKS: &str = "SELECT to_jsonb(m) FROM menu_link m ORDER BY id";
 const PLACED_NAMES: &str = "SELECT to_jsonb(c) FROM site_config c \
      WHERE key = 'theme_tiles_placed' ORDER BY tenant_id";
 
@@ -1288,8 +1304,7 @@ async fn everything(pool: &PgPool) -> Rows {
     all_of(
         pool,
         &[
-            LINKS,
-            "SELECT to_jsonb(i) FROM item i WHERE kind = 6 ORDER BY id",
+            "SELECT to_jsonb(i) FROM item i WHERE kind IN (6, 7) ORDER BY id",
             "SELECT to_jsonb(p) FROM tile_placement p ORDER BY id",
             PLACED_NAMES,
         ],
@@ -1297,10 +1312,12 @@ async fn everything(pool: &PgPool) -> Rows {
     .await
 }
 
-/// [`everything`] in a database where a tile was a row of `tile`.
+/// [`everything`] in a database where a tile and a link were rows of `tile` and
+/// `menu_link`.
 async fn everything_before_the_move(pool: &PgPool) -> Rows {
+    let links = "SELECT to_jsonb(m) FROM menu_link m ORDER BY id";
     let tiles = "SELECT to_jsonb(t) FROM tile t ORDER BY id";
-    all_of(pool, &[LINKS, tiles, PLACED_NAMES]).await
+    all_of(pool, &[links, tiles, PLACED_NAMES]).await
 }
 
 async fn all_of(pool: &PgPool, reads: &[&'static str]) -> Rows {
@@ -1358,9 +1375,9 @@ fn existing_sites_are_given_a_main_menu_once() {
         .execute(pool)
         .await
         .expect("the site's choice");
-        insert_link(pool, owned, "main", "/theirs", false).await;
-        insert_link(pool, hidden_only, "main", "/hidden", true).await;
-        insert_link(pool, footer_only, "footer", "/imprint", false).await;
+        insert_old_link(pool, owned, "main", "/theirs", false).await;
+        insert_old_link(pool, hidden_only, "main", "/hidden", true).await;
+        insert_old_link(pool, footer_only, "footer", "/imprint", false).await;
         let mut owners = BTreeSet::new();
         for (tenant, local) in [
             (bare, "owner"),
@@ -1385,7 +1402,14 @@ fn existing_sites_are_given_a_main_menu_once() {
                 owners.insert(id);
             }
         }
-        let network_before = main_menu(pool, DEFAULT_TENANT_ID).await;
+        let network_before: Vec<(String, String, i32)> = sqlx::query_as(
+            "SELECT title, path, weight FROM menu_link \
+             WHERE tenant_id = $1 AND menu_name = 'main' ORDER BY weight, title",
+        )
+        .bind(DEFAULT_TENANT_ID)
+        .fetch_all(pool)
+        .await
+        .unwrap();
         let tiles_before: i64 = sqlx::query_scalar("SELECT count(*) FROM tile")
             .fetch_one(pool)
             .await
@@ -1541,7 +1565,7 @@ fn the_main_site_is_given_a_menu_once() {
         assert_eq!(main_nav(&page), ["/"], "{page}");
         assert_eq!(main_menu(db.pool(), DEFAULT_TENANT_ID).await, [home()]);
         for sql in [
-            "DELETE FROM menu_link WHERE menu_name = 'main'",
+            "DELETE FROM item WHERE kind = 7 AND menu_name = 'main'",
             "DELETE FROM item WHERE id IN \
              (SELECT tile_id FROM tile_placement WHERE machine_name = 'main_menu')",
         ] {
@@ -1561,7 +1585,7 @@ fn the_main_site_is_given_a_menu_once() {
 fn a_main_site_with_a_menu_keeps_it() {
     run_test(async {
         let db = installed_db("bg79_own").await;
-        insert_link(db.pool(), DEFAULT_TENANT_ID, "main", "/theirs", false).await;
+        insert_link(db.pool(), DEFAULT_TENANT_ID, "main", "/theirs").await;
         let host = [
             ("TENANT_RESOLUTION_METHOD", "host"),
             ("NETWORK_HOST", NETWORK_HOST),
@@ -1569,7 +1593,7 @@ fn a_main_site_with_a_menu_keeps_it() {
         ];
         let page = front_page_of_a_server(&db, &host, NETWORK_HOST).await;
         assert_eq!(main_nav(&page), ["/theirs"], "{page}");
-        sqlx::query("DELETE FROM menu_link")
+        sqlx::query("DELETE FROM item WHERE kind = 7")
             .execute(db.pool())
             .await
             .unwrap();

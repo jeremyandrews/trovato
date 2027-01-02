@@ -43,8 +43,8 @@ A `QueryDefinition` has these parts. Every one but `base_table` is optional.
 | `includes` | Named sub-queries nested into each result row. |
 | `stage_aware` | Whether the base table has a `stage_id` column. True by default; false for tables such as `users` or `role`. |
 | `access` | A permission needed to run the gather at all. |
-| `network_wide` | On a hosted network, marks a gather that deliberately lists every site's rows. |
-| `kinds` | The kinds of item a gather over `item` lists, by name: `content`, `comment`, `tag`, `form`, `profile`. Absent or empty is `["content"]`, so a stored gather without the key lists content only. A name of an invalid shape is refused when the definition is validated and an unregistered name (not a row of `item_kind`) when the gather is saved. A row of another kind than content is decided by its kind's own access rule: a gather of `comment` alone shows each comment its item's page would show, and beside `content` it adds none. A gather over another base table ignores it. The query builder adds the predicate as literal SQL (`item.kind = 0`, or `item.kind IN (SELECT code FROM item_kind WHERE name IN (...))` for an explicit list), beside the stage and status conditions. |
+| `network_wide` | On a hosted network, marks a gather that deliberately lists every site's rows. Fields that comment types add are hidden in it from everyone but an administrator of the network. |
+| `kinds` | The kinds of item a gather over `item` lists, by name: `content`, `comment`, `tag`, `form`, `profile`. Absent or empty is `["content"]`, so a stored gather without the key lists content only. A name of an invalid shape is refused when the definition is validated and an unregistered name (not a row of `item_kind`) when the gather is saved. A row of another kind than content is decided by its kind's own access rule: a gather of `comment` alone shows each comment its item's page would show, and beside `content` it adds none. A `Link` field of a comment or a profile that names an item reads as empty for everybody in filters, sorts, parts of the value, joins, includes and filter choices, and a comment that holds one, or a value its type has no field for, is without fields in a filter or a sort on the whole of `fields`; a row of the comment or the profile itself shows the link to who may open the item. A gather over another base table ignores it. The query builder adds the predicate as literal SQL (`item.kind = 0`, or `item.kind IN (SELECT code FROM item_kind WHERE name IN (...))` for an explicit list), beside the stage and status conditions. |
 
 A filter has a `field`, an `operator`, a `value`, and optionally `exposed`
 with an `exposed_label` and `widget`, which turn it into a control the visitor
@@ -450,7 +450,7 @@ not cached, because they depend on the viewer.
 A gather definition may carry `access.permission`. When it does, every path that
 serves the registered gather (its page and aliases, route aliases, feed, JSON API,
 query listing and the MCP tool) calls `gather::authorize_gather` before running
-the query, and menu drawing calls it for any `menu_link` whose address serves the
+the query, and menu drawing calls it for any menu link whose address serves the
 gather. A lightweight-record gather that declares no permission requires
 `access content`. This is a gate in front of the query; item access still filters
 the rows of a gather the viewer may run. The plugin author's view is in
@@ -845,6 +845,14 @@ anonymous viewer matches nothing), `ColumnIsTrue { column }`, and
 `GATHER_DENIED_TABLES` always wins: a denied table such as `users` cannot be
 registered, and one registered by mistake is never found. A plugin's own
 tables keep working through the plugin table allowlist, outside the registry.
+
+One rule stands outside the registry, so no registration can take it away: a
+row of `item` or `item_translation` that a relationship reaches is never an
+account's profile nor a translation of one, for any viewer
+(`GatherQueryBuilder::relationship_predicates`). SQL that a gather writes beside
+a definition's relationships names its own tables with a space in the name
+(`"the original"`), which no relationship can have, so none can take the place of
+the row the rule reads.
 
 Validation (`validate_definition_with`) checks every new key and names the
 offending relationship: identifiers, known aliases, mode rules, the column

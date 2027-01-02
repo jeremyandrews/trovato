@@ -86,22 +86,24 @@ async fn before_the_move(label: &str, default_types: bool) -> ScratchDb {
     let db = ScratchDb::create(label).await;
     let pool = db.pool();
     previous_release().await.run(pool).await.unwrap();
-    // The fixture makes its site with today's code, which reads this column.
-    // The upgrade adds it again, which changes nothing.
-    let column = std::fs::read_dir(migrations_dir())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| {
-            p.to_string_lossy()
-                .ends_with("_role_requires_second_factor.sql")
-        })
-        .expect("the migration that adds the column");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        std::fs::read_to_string(column).unwrap(),
-    ))
-    .execute(pool)
-    .await
-    .unwrap();
+    // The fixture makes its site with today's code, which reads and writes
+    // these columns. The upgrade adds them again, which changes nothing.
+    for suffix in [
+        "_role_requires_second_factor.sql",
+        "_second_factor_by_default.sql",
+    ] {
+        let column = std::fs::read_dir(migrations_dir())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().ends_with(suffix))
+            .expect("the migration that adds the column");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(
+            std::fs::read_to_string(column).unwrap(),
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
     // The type as `tap_item_info` declared it and the registry stored it.
     item_type(
         pool,
@@ -1378,9 +1380,8 @@ async fn old_media_items_take_their_files_back_and_still_save() {
 /// permission from it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fresh_install_has_no_grid_and_no_old_permission() {
-    let db = ScratchDb::create("bg15f_fresh").await;
+    let db = common::migrated_db::migrated_scratch_db("bg15f_fresh").await;
     let pool = db.pool();
-    trovato_kernel::db::run_migrations(pool).await.unwrap();
     let types: i64 = sqlx::query_scalar("SELECT count(*) FROM item_type WHERE kind = 'media'")
         .fetch_one(pool)
         .await

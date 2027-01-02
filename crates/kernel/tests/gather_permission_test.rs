@@ -157,7 +157,7 @@ async fn protected_gather(app: &TestApp, prefix: &str) -> Fixture {
     let pool = app.db.clone();
     let id = query.query_id.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+        let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
             .bind(&id)
             .execute(&pool)
             .await;
@@ -429,24 +429,27 @@ fn feed_refuses_without_the_permission_and_serves_the_holder() {
 /// which would reach into tests running beside this one.
 async fn footer_link(app: &TestApp, path: &str, title: &str, parent: Option<Uuid>) -> Uuid {
     let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO menu_link (id, menu_name, path, title, parent_id, weight, hidden, plugin, \
-         stage_id, created, changed) VALUES ($1, 'footer', $2, $3, $4, 0, false, 'core', $5, 0, 0)",
+    common::menu_links::put(
+        &app.db,
+        &[common::menu_links::Link {
+            id,
+            parent_id: parent,
+            ..common::menu_links::Link::new(
+                trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                "footer",
+                path,
+                title,
+            )
+        }],
     )
-    .bind(id)
-    .bind(path)
-    .bind(title)
-    .bind(parent)
-    .bind(LIVE_STAGE_ID)
-    .execute(&app.db)
-    .await
-    .expect("insert footer link");
+    .await;
     let pool = app.db.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM menu_link WHERE id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
             .bind(id)
             .execute(&pool)
-            .await;
+            .await
+            .expect("remove the links");
     });
     id
 }

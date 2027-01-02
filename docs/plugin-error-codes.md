@@ -77,7 +77,7 @@ and redirect re-validation remain out of scope and are not widened by this surfa
 
 ## Item API Errors
 
-`get-item`, `save-item`, `delete-item`, `query-items` and, since B80,
+`get-item`, `save-item`, `delete-item`, `query-items`,
 `list-translations`, `save-translation` and `delete-translation` (SDK: `get_item`,
 `save_item`, `delete_item`, `query_items`, `list_translations`,
 `save_translation`, `delete_translation`). They also return the general codes
@@ -95,7 +95,7 @@ returns `-14` for a language the site does not have, or the item's own, and
 | -65 | `ERR_ITEM_INVALID_FIELDS` | `save-item` was refused by the field value check every item write runs: a field holds more values than its `cardinality` allows, or a `CategoryReference` field holds something that is not a tag of its category. Also the answer for an item that is not content saved in a stage or moved to one. Nothing was written | Send no more values than the field's cardinality, and only tag ids of the field's category, as a list |
 | -67 | `ERR_ITEM_SEARCH_IDS_TOO_MANY` | `search-items` was given more than 10,000 `item_ids` to restrict the search to. Nothing was searched; the list is refused, never truncated | Search in slices, or restrict by something the search itself can narrow (`types`) |
 | -68 | `ERR_ITEM_VISIBLE_IDS_TOO_MANY` | `visible-items` was given more than 1,000 item ids. Nothing was decided; the list is refused, never truncated | Ask in slices of at most 1,000 ids |
-| -69 | `ERR_ITEM_CHANGED` | `save-item` named an `expected_revision_id` that is no longer the item's latest revision: somebody saved the item after the plugin read it. Nothing was written | Read the item again and decide again on what it says now, a few times at most: an item with a draft ahead of its published revision answers this until the draft is published or discarded |
+| -69 | `ERR_ITEM_CHANGED` | `save-item` named an `expected_revision_id` that is no longer the item's latest revision: somebody saved the item after the plugin read it. Nothing was written. Also a save of a profile, or a save or a deletion of a translation of one, while somebody changes or deletes its account or the writer's | Read the item again and decide again on what it says now, a few times at most: an item with a draft ahead of its published revision answers this until the draft is published or discarded. For a profile, try again later, and not inside `tap_user_delete`: the deletion waits for the tap |
 | -78 | `ERR_ITEM_ADDRESS_TAKEN` | `save-item` asked for an `address` that is one of the kernel's own paths or another page's address on the item's stage. Nothing was written, unless another request took it between the check and the write: then the item is saved without it | Ask for another address |
 
 ## Text Format Errors
@@ -246,7 +246,7 @@ returns for a malformed message (-52), no SMTP host (-50), a failed delivery
 |------|----------|---------|----------|
 | -56 | `ERR_MAIL_USERS_DENIED` | The plugin does not declare `mail_users = true` under `[capabilities]` | Declare it, if the plugin needs to mail members |
 | -57 | `ERR_MAIL_RECIPIENT_UNAVAILABLE` | No such user, the user is blocked, or the user has no address (one code for all three) | Do not retry |
-| -58 | `ERR_MAIL_OPTED_OUT` | The member unsubscribed from this plugin's mail | Do not retry; the member can resubscribe from their account page |
+| -58 | `ERR_MAIL_OPTED_OUT` | The member unsubscribed from this plugin's mail, or wants no notifications by mail at all | Do not retry; the member can change both on their account page |
 | -59 | `ERR_MAIL_ADDRESS_DENIED` | `send-to-address` without both grants: the `mail_addresses = true` capability and the operator's `PLUGIN_MAIL_ADDRESS_ALLOW` (one code for both) | Declare the capability and ask the operator to name the plugin |
 | -66 | `ERR_MAIL_ADDRESS_INVALID` | The address is not exactly one plain mailbox (display name, list, control character, over 254 bytes, or not an address) | Fix the address; do not retry unchanged |
 

@@ -56,6 +56,13 @@ pub async fn export_my_data(State(state): State<AppState>, session: Session) -> 
     // Plugins answer before a connection is taken, so a slow one never holds
     // a pooled connection.
     let plugins = Box::pin(crate::services::data_export::plugin_data(&context, user.id)).await;
+    let viewable = Box::pin(crate::services::data_export::viewable_fields(
+        state.db(),
+        Some(state.items().clone()),
+        state.permissions(),
+        &user,
+    ))
+    .await;
     let Ok(mut conn) = state.db().acquire().await else {
         return super::helpers::render_server_error("Failed to read account content.");
     };
@@ -63,7 +70,9 @@ pub async fn export_my_data(State(state): State<AppState>, session: Session) -> 
         &mut conn,
         state.session_registry(),
         &base_url,
+        state.items().field_guard_missing(),
         plugins,
+        &viewable,
         &Default::default(),
         &user,
         &mut body,
@@ -125,9 +134,10 @@ const PAGE: &str = "/user/data-export";
 
 async fn content_counts(state: &AppState, id: Uuid) -> sqlx::Result<(i64, i64)> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT (SELECT count(*) FROM item WHERE author_id=$1 AND {words} AND ($2::uuid IS NULL OR tenant_id=$2)),
+        "SELECT (SELECT count(*) FROM item WHERE author_id=$1 AND {words} AND {no_profile} AND ($2::uuid IS NULL OR tenant_id=$2)),
                 (SELECT count(*) FROM file_managed WHERE owner_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2))",
         words = crate::content::kind::not_comment_predicate(),
+        no_profile = crate::content::profile_kind::NO_PROFILE_SQL,
     )))
     .bind(id)
     .bind(crate::tenant_scope::tenant())

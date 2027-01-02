@@ -333,11 +333,12 @@ pub enum ListState {
     TimerPaused,
     TimerRunning,
     TimerFailed,
+    FailedToLoad,
 }
 
 impl ListState {
     /// Every state, once.
-    pub const ALL: [ListState; 20] = [
+    pub const ALL: [ListState; 21] = [
         ListState::Published,
         ListState::Unpublished,
         ListState::PendingReview,
@@ -358,6 +359,7 @@ impl ListState {
         ListState::TimerPaused,
         ListState::TimerRunning,
         ListState::TimerFailed,
+        ListState::FailedToLoad,
     ];
 
     /// The English word the listings show (the source a template passes to
@@ -385,6 +387,7 @@ impl ListState {
             ListState::TimerPaused => "Paused",
             ListState::TimerRunning => "Running",
             ListState::TimerFailed => "Failed",
+            ListState::FailedToLoad => "Enabled, failed to load",
         }
     }
 
@@ -395,6 +398,7 @@ impl ListState {
             ListState::Spam => StatusKind::Problem,
             ListState::LogError => StatusKind::Problem,
             ListState::TimerFailed => StatusKind::Problem,
+            ListState::FailedToLoad => StatusKind::Problem,
             ListState::TimerPaused => StatusKind::Attention,
             ListState::Unpublished => StatusKind::Attention,
             ListState::PendingReview => StatusKind::Attention,
@@ -716,7 +720,9 @@ mod tests {
         for state in ListState::ALL {
             assert!(!state.label().is_empty(), "{state:?}");
             let expected = match state.label() {
-                "Blocked" | "Spam" | "error" | "Failed" => StatusKind::Problem,
+                "Blocked" | "Spam" | "error" | "Failed" | "Enabled, failed to load" => {
+                    StatusKind::Problem
+                }
                 "Unpublished" | "Pending review" | "Temporary" | "warn" | "Paused" => {
                     StatusKind::Attention
                 }
@@ -767,13 +773,14 @@ mod tests {
                 ListState::TimerPaused => 17,
                 ListState::TimerRunning => 18,
                 ListState::TimerFailed => 19,
+                ListState::FailedToLoad => 20,
             }
         }
-        let mut seen = [0usize; 20];
+        let mut seen = [0usize; 21];
         for state in ListState::ALL {
             seen[index(state)] += 1;
         }
-        assert_eq!(seen, [1; 20]);
+        assert_eq!(seen, [1; 21]);
     }
 
     /// Natural order: numbers by value, case and accents ignored, ties by

@@ -1175,7 +1175,8 @@
        same way. */
     .form-item,
     .form-group,
-    .field {
+    .field,
+    .form-container[data-visible-when-field] {
         margin-block-end: var(--space-5);
     }
 
@@ -1587,6 +1588,11 @@
     .filter-form.form select,
     .filter-form.form input {
         min-inline-size: 10rem;
+    }
+
+    /* A checkbox among the filters keeps its own size, beside its label. */
+    .filter-form.form input[type="checkbox"] {
+        min-inline-size: 0;
     }
 
     .filter-form.form .form-actions {
@@ -2671,6 +2677,20 @@
         color: var(--text-muted);
     }
 
+    /* The fields the comment's type adds, one short line each. */
+    .comment-fields {
+        font-size: var(--step--1);
+        font-weight: normal;
+    }
+
+    .comment-fields .field {
+        margin-block-end: 0;
+    }
+
+    .comment-fields .field__label {
+        display: inline;
+    }
+
     .comment-reply-indicator,
     .comment-unknown {
         font-size: var(--step--1);
@@ -2922,6 +2942,11 @@
     }
 
     /* Plugins (admin/plugin-list.html). */
+    #plugin-missing-guards,
+    #plugin-silent-guards {
+        margin-block-end: var(--space-4);
+    }
+
     .plugin-restart-notice {
         font-weight: 600;
     }
@@ -3352,7 +3377,8 @@
 }
 
 .notice--status + .admin-card,
-.notice--warning + .admin-card {
+.notice--warning + .admin-card,
+.empty-state + .admin-card {
     margin-block-start: var(--space-5);
 }
 

@@ -15,7 +15,8 @@ mod tasks;
 #[doc(hidden)]
 pub use pagefind::{
     IndexDocument, IndexedField, ItemDocuments, indexable_documents, indexable_documents_for,
-    maybe_rebuild_index_with, render_fragment, request_rebuild as request_search_index_rebuild,
+    maybe_rebuild_index, maybe_rebuild_index_with, render_fragment,
+    request_rebuild as request_search_index_rebuild,
 };
 /// The native search index build, for the gate tests: build an index from a
 /// given set of documents through the ledger and publish it.
@@ -237,6 +238,8 @@ enum JobOutcome {
     Retried,
     /// Worker failed at `max_attempts`; the row was dead-lettered.
     DeadLettered,
+    /// A later release wrote the job; it was given back for that release.
+    Left,
 }
 
 impl JobOutcome {
@@ -247,6 +250,7 @@ impl JobOutcome {
             Self::Succeeded => "succeeded",
             Self::Retried => "retried",
             Self::DeadLettered => "dead_lettered",
+            Self::Left => "left",
         }
     }
 }
@@ -271,6 +275,7 @@ impl QueueDrainStats {
             JobOutcome::Skipped | JobOutcome::Succeeded => self.succeeded += 1,
             JobOutcome::Retried => self.retried += 1,
             JobOutcome::DeadLettered => self.dead_lettered += 1,
+            JobOutcome::Left => {}
         }
     }
 
@@ -949,11 +954,42 @@ async fn record_job_failure(
     }
 }
 
+/// How long a job a later release wrote waits before it is offered again.
+const LEFT_JOB_RETRY_SECS: i64 = 60;
+
+/// Give back a claimed job a later release wrote, unrun and its attempt not
+/// counted (`$1` id, `$2` when it is due again, `$3` attempts as claimed).
+/// Only while the claim is still the one taken: a claim whose lease ran out
+/// and was taken again counts one more attempt, and a finished job is no
+/// longer `claimed`. Public so a test can run exactly this statement.
+pub const QUEUE_LEAVE_SQL: &str = "UPDATE plugin_queue \
+     SET status = 'ready', attempts = GREATEST(attempts - 1, 0), \
+         next_attempt_at = $2, locked_until = 0, \
+         last_error = 'written by a later release: left for its workers' \
+     WHERE id = $1 AND status = 'claimed' AND attempts = $3";
+
+/// Give back a job a later release wrote ([`QUEUE_LEAVE_SQL`]) for a server
+/// of that release to claim.
+async fn leave_job(pool: &PgPool, job: &ClaimedJob) -> Result<JobOutcome> {
+    sqlx::query(QUEUE_LEAVE_SQL)
+        .bind(job.id)
+        .bind(chrono::Utc::now().timestamp() + LEFT_JOB_RETRY_SECS)
+        .bind(job.attempts)
+        .execute(pool)
+        .await
+        .context("failed to give back a later release's job")?;
+    debug!(
+        row_id = job.id,
+        "job written by a later release; left for it"
+    );
+    Ok(JobOutcome::Left)
+}
+
 /// How many batch jobs the kernel batch arm runs at once.
 const KERNEL_BATCH_CONCURRENCY: usize = 2;
 
 /// The batch a kernel batch job payload names.
-fn batch_id_of(payload: &serde_json::Value) -> Option<uuid::Uuid> {
+pub(crate) fn batch_id_of(payload: &serde_json::Value) -> Option<uuid::Uuid> {
     payload
         .get("batch_id")
         .and_then(|v| v.as_str())
@@ -972,6 +1008,9 @@ async fn run_batch_job(
     executor: Arc<crate::batch::BatchExecutor>,
     job: ClaimedJob,
 ) -> Result<JobOutcome> {
+    if crate::batch::is_later_job(&job.payload) {
+        return leave_job(&pool, &job).await;
+    }
     let batch_id = batch_id_of(&job.payload);
     let Some(batch_id) = batch_id else {
         // A kernel-produced payload is always well-formed; discard the rest.
@@ -1016,6 +1055,9 @@ async fn run_gather_export_job(
     executor: Arc<crate::batch::GatherExportExecutor>,
     job: ClaimedJob,
 ) -> Result<JobOutcome> {
+    if crate::batch::is_later_job(&job.payload) {
+        return leave_job(&pool, &job).await;
+    }
     let Some((export_id, part)) = crate::batch::job_of(&job.payload) else {
         // A kernel-produced payload is always well-formed; discard the rest.
         warn!(
@@ -1055,6 +1097,9 @@ async fn run_comment_delete_job(
     items: Arc<ItemService>,
     job: ClaimedJob,
 ) -> Result<JobOutcome> {
+    if crate::batch::is_later_job(&job.payload) {
+        return leave_job(&pool, &job).await;
+    }
     let Ok(delete) = serde_json::from_value(job.payload.clone()) else {
         // A kernel-produced payload is always well-formed; discard the rest.
         warn!(
@@ -1261,6 +1306,8 @@ pub struct CronService {
     /// Carried here rather than read from the constant so a deployment can tune
     /// it and a test can drive it to a value it can observe.
     drain_budget: Duration,
+    /// How many comments a transaction of [`Self::drain_comment_entries`] goes through.
+    comment_entry_batch: i32,
     /// How far past a worker's CPU budget the drain waits on an in-flight job
     /// before abandoning it (`JOB_ABANDON_SLACK`).
     abandon_slack: Duration,
@@ -1321,6 +1368,7 @@ impl CronService {
             email: None,
             message: None,
             drain_budget: Duration::from_secs(QUEUE_DRAIN_BUDGET_SECS),
+            comment_entry_batch: crate::search::entries::BATCH,
             abandon_slack: JOB_ABANDON_SLACK,
             job_ceiling: None,
             task_timeout: Duration::from_secs(CRON_TASK_TIMEOUT_SECS),
@@ -1359,6 +1407,7 @@ impl CronService {
             email: None,
             message: None,
             drain_budget: Duration::from_secs(QUEUE_DRAIN_BUDGET_SECS),
+            comment_entry_batch: crate::search::entries::BATCH,
             abandon_slack: JOB_ABANDON_SLACK,
             job_ceiling: None,
             task_timeout: Duration::from_secs(CRON_TASK_TIMEOUT_SECS),
@@ -1382,6 +1431,12 @@ impl CronService {
     /// give the cron lock back sooner at the cost of more passes.
     pub fn set_drain_budget(&mut self, budget: Duration) {
         self.drain_budget = budget;
+    }
+
+    /// Override how many comments a transaction of [`Self::drain_comment_entries`] goes
+    /// through. A test makes it small, to see a run that ends part way.
+    pub fn set_comment_entry_batch(&mut self, comments: i32) {
+        self.comment_entry_batch = comments;
     }
 
     /// Override how long the drain waits past a worker's CPU budget before it
@@ -1699,13 +1754,16 @@ impl CronService {
         });
 
         // Run tasks
-        let mut tasks_run = Vec::new();
+        let mut tasks_run = RunRecord::default();
+        tasks_run.step("cron_lock", start.elapsed());
 
         if let Some(worker) = &self.tasks.archive_worker {
+            let started = tokio::time::Instant::now();
             match Box::pin(worker.run()).await {
                 Ok(()) => tasks_run.push("data_export".to_string()),
                 Err(e) => warn!(error=%e,"account archive processing failed"),
             }
+            tasks_run.step("data_export", started.elapsed());
         }
 
         // Cleanup temporary files
@@ -2151,15 +2209,12 @@ impl CronService {
                 // background principal so a plugin holding the `ai_background`
                 // capability may call AI from `tap_cron`. The marker never
                 // reaches a web/session context.
-                let state = RequestState::new(
-                    crate::services::system_account::context_or_unloaded(&self.pool).await,
-                    self.background_services(dispatcher),
-                );
+                let clock = TapCronClock::default();
+                let started = tokio::time::Instant::now();
                 if crate::background_fair::hosted() {
-                    drop(state);
                     if tokio::time::timeout(
                         Duration::from_secs(LOCK_TTL_SECS / 2),
-                        self.run_tap_cron_per_site(dispatcher, &input_json, &mut tasks_run),
+                        self.run_tap_cron_per_site(dispatcher, &input_json, &mut tasks_run, &clock),
                     )
                     .await
                     .is_err()
@@ -2171,11 +2226,16 @@ impl CronService {
                         tasks_run.push("tap_cron:TIMEOUT".to_string());
                     }
                 } else {
-                    match tokio::time::timeout(
-                        Duration::from_secs(LOCK_TTL_SECS / 2),
-                        dispatcher.dispatch("tap_cron", &input_json, state),
-                    )
-                    .await
+                    // The account is read inside the bound and the step's time:
+                    // a database that does not answer holds up neither unseen.
+                    let calls = async {
+                        let state = RequestState::new(
+                            crate::services::system_account::context_or_unloaded(&self.pool).await,
+                            self.background_services(dispatcher),
+                        );
+                        dispatch_tap_cron(dispatcher, &input_json, state, &clock, None).await
+                    };
+                    match tokio::time::timeout(Duration::from_secs(LOCK_TTL_SECS / 2), calls).await
                     {
                         Ok(results) => {
                             let failed = expected - results.len();
@@ -2202,6 +2262,7 @@ impl CronService {
                         }
                     }
                 }
+                clock.report(started.elapsed(), &mut tasks_run);
             }
         }
 
@@ -2318,6 +2379,22 @@ impl CronService {
                 Some(Err(e)) => warn!(error = %e, "search vector queue drain failed"),
                 None => {}
             }
+            match bounded(
+                "comment_entries",
+                self.drain_timeout(),
+                &mut tasks_run,
+                self.drain_comment_entries(),
+            )
+            .await
+            {
+                Some(Ok(count)) => {
+                    if count > 0 {
+                        tasks_run.push(format!("comment_entries: {count}"));
+                    }
+                }
+                Some(Err(e)) => warn!(error = %e, "search entries of comments could not be made"),
+                None => {}
+            }
         }
         // Exports nobody downloaded in time lose their parts. Not a queue
         // drain, so it runs whoever owns the drains.
@@ -2376,7 +2453,10 @@ impl CronService {
         // Where the static index is off, its change queue is emptied instead
         // of drained.
         if self.static_index_off {
-            match discard_static_index_queue(&self.pool).await {
+            let started = tokio::time::Instant::now();
+            let discarded = discard_static_index_queue(&self.pool).await;
+            tasks_run.step("discard_static_index_queue", started.elapsed());
+            match discarded {
                 Ok(0) => {}
                 Ok(n) => debug!(
                     discarded = n,
@@ -2445,6 +2525,7 @@ impl CronService {
         }
 
         // Stop heartbeat
+        let unlocking = tokio::time::Instant::now();
         let _ = stop_tx.send(true);
         let _ = heartbeat_handle.await;
 
@@ -2453,16 +2534,33 @@ impl CronService {
             warn!(error = %e, "failed to release cron lock");
         }
 
-        let duration_ms = start.elapsed().as_millis() as u64;
-        info!(duration_ms = duration_ms, tasks = ?tasks_run, "cron completed");
+        tasks_run.step("cron_unlock", unlocking.elapsed());
 
         let result = CronResult::Completed {
-            tasks_run,
-            duration_ms,
+            tasks_run: std::mem::take(&mut tasks_run.tasks),
+            duration_ms: start.elapsed().as_millis() as u64,
         };
-
+        let recording = tokio::time::Instant::now();
         if let Err(e) = self.record_run(&result).await {
             warn!(error = %e, "failed to record cron run");
+        }
+        tasks_run.step("record_run", recording.elapsed());
+
+        // Logged last, when the caller's wait is over: what comes after the
+        // log would be in no run's time. A slow run says where its time went
+        // (BG178); a fast one says no more than it did.
+        if let CronResult::Completed {
+            tasks_run: tasks, ..
+        } = &result
+        {
+            let elapsed = start.elapsed();
+            let duration_ms = elapsed.as_millis() as u64;
+            match tasks_run.slowest(elapsed) {
+                Some(slowest) => {
+                    info!(duration_ms = duration_ms, tasks = ?tasks, slowest = %slowest, "cron completed");
+                }
+                None => info!(duration_ms = duration_ms, tasks = ?tasks, "cron completed"),
+            }
         }
 
         result
@@ -2589,7 +2687,8 @@ impl CronService {
         &self,
         dispatcher: &Arc<TapDispatcher>,
         input_json: &str,
-        tasks_run: &mut Vec<String>,
+        tasks_run: &mut RunRecord,
+        clock: &TapCronClock,
     ) {
         let sites: Vec<uuid::Uuid> =
             match sqlx::query_scalar("SELECT id FROM tenant WHERE status ORDER BY id")
@@ -2613,6 +2712,9 @@ impl CronService {
                 let ran = ran.clone();
                 let services = self.background_services(&dispatcher);
                 let pool = self.pool.clone();
+                // A site cut off at its budget never closes its last call.
+                clock.stop();
+                let clock = clock.clone();
                 async move {
                     let scope = crate::tenant_scope::Scope {
                         tenant: site,
@@ -2624,7 +2726,7 @@ impl CronService {
                             crate::services::system_account::context_or_unloaded(&pool).await,
                             services,
                         );
-                        dispatcher.dispatch("tap_cron", input_json, state).await
+                        dispatch_tap_cron(&dispatcher, input_json, state, &clock, Some(site)).await
                     })
                     .await;
                     if let Ok(mut ran) = ran.lock() {
@@ -2639,7 +2741,7 @@ impl CronService {
         )
         .await;
         if let Ok(mut ran) = ran.lock() {
-            tasks_run.append(&mut ran);
+            tasks_run.tasks.append(&mut ran);
         }
         for site in &outcome.timed_out {
             warn!(site = %site, budget_secs = self.tap_cron_site_budget.as_secs(),
@@ -3130,6 +3232,38 @@ impl CronService {
         Ok(stats)
     }
 
+    /// Make the search entries of comments again that wait, a small batch in each
+    /// transaction (BG11 part 11). They are of two kinds: the replies to a comment that was
+    /// hidden or shown, where there are more than a write makes itself
+    /// (`comment_search_pending`), which no search finds until then; and the comments of a
+    /// type that says something else of a field (`comment_search_fields`), which a search
+    /// reads as the type says now until then. No batch begins once the drain budget is
+    /// spent: the next run goes on. How many comments it went through.
+    ///
+    /// # Errors
+    ///
+    /// The statement's failure, which leaves the rest for the next run.
+    pub async fn drain_comment_entries(&self) -> Result<i64> {
+        self.drain_comment_entries_until(&tokio_util::sync::CancellationToken::new())
+            .await
+    }
+
+    /// [`Self::drain_comment_entries`], which begins no batch after `shutdown` either.
+    ///
+    /// # Errors
+    ///
+    /// As that.
+    pub async fn drain_comment_entries_until(
+        &self,
+        shutdown: &tokio_util::sync::CancellationToken,
+    ) -> Result<i64> {
+        let until = crate::search::entries::Until {
+            deadline: std::time::Instant::now() + self.drain_budget,
+            shutdown,
+        };
+        crate::search::entries::catch_up(&self.pool, self.comment_entry_batch, &until).await
+    }
+
     /// Build the search vectors an upgrade left to do later: the native consumer
     /// arm for [`crate::services::catalogue_split::VECTORS_PLUGIN`], claimed as
     /// the comment deletes are, each job one type of the site it was queued for.
@@ -3152,18 +3286,22 @@ impl CronService {
             processed += claimed.len() as i64;
             for job in claimed {
                 let tenant = job.tenant_id;
-                let done = crate::tenant_scope::for_job(
-                    tenant,
-                    Box::pin(rebuild_vectors(&self.pool, tenant, &job.payload)),
-                )
-                .await;
-                let outcome = match done {
-                    Ok(()) => mark_job_succeeded(&self.pool, job.id)
-                        .await
-                        .map(|()| JobOutcome::Succeeded),
-                    Err(e) => {
-                        let err = format!("search vector job failed: {e:#}");
-                        mark_job_failed(&self.pool, &job, VECTORS_PLUGIN, &err).await
+                let outcome = if crate::batch::is_later_job(&job.payload) {
+                    leave_job(&self.pool, &job).await
+                } else {
+                    let done = crate::tenant_scope::for_job(
+                        tenant,
+                        Box::pin(rebuild_vectors(&self.pool, tenant, &job.payload)),
+                    )
+                    .await;
+                    match done {
+                        Ok(()) => mark_job_succeeded(&self.pool, job.id)
+                            .await
+                            .map(|()| JobOutcome::Succeeded),
+                        Err(e) => {
+                            let err = format!("search vector job failed: {e:#}");
+                            mark_job_failed(&self.pool, &job, VECTORS_PLUGIN, &err).await
+                        }
                     }
                 };
                 match outcome {
@@ -3564,6 +3702,10 @@ impl CronService {
             if let Err(e) = self.drain_search_vectors().await {
                 warn!(error = %e, "queue-runner search vector drain failed");
             }
+            // And the search entries of comments that wait (BG11 part 11).
+            if let Err(e) = self.drain_comment_entries_until(&shutdown).await {
+                warn!(error = %e, "queue-runner comment entry drain failed");
+            }
         }
     }
 
@@ -3847,7 +3989,135 @@ pub struct LastCronRun {
     pub duration_ms: Option<u64>,
 }
 
-/// Await one cron task, for at most `limit`.
+/// A run that takes longer than this names its slowest steps.
+const SLOW_RUN: Duration = Duration::from_secs(1);
+
+/// How many steps a slow run names.
+const SLOW_STEPS_NAMED: usize = 5;
+
+/// What a run did: the task list it reports, and how long each step took.
+///
+/// Every step is timed, also one that failed, was cut off or found nothing to
+/// do and so is not in the task list: a step with nothing to do that still
+/// takes seconds is the one worth finding. A step's name is the task's, and for
+/// `tap_cron` the plugin's and the site's id. Never what the step worked on.
+#[derive(Debug, Default)]
+struct RunRecord {
+    tasks: Vec<String>,
+    steps: Vec<(String, Duration)>,
+}
+
+impl RunRecord {
+    /// Add an entry to the task list.
+    fn push(&mut self, task: String) {
+        self.tasks.push(task);
+    }
+
+    /// Keep how long the step `name` took.
+    fn step(&mut self, name: impl Into<String>, took: Duration) {
+        self.steps.push((name.into(), took));
+    }
+
+    /// The slowest steps with their milliseconds, slowest first, when the run
+    /// took longer than [`SLOW_RUN`]; `None` for a fast run.
+    fn slowest(&self, run: Duration) -> Option<String> {
+        if run <= SLOW_RUN {
+            return None;
+        }
+        let mut steps: Vec<&(String, Duration)> = self.steps.iter().collect();
+        steps.sort_by_key(|(_, took)| std::cmp::Reverse(*took));
+        let named: Vec<String> = steps
+            .iter()
+            .take(SLOW_STEPS_NAMED)
+            .map(|(name, took)| format!("{name}: {} ms", took.as_millis()))
+            .collect();
+        Some(named.join(", "))
+    }
+}
+
+/// Times each plugin's `tap_cron` call, from the outside: a call runs from its
+/// start to the next call's, or to [`Self::stop`]. Shared rather than returned,
+/// because a site cut off at its time budget returns nothing, and its last
+/// call is the slow one.
+#[derive(Debug, Clone, Default)]
+struct TapCronClock(Arc<std::sync::Mutex<TapCronCalls>>);
+
+#[derive(Debug, Default)]
+struct TapCronCalls {
+    open: Option<(String, tokio::time::Instant)>,
+    done: Vec<(String, Duration)>,
+}
+
+impl TapCronCalls {
+    fn close(&mut self) {
+        if let Some((name, started)) = self.open.take() {
+            self.done.push((name, started.elapsed()));
+        }
+    }
+}
+
+impl TapCronClock {
+    fn calls(&self) -> std::sync::MutexGuard<'_, TapCronCalls> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `plugin`'s call starts, on `site` where the install has several.
+    fn start(&self, plugin: &str, site: Option<uuid::Uuid>) {
+        let mut calls = self.calls();
+        calls.close();
+        let name = match site {
+            Some(site) => format!("tap_cron:{plugin}@{site}"),
+            None => format!("tap_cron:{plugin}"),
+        };
+        calls.open = Some((name, tokio::time::Instant::now()));
+    }
+
+    /// The last call started is over, or was cut off.
+    fn stop(&self) {
+        self.calls().close();
+    }
+
+    /// Move the calls into `record`, after `tap_cron` as a whole (`took`) with
+    /// how many calls it made: on an install with many sites each call can be
+    /// quick and the tap still take most of the run.
+    fn report(&self, took: Duration, record: &mut RunRecord) {
+        let mut calls = self.calls();
+        calls.close();
+        record.step(format!("tap_cron (calls: {})", calls.done.len()), took);
+        for (name, took) in calls.done.drain(..) {
+            record.step(name, took);
+        }
+    }
+}
+
+/// Dispatch `tap_cron` to every plugin that runs here, each call timed.
+async fn dispatch_tap_cron(
+    dispatcher: &TapDispatcher,
+    input_json: &str,
+    state: RequestState,
+    clock: &TapCronClock,
+    site: Option<uuid::Uuid>,
+) -> Vec<crate::tap::TapResult> {
+    let outcomes = dispatcher
+        .dispatch_each(
+            "tap_cron",
+            |plugin| {
+                clock.start(&plugin.name, site);
+                Some(std::borrow::Cow::Borrowed(input_json))
+            },
+            state,
+        )
+        .await;
+    clock.stop();
+    outcomes
+        .into_iter()
+        .filter_map(crate::tap::HandlerOutcome::ok)
+        .collect()
+}
+
+/// Await one cron task, for at most `limit`, and keep how long it took.
 ///
 /// On timeout the task's future is dropped, the timeout is logged at warn with
 /// the task's name, `<task>:TIMEOUT` goes into the run's task list as it always
@@ -3856,10 +4126,13 @@ pub struct LastCronRun {
 async fn bounded<T>(
     task: &str,
     limit: Duration,
-    tasks_run: &mut Vec<String>,
+    tasks_run: &mut RunRecord,
     fut: impl std::future::Future<Output = T>,
 ) -> Option<T> {
-    match tokio::time::timeout(limit, fut).await {
+    let started = tokio::time::Instant::now();
+    let done = tokio::time::timeout(limit, fut).await;
+    tasks_run.step(task, started.elapsed());
+    match done {
         Ok(value) => Some(value),
         Err(_) => {
             warn!(
@@ -4201,6 +4474,93 @@ mod tests {
             .and_then(|services| services.gather_service())
             .expect("the background state carries the gather service");
         assert!(Arc::ptr_eq(&carried, &gather));
+    }
+
+    /// The slowest steps, slowest first, and only for a run over a second: a
+    /// fast run's line is what it was (BG178).
+    #[test]
+    fn only_a_slow_run_names_its_slowest_steps() {
+        let mut record = RunRecord::default();
+        for (name, ms) in [
+            ("a", 1),
+            ("b", 700),
+            ("c", 20),
+            ("d", 300),
+            ("e", 5),
+            ("f", 4),
+        ] {
+            record.step(name, Duration::from_millis(ms));
+        }
+        assert_eq!(record.slowest(Duration::from_millis(1_000)), None);
+        assert_eq!(
+            record.slowest(Duration::from_millis(1_030)).as_deref(),
+            Some("b: 700 ms, d: 300 ms, c: 20 ms, e: 5 ms, f: 4 ms")
+        );
+    }
+
+    /// Every bounded task is timed, one cut off at its bound too. On a paused
+    /// clock.
+    #[tokio::test(start_paused = true)]
+    async fn a_bounded_task_is_timed_also_when_it_is_cut_off() {
+        let limit = Duration::from_secs(1);
+        let mut record = RunRecord::default();
+        let slow = tokio::time::sleep(Duration::from_millis(300));
+        assert!(bounded("slow", limit, &mut record, slow).await.is_some());
+        let stuck = std::future::pending::<()>();
+        assert!(bounded("stuck", limit, &mut record, stuck).await.is_none());
+        assert_eq!(
+            record.slowest(Duration::from_millis(1_300)).as_deref(),
+            Some("stuck: 1000 ms, slow: 300 ms")
+        );
+        assert_eq!(record.tasks, vec!["stuck:TIMEOUT"]);
+    }
+
+    /// A plugin's call is named by the plugin and the site, also one that never
+    /// came back because its site was cut off at its time budget. Counted on a
+    /// paused clock.
+    #[tokio::test(start_paused = true)]
+    async fn a_plugins_cron_is_timed_by_plugin_and_site() {
+        let slow = uuid::Uuid::from_u128(1);
+        let fast = uuid::Uuid::from_u128(2);
+        let clock = TapCronClock::default();
+        let calls = clock.clone();
+        tap_turns::run_tick(
+            vec![slow, fast],
+            Duration::from_secs(30),
+            Duration::from_secs(120),
+            |site| {
+                calls.stop();
+                let calls = calls.clone();
+                async move {
+                    calls.start("one", Some(site));
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    calls.start("two", Some(site));
+                    if site == slow {
+                        std::future::pending::<()>().await;
+                    }
+                    calls.stop();
+                }
+            },
+        )
+        .await;
+        let mut record = RunRecord::default();
+        clock.report(Duration::from_millis(30_200), &mut record);
+        assert_eq!(
+            record.steps,
+            vec![
+                (
+                    "tap_cron (calls: 4)".to_string(),
+                    Duration::from_millis(30_200)
+                ),
+                (format!("tap_cron:one@{slow}"), Duration::from_millis(200)),
+                (
+                    format!("tap_cron:two@{slow}"),
+                    Duration::from_millis(29_800)
+                ),
+                (format!("tap_cron:one@{fast}"), Duration::from_millis(200)),
+                (format!("tap_cron:two@{fast}"), Duration::ZERO),
+            ]
+        );
     }
 
     #[test]

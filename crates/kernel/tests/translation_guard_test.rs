@@ -53,6 +53,11 @@ const WRITERS: &[(&str, &str, &str)] = &[
 /// be built from it out of this guard's sight. Each was read: none writes it.
 const NAMED: &[(&str, &str, &str)] = &[
     (
+        "crates/kernel/src/content/profile_kind.rs",
+        "no_joined_profile",
+        "which condition a gather that joins it is given",
+    ),
+    (
         "crates/kernel/src/cache/generation.rs",
         "for_table",
         "which cache a plugin's write drops",
@@ -135,6 +140,11 @@ const BY_HAND: &[(&str, &str, &str)] = &[
         "crates/kernel/src/gather/field_index.rs",
         "fill_locked",
         "`item_field_index.kind`, not an item's",
+    ),
+    (
+        "crates/kernel/src/gather/query_builder.rs",
+        "no_comment_of",
+        "not a comment of these types: a comment of another and every other item stay",
     ),
 ];
 

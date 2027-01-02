@@ -166,12 +166,14 @@ async fn create_link(
         "creating {title} should redirect"
     );
 
-    sqlx::query_scalar("SELECT id FROM menu_link WHERE menu_name = $1 AND path = $2")
-        .bind(menu)
-        .bind(path)
-        .fetch_one(&app.db)
-        .await
-        .expect("the created link must be a row")
+    sqlx::query_scalar(common::menu_links::sql(
+        "SELECT id FROM {links} l WHERE menu_name = $1 AND path = $2",
+    ))
+    .bind(menu)
+    .bind(path)
+    .fetch_one(&app.db)
+    .await
+    .expect("the created link must be a row")
 }
 
 /// A menu name unique to one test, whose links and record go when the test ends.
@@ -180,10 +182,11 @@ fn fresh_menu(app: &TestApp) -> String {
     common::defer_menu_cleanup(&app.db, &menu);
     let (db, name) = (app.db.clone(), menu.clone());
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM menu_link WHERE menu_name = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND menu_name = $1")
             .bind(name)
             .execute(&db)
-            .await;
+            .await
+            .expect("remove the links");
     });
     menu
 }
@@ -264,11 +267,13 @@ fn a_write_without_a_valid_csrf_token_is_rejected() {
             "a rejected write must not redirect as if it succeeded"
         );
 
-        let landed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM menu_link WHERE path = $1")
-            .bind(&path)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+        let landed: i64 = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT COUNT(*) FROM {links} l WHERE path = $1",
+        ))
+        .bind(&path)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(landed, 0, "a CSRF-rejected write must write nothing");
     });
 }
@@ -310,11 +315,13 @@ fn a_link_is_created_with_its_parent_weight_and_visibility() {
         .await;
 
         let (parent_id, weight, hidden, plugin): (Option<Uuid>, i32, bool, String) =
-            sqlx::query_as("SELECT parent_id, weight, hidden, plugin FROM menu_link WHERE id = $1")
-                .bind(child)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+            sqlx::query_as(common::menu_links::sql(
+                "SELECT parent_id, weight, hidden, plugin FROM {links} l WHERE id = $1",
+            ))
+            .bind(child)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
 
         assert_eq!(parent_id, Some(root), "the parent select must be applied");
         assert_eq!(weight, 5);
@@ -387,12 +394,13 @@ fn editing_a_link_changes_its_parent_in_both_directions() {
         )
         .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        let parent: Option<Uuid> =
-            sqlx::query_scalar("SELECT parent_id FROM menu_link WHERE id = $1")
-                .bind(mover)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let parent: Option<Uuid> = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT parent_id FROM {links} l WHERE id = $1",
+        ))
+        .bind(mover)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(parent, Some(root), "the link should have moved under root");
 
         // Under root -> back to top level, by submitting an empty parent.
@@ -413,12 +421,13 @@ fn editing_a_link_changes_its_parent_in_both_directions() {
         )
         .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        let parent: Option<Uuid> =
-            sqlx::query_scalar("SELECT parent_id FROM menu_link WHERE id = $1")
-                .bind(mover)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let parent: Option<Uuid> = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT parent_id FROM {links} l WHERE id = $1",
+        ))
+        .bind(mover)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(
             parent, None,
             "an empty parent field must move the link back to the top level"
@@ -553,11 +562,13 @@ fn the_link_form_is_a_pipeline_form_and_marks_the_field_it_refuses() {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(body_text(response).await.contains("expired"));
 
-        let landed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM menu_link WHERE menu_name = $1")
-            .bind(&menu)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+        let landed: i64 = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT COUNT(*) FROM {links} l WHERE menu_name = $1",
+        ))
+        .bind(&menu)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(landed, 0, "no refused link may have been written");
     });
 }
@@ -634,12 +645,13 @@ fn a_link_cannot_be_made_its_own_descendant() {
             "the form must say why, got: {html}"
         );
 
-        let parent: Option<Uuid> =
-            sqlx::query_scalar("SELECT parent_id FROM menu_link WHERE id = $1")
-                .bind(root)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let parent: Option<Uuid> = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT parent_id FROM {links} l WHERE id = $1",
+        ))
+        .bind(root)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(parent, None, "the refused edit must not have been applied");
     });
 }
@@ -669,7 +681,7 @@ async fn own_stage(app: &TestApp) -> Uuid {
     let db = app.db.clone();
     common::defer_cleanup(move || async move {
         for sql in [
-            "DELETE FROM menu_link WHERE stage_id = $1",
+            "DELETE FROM item WHERE kind = 7 AND stage_id = $1",
             "DELETE FROM stage_config WHERE tag_id = $1",
             "DELETE FROM category_tag WHERE id = $1",
         ] {
@@ -687,27 +699,35 @@ async fn raw_link(
     parent: Option<Uuid>,
 ) -> Result<Uuid, sqlx::Error> {
     let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO menu_link (id, menu_name, path, title, parent_id, stage_id, created, changed) \
-         VALUES ($1, $2, $3, 'b400f', $4, $5, 1, 1)",
+    common::menu_links::try_put(
+        &app.db,
+        &[common::menu_links::Link {
+            id,
+            parent_id: parent,
+            stage_id: stage,
+            created: 1,
+            changed: 1,
+            ..common::menu_links::Link::new(
+                trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                menu,
+                &format!("/{menu}/{}", id.simple()),
+                "b400f",
+            )
+        }],
     )
-    .bind(id)
-    .bind(menu)
-    .bind(format!("/{menu}/{}", id.simple()))
-    .bind(parent)
-    .bind(stage)
-    .execute(&app.db)
     .await
-    .map(|_| id)
+    .map(|()| id)
 }
 
 /// The parent stored for a link.
 async fn stored_parent(app: &TestApp, id: Uuid) -> Option<Uuid> {
-    sqlx::query_scalar("SELECT parent_id FROM menu_link WHERE id = $1")
-        .bind(id)
-        .fetch_one(&app.db)
-        .await
-        .unwrap()
+    sqlx::query_scalar(common::menu_links::sql(
+        "SELECT parent_id FROM {links} l WHERE id = $1",
+    ))
+    .bind(id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap()
 }
 
 /// A Live link goes only under a Live one (B400f): the form refuses a posted
@@ -741,17 +761,21 @@ fn a_parent_on_a_stage_is_refused_by_the_form() {
         assert_eq!(response.status(), StatusCode::OK, "the form comes back");
         let html = body_text(response).await;
         assert!(html.contains("Parent must be on Live"), "got: {html}");
-        let landed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM menu_link WHERE path = $1")
-            .bind(&path)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+        let landed: i64 = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT COUNT(*) FROM {links} l WHERE path = $1",
+        ))
+        .bind(&path)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(landed, 0, "nothing is written");
     });
 }
 
 /// Two saves at once, each allowed by what it read, never store a loop
-/// between them (B400f): `a` goes under `b` while `b` goes under `a`.
+/// between them (B400f): `a` goes under `b` while `b` goes under `a`. Both are
+/// under way before either may go on: each waits for the menu, which a third
+/// connection holds, so a save that read the parents first would read them now.
 #[test]
 fn two_saves_at_once_never_store_a_loop() {
     run_test(async {
@@ -760,22 +784,61 @@ fn two_saves_at_once_never_store_a_loop() {
         let live = trovato_kernel::models::stage::LIVE_STAGE_ID;
         let a = raw_link(app, &menu, live, None).await.unwrap();
         let b = raw_link(app, &menu, live, None).await.unwrap();
-        let mut first = app.db.begin().await.unwrap();
-        let mut second = app.db.begin().await.unwrap();
-        let sql = "UPDATE menu_link SET parent_id = $1 WHERE id = $2";
-        sqlx::query(sql)
-            .bind(b)
-            .bind(a)
-            .execute(&mut *first)
+        let under = |link: Uuid, parent: Uuid| {
+            trovato_kernel::models::MenuLink::update(
+                &app.db,
+                link,
+                trovato_kernel::models::UpdateMenuLink {
+                    menu_name: None,
+                    path: None,
+                    title: None,
+                    parent_id: Some(Some(parent)),
+                    weight: None,
+                    hidden: None,
+                    plugin: None,
+                    stage_id: None,
+                },
+            )
+        };
+        let mut holder = app.db.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *holder)
             .await
             .unwrap();
-        sqlx::query(sql)
-            .bind(a)
-            .bind(b)
-            .execute(&mut *second)
+        sqlx::query("SELECT 1 FROM menu WHERE name = $1 FOR NO KEY UPDATE")
+            .bind(&menu)
+            .fetch_one(&mut *holder)
             .await
-            .unwrap();
-        let (first, second) = tokio::join!(first.commit(), second.commit());
+            .expect("hold the menu");
+        let both_wait = async {
+            let mut waiting: i64 = 0;
+            for _ in 0..500 {
+                // The second may wait for the first, which waits for the holder.
+                waiting = sqlx::query_scalar(
+                    "WITH RECURSIVE waits (pid) AS ( \
+                         SELECT $1::int \
+                         UNION SELECT a.pid FROM waits w JOIN pg_stat_activity a \
+                             ON a.datname = current_database() \
+                            AND w.pid = ANY(pg_blocking_pids(a.pid))) \
+                     SELECT count(*) - 1 FROM waits",
+                )
+                .bind(pid)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+                if waiting == 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            holder.rollback().await.unwrap();
+            waiting
+        };
+        let (first, second, waiting) = tokio::join!(under(a, b), under(b, a), both_wait);
+        assert_eq!(
+            waiting, 2,
+            "each save waits for the menu before it reads it"
+        );
         assert!(
             first.is_ok() != second.is_ok(),
             "one save is stored and one refused: {first:?} {second:?}"
@@ -806,10 +869,7 @@ fn two_saves_under_repeatable_read_never_store_a_loop() {
                 .execute(&mut *tx)
                 .await
                 .unwrap();
-            sqlx::query("UPDATE menu_link SET parent_id = $1 WHERE id = $2")
-                .bind(parent)
-                .bind(link)
-                .execute(&mut *tx)
+            common::menu_links::hang(&mut *tx, link, Some(parent))
                 .await
                 .unwrap();
             saves.push(tx);
@@ -842,7 +902,7 @@ fn no_writer_stores_a_parent_on_another_stage() {
             );
         }
         for (link, to) in [(root, two), (staged, two)] {
-            let moved = sqlx::query("UPDATE menu_link SET stage_id = $1 WHERE id = $2")
+            let moved = sqlx::query("UPDATE item SET stage_id = $1 WHERE id = $2")
                 .bind(to)
                 .bind(link)
                 .execute(&app.db)
@@ -863,14 +923,11 @@ fn a_loop_already_stored_is_kept_and_can_be_ended() {
         let a = raw_link(app, &menu, live, None).await.unwrap();
         let b = raw_link(app, &menu, live, Some(a)).await.unwrap();
         // As data from before the rule: written with triggers off.
-        let mut tx = common::triggers::begin_without_triggers(&app.db, &["menu_link"]).await;
-        sqlx::query("UPDATE menu_link SET parent_id = $1 WHERE id = $2")
-            .bind(b)
-            .bind(a)
-            .execute(&mut *tx)
+        let mut tx = common::triggers::begin_without_triggers(&app.db, &["item"]).await;
+        common::menu_links::hang(&mut *tx, a, Some(b))
             .await
             .unwrap();
-        common::triggers::commit_with_triggers(tx, &["menu_link"]).await;
+        common::triggers::commit_with_triggers(tx, &["item"]).await;
 
         let save = |id: Uuid, title: Option<&str>, parent: Option<Option<Uuid>>| {
             trovato_kernel::models::MenuLink::update(
@@ -995,11 +1052,13 @@ fn malformed_input_is_rejected_with_a_reason() {
             );
         }
 
-        let landed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM menu_link WHERE menu_name = $1")
-            .bind(&menu)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+        let landed: i64 = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT COUNT(*) FROM {links} l WHERE menu_name = $1",
+        ))
+        .bind(&menu)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(landed, 0, "no invalid link may have been written");
     });
 }
@@ -1160,19 +1219,22 @@ fn deleting_a_link_promotes_its_children_to_its_own_parent() {
         .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
 
-        let gone: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM menu_link WHERE id = $1")
-            .bind(middle)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+        let gone: i64 = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT COUNT(*) FROM {links} l WHERE id = $1",
+        ))
+        .bind(middle)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(gone, 0, "the deleted link must be gone");
 
-        let leaf_parent: Option<Uuid> =
-            sqlx::query_scalar("SELECT parent_id FROM menu_link WHERE id = $1")
-                .bind(leaf)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let leaf_parent: Option<Uuid> = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT parent_id FROM {links} l WHERE id = $1",
+        ))
+        .bind(leaf)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(
             leaf_parent,
             Some(root),
@@ -1212,18 +1274,22 @@ fn a_plugin_owned_link_is_listed_read_only_and_refuses_edits() {
         // the property under test.
         let id = Uuid::now_v7();
         let now = chrono::Utc::now().timestamp();
-        sqlx::query(
-            "INSERT INTO menu_link (id, menu_name, path, title, weight, hidden, plugin, created, changed) \
-             VALUES ($1, $2, $3, $4, 0, false, 'trovato_blog', $5, $5)",
+        common::menu_links::put(
+            &app.db,
+            &[common::menu_links::Link {
+                id,
+                plugin: "trovato_blog".to_string(),
+                created: now,
+                changed: now,
+                ..common::menu_links::Link::new(
+                    trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                    &menu,
+                    &format!("/{menu}/owned"),
+                    "Owned by a plugin",
+                )
+            }],
         )
-        .bind(id)
-        .bind(&menu)
-        .bind(format!("/{menu}/owned"))
-        .bind("Owned by a plugin")
-        .bind(now)
-        .execute(&app.db)
-        .await
-        .unwrap();
+        .await;
 
         let (cookies, html) =
             get_page(app, &cookies, &format!("/admin/structure/menus/{menu}")).await;
@@ -1288,11 +1354,13 @@ fn a_plugin_owned_link_is_listed_read_only_and_refuses_edits() {
             "deleting a plugin-owned link must be refused"
         );
 
-        let still_there: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM menu_link WHERE id = $1")
-            .bind(id)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+        let still_there: i64 = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT COUNT(*) FROM {links} l WHERE id = $1",
+        ))
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(still_there, 1, "the refused delete must not have happened");
     });
 }
@@ -1375,11 +1443,13 @@ fn a_new_link_appears_in_the_rendered_navigation_without_a_restart() {
         let edit = format!("/admin/structure/menus/main/{id}/edit");
         let (cookies, form) = get_page(app, &cookies, &edit).await;
         let (token, build) = pipeline_fields(&form, LINK_FORM);
-        let path: String = sqlx::query_scalar("SELECT path FROM menu_link WHERE id = $1")
-            .bind(id)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+        let path: String = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT path FROM {links} l WHERE id = $1",
+        ))
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         let response = post_form(
             app,
             &cookies,
@@ -1407,7 +1477,7 @@ fn a_new_link_appears_in_the_rendered_navigation_without_a_restart() {
         );
 
         // Clean up: this test writes into the shared "main" menu.
-        sqlx::query("DELETE FROM menu_link WHERE id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
             .bind(id)
             .execute(&app.db)
             .await

@@ -51,7 +51,7 @@ pub const FILE_HEADER: &str = "# What this owner ships: kind, id, the SHA-256 of
 /// The kinds of definition the catalogue records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DefinitionKind {
-    /// A gather (`gather_query`, the network's rows).
+    /// A gather (`gather_query`).
     Gather,
     /// An item type (`item_type`).
     ItemType,
@@ -303,8 +303,8 @@ pub struct Stored {
     pub definition: serde_json::Value,
 }
 
-/// Every catalogue item type, network gather and text format stored now, as the
-/// main site reads it (its own copy of an item type it changed), with the hash
+/// Every catalogue item type, gather and text format stored now, as the main site
+/// reads it (its own copy of an item type or a gather it changed), with the hash
 /// of what it holds, in one statement. A row's canonical JSON is every column
 /// but its timestamps (`created`, `changed`), so saving a definition
 /// unchanged leaves its hash as it was.
@@ -314,9 +314,11 @@ pub struct Stored {
 /// When the definitions cannot be read.
 pub async fn stored(pool: &PgPool) -> Result<Vec<Stored>> {
     let rows: Vec<(String, String, String, serde_json::Value)> = sqlx::query_as(
-        "SELECT 'gather', query_id::text, plugin::text, \
-                to_jsonb(g) - 'created' - 'changed' - 'tenant_id' \
-           FROM gather_query g WHERE tenant_id IS NULL \
+        "SELECT 'gather', g.query_id::text, g.plugin::text, \
+                COALESCE(to_jsonb(o) - 'created' - 'changed' - 'tenant_id' - 'template' - 'given', \
+                         to_jsonb(g) - 'created' - 'changed') \
+           FROM gather_query g \
+           LEFT JOIN site_gather_query o ON o.query_id = g.query_id AND o.tenant_id = $2 \
          UNION ALL \
          SELECT 'item_type', t.type::text, t.plugin::text, \
                 COALESCE(to_jsonb(s) - 'tenant_id', to_jsonb(t) - 'template') \

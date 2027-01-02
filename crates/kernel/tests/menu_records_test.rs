@@ -47,7 +47,7 @@ const TYPE_FORM: &str = "content_type_form";
 const MIGRATION: &str = "_menu_records.sql";
 
 /// Paths a menu link may have.
-const ACCEPTED: [&str; 7] = [
+const ACCEPTED: [&str; 10] = [
     "/about",
     "/search?q=a#top",
     "https://example.com/",
@@ -55,10 +55,13 @@ const ACCEPTED: [&str; 7] = [
     "HTTPS://Example.com",
     "https://example.com/caf%C3%A9",
     "mailto:hello@example.com",
+    "tel:+3905512345",
+    "tel:(055)12.345-6",
+    "TEL:112;ext=9",
 ];
 
 /// Paths no menu link may have.
-const REFUSED: [&str; 22] = [
+const REFUSED: [&str; 24] = [
     "",
     "about",
     "//example.com/",
@@ -80,7 +83,9 @@ const REFUSED: [&str; 22] = [
     "data:text/html,x",
     "vbscript:x",
     "ftp://example.com/",
-    "tel:+3905512345",
+    "tel:",
+    "tel:+",
+    "tel:nobody",
 ];
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
@@ -239,10 +244,10 @@ async fn record(tenant: Uuid, name: &str) -> Option<(String, String)> {
 
 /// The title, path and parent of every link of a menu, in order.
 async fn links(tenant: Uuid, menu: &str) -> Vec<(String, String, Option<Uuid>)> {
-    sqlx::query_as(
-        "SELECT title, path, parent_id FROM menu_link WHERE tenant_id = $1 AND menu_name = $2 \
+    sqlx::query_as(common::menu_links::sql(
+        "SELECT title, path, parent_id FROM {links} l WHERE tenant_id = $1 AND menu_name = $2 \
          ORDER BY weight, title",
-    )
+    ))
     .bind(tenant)
     .bind(menu)
     .fetch_all(&app().db)
@@ -653,7 +658,7 @@ fn a_menu_in_use_is_not_deleted() {
         )
         .await
         .expect("place the menu");
-        sqlx::query("DELETE FROM menu_link WHERE id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
             .bind(staged)
             .execute(&app().db)
             .await
@@ -681,7 +686,8 @@ fn a_menu_in_use_is_not_deleted() {
 // ---------------------------------------------------------------------------
 
 /// Whatever writes a link, its menu has a record afterwards: a new site's own
-/// menu, the link model, a statement of a plugin's, a move to another menu.
+/// menu, the link model, a move to another menu. The database refuses a statement
+/// that names a menu the site has not.
 #[test]
 fn a_link_gives_its_menu_a_record() {
     run_test(async {
@@ -689,20 +695,38 @@ fn a_link_gives_its_menu_a_record() {
         let db = &app().db;
         assert_eq!(records(db, a.tenant).await, ["main"], "a new site");
         put_link(a.tenant, "by_model", "/m", LIVE_STAGE_ID).await;
-        sqlx::query(
-            "INSERT INTO menu_link (id, menu_name, path, title, created, changed, tenant_id) \
-             VALUES (gen_random_uuid(), 'by-hand', '/h', 'By hand', 0, 0, $1)",
-        )
+        // A statement past the kernel names a menu the site has, or is refused.
+        let by_hand = || {
+            sqlx::query(
+                "INSERT INTO item (id, type, title, author_id, status, created, changed, \
+                 fields, tenant_id, menu_name) \
+                 VALUES (gen_random_uuid(), 'menu_link', 'By hand', \
+                 '00000000-0000-0000-0000-000000000000', 1, 0, 0, \
+                 '{\"link\": {\"uri\": \"/h\"}}', $1, 'by-hand')",
+            )
+            .bind(a.tenant)
+            .execute(db)
+        };
+        by_hand().await.expect_err("the site has no such menu");
+        assert_eq!(records(db, a.tenant).await, ["by_model", "main"]);
+        sqlx::query("SELECT keep_menu($1, 'by-hand')")
+            .bind(a.tenant)
+            .execute(db)
+            .await
+            .unwrap();
+        by_hand().await.expect("a link of a menu there is");
+        assert_eq!(records(db, a.tenant).await, ["by-hand", "by_model", "main"]);
+        let by_model: Uuid = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT id FROM {links} l WHERE tenant_id = $1 AND path = '/m'",
+        ))
         .bind(a.tenant)
-        .execute(db)
+        .fetch_one(db)
         .await
         .unwrap();
-        assert_eq!(records(db, a.tenant).await, ["by-hand", "by_model", "main"]);
-        sqlx::query(
-            "UPDATE menu_link SET menu_name = 'moved_to' WHERE tenant_id = $1 AND path = '/m'",
+        tenant_scope::scope(
+            scope_of(a.tenant),
+            MenuLink::move_to_menu(db, &[by_model], "moved_to"),
         )
-        .bind(a.tenant)
-        .execute(db)
         .await
         .unwrap();
         assert_eq!(
@@ -900,7 +924,7 @@ fn every_write_takes_the_same_addresses() {
         let kept: Uuid = serde_json::from_value(kept["id"].clone()).unwrap();
         let clear = || async {
             sqlx::query(
-                "DELETE FROM menu_link WHERE tenant_id = $1 AND menu_name = 'out' AND id <> $2",
+                "DELETE FROM item WHERE kind = 7 AND tenant_id = $1 AND menu_name = 'out' AND id <> $2",
             )
             .bind(a.tenant)
             .bind(kept)
@@ -965,13 +989,10 @@ fn every_write_takes_the_same_addresses() {
             "java\tscript:alert(1)",
             "java\nscript:alert(1)",
         ] {
-            let raw = sqlx::query(
-                "INSERT INTO menu_link (id, menu_name, path, title, created, changed, tenant_id) \
-                 VALUES (gen_random_uuid(), 'out', $2, 'Raw', 0, 0, $1)",
+            let raw = common::menu_links::try_put(
+                &app().db,
+                &[common::menu_links::Link::new(a.tenant, "out", path, "Raw")],
             )
-            .bind(a.tenant)
-            .bind(path)
-            .execute(&app().db)
             .await;
             assert!(raw.is_err(), "{path:?}");
         }
@@ -1275,6 +1296,105 @@ async fn import_into(machine: &str, dir: &std::path::Path) -> anyhow::Result<usi
     )
     .await
     .map(|result| result.total())
+}
+
+/// Two links to one page, each written with an address the page has given up, are
+/// both drawn with the address it has: a set exported so goes into another site
+/// whole, and the import says which links are drawn alike. One drawn as a link the
+/// site has already is refused, as it was.
+#[test]
+fn two_links_of_one_menu_that_lead_to_one_page_are_both_imported() {
+    run_test(async {
+        let a = seed_site("bg15ub2out").await;
+        let page = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
+             stage_id, language, item_group_id, tenant_id) \
+             VALUES ($1, 'page', 'Shared', $2, 1, 0, 0, '{}', $3, 'en', $1, $4)",
+        )
+        .bind(page)
+        .bind(a.owner)
+        .bind(LIVE_STAGE_ID)
+        .bind(a.tenant)
+        .execute(&app().db)
+        .await
+        .expect("store a page");
+        let alias = async |alias: &str| {
+            sqlx::query(
+                "INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed, \
+                 tenant_id) VALUES (gen_random_uuid(), '/item/' || $1::uuid, $2, 'en', $3, 0, 0, $4)",
+            )
+            .bind(page)
+            .bind(alias)
+            .bind(LIVE_STAGE_ID)
+            .bind(a.tenant)
+            .execute(&app().db)
+            .await
+            .expect("give the page an address");
+        };
+        for path in ["/b2-one", "/b2-two"] {
+            alias(path).await;
+            put_link(a.tenant, "footer", path, LIVE_STAGE_ID).await;
+        }
+        sqlx::query("DELETE FROM url_alias WHERE tenant_id = $1 AND alias LIKE '/b2-%'")
+            .bind(a.tenant)
+            .execute(&app().db)
+            .await
+            .expect("take the addresses away");
+        alias("/b2-now").await;
+        let drawn = |links: Vec<(String, String, Option<Uuid>)>| -> Vec<(String, String)> {
+            links
+                .into_iter()
+                .map(|(title, path, _)| (title, path))
+                .filter(|(title, _)| title.starts_with("Link to /b2-"))
+                .collect()
+        };
+        let both = [
+            ("Link to /b2-one".to_string(), "/b2-now".to_string()),
+            ("Link to /b2-two".to_string(), "/b2-now".to_string()),
+        ];
+        assert_eq!(drawn(links(a.tenant, "footer").await), both);
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = DirectConfigStorage::new(app().db.clone());
+        tenant_scope::scope(
+            scope_of(a.tenant),
+            config_yaml::export_config(&storage, &app().db, dir.path(), false),
+        )
+        .await
+        .expect("export the site");
+        let b = seed_site("bg15ub2in").await;
+        let said = tenant_scope::scope(
+            scope_of(b.tenant),
+            config_yaml::import_config(&storage, &app().db, dir.path(), false),
+        )
+        .await
+        .expect("import the set")
+        .warnings;
+        assert_eq!(drawn(links(b.tenant, "footer").await), both);
+        let alike: Vec<&String> = said.iter().filter(|w| w.contains("/b2-now")).collect();
+        assert_eq!(alike.len(), 1, "{said:#?}");
+        assert!(alike[0].contains("footer"), "{alike:?}");
+        let again = tenant_scope::scope(
+            scope_of(b.tenant),
+            config_yaml::import_config(&storage, &app().db, dir.path(), false),
+        )
+        .await
+        .expect("import it again");
+        // The links only: a page gets times of its own at each import, so its file
+        // never says what is stored.
+        assert_eq!(again.counts.get("menu_link"), None, "{:?}", again.counts);
+
+        // A link the site has already, which no file of the set is, keeps its path.
+        let c = seed_site("bg15ub2held").await;
+        put_link(c.tenant, "footer", "/b2-held", LIVE_STAGE_ID).await;
+        let dir = tempfile::tempdir().unwrap();
+        write_link(dir.path(), "footer", "/b2-held");
+        let refused = import_into(&c.machine, dir.path()).await;
+        let refused = format!("{:#}", refused.expect_err("the path is taken"));
+        assert!(refused.contains("already in this menu"), "{refused}");
+        assert_eq!(drawn(links(c.tenant, "footer").await).len(), 1);
+    });
 }
 
 fn write_link(dir: &std::path::Path, menu: &str, path: &str) {

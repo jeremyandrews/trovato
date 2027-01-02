@@ -22,8 +22,8 @@ use trovato_kernel::config_storage::yaml::{
     ConfigImportFailed, export_config, import_config, import_config_with_env,
 };
 use trovato_kernel::config_storage::{
-    ConfigPluginStatus, ConfigStorage, DirectConfigStorage, PluginConfigSet, entity_types,
-    plugin_config,
+    ConfigEntity, ConfigFilter, ConfigPluginStatus, ConfigStorage, DirectConfigStorage,
+    PluginConfigSet, entity_types, plugin_config,
 };
 /// A database created for one test and dropped when the process exits.
 ///
@@ -271,10 +271,8 @@ async fn import_fails_when_a_reference_cannot_be_resolved() {
 /// The repair half: the tutorial's own config set must import clean against a
 /// fresh database.
 ///
-/// Roles and stages are asserted as rows on purpose. `KNOWN-ISSUES.md` records
-/// that neither has an admin form, so `config import` is their only management
-/// path — a silently skipped file there means an entity that never arrives and
-/// nothing that says why.
+/// Roles and stages are asserted as rows on purpose: a silently skipped file
+/// means an entity that never arrives and nothing that says why.
 #[tokio::test]
 async fn the_fixture_config_set_imports_clean_on_a_fresh_database() {
     let db = ScratchDb::new("fixtureset").await;
@@ -363,7 +361,7 @@ async fn the_fixture_config_set_imports_clean_on_a_fresh_database() {
     .expect("failed to count tiles");
     assert_eq!(tiles, 1, "the fixture's tile should have landed");
 
-    let links: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM menu_link")
+    let links: i64 = sqlx::query_scalar(common::menu_links::sql("SELECT COUNT(*) FROM {links} l"))
         .fetch_one(db.pool())
         .await
         .expect("failed to count menu links");
@@ -431,14 +429,14 @@ async fn the_network_site_config_sets_the_front_page_and_reimports_unchanged() {
     .await
     .expect("failed to add the landing page type");
     let snapshot = || async {
-        sqlx::query_scalar::<_, serde_json::Value>(
+        sqlx::query_scalar::<_, serde_json::Value>(common::menu_links::sql(
             "SELECT jsonb_build_array( \
                (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM item i), \
                (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM url_alias a), \
                (SELECT jsonb_object_agg(c.key, c.value) FROM site_config c), \
                (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM tile_placement t), \
-               (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM menu_link m))",
-        )
+               (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM {links} m))",
+        ))
         .fetch_one(db.pool())
         .await
         .expect("failed to read what the import wrote")
@@ -683,13 +681,14 @@ async fn menu_link_import_binds_parent_hidden_plugin_and_stage() {
         panic!("the menu tree must import clean: {e:#}");
     }
 
-    let rows: Vec<(uuid::Uuid, Option<uuid::Uuid>, bool, String, uuid::Uuid)> = sqlx::query_as(
-        "SELECT id, parent_id, hidden, plugin, stage_id FROM menu_link \
+    let rows: Vec<(uuid::Uuid, Option<uuid::Uuid>, bool, String, uuid::Uuid)> =
+        sqlx::query_as(common::menu_links::sql(
+            "SELECT id, parent_id, hidden, plugin, stage_id FROM {links} l \
          WHERE menu_name = 'roundtrip' ORDER BY weight",
-    )
-    .fetch_all(db.pool())
-    .await
-    .expect("failed to read imported menu links");
+        ))
+        .fetch_all(db.pool())
+        .await
+        .expect("failed to read imported menu links");
 
     let root_id: uuid::Uuid = root.parse().unwrap();
     let child_id: uuid::Uuid = child.parse().unwrap();
@@ -1138,7 +1137,7 @@ async fn menu_link_import_fails_when_the_parent_does_not_exist() {
         failed.failures[0].error
     );
 
-    let landed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM menu_link")
+    let landed: i64 = sqlx::query_scalar(common::menu_links::sql("SELECT COUNT(*) FROM {links} l"))
         .fetch_one(db.pool())
         .await
         .unwrap();
@@ -1237,9 +1236,9 @@ async fn import_links(
 
 /// Every stored link and its parent, as text.
 async fn stored_links(db: &ScratchDb) -> Vec<(String, Option<String>)> {
-    sqlx::query_as(
-        "SELECT id::text, parent_id::text FROM menu_link WHERE menu_name = 'roundtrip' ORDER BY id",
-    )
+    sqlx::query_as(common::menu_links::sql(
+        "SELECT id::text, parent_id::text FROM {links} l WHERE menu_name = 'roundtrip' ORDER BY id",
+    ))
     .fetch_all(db.pool())
     .await
     .unwrap()
@@ -1346,9 +1345,9 @@ async fn menu_link_import_may_turn_a_stored_tree_around() {
         ],
     )
     .await;
-    let stages: Vec<(String,)> = sqlx::query_as(
-        "SELECT DISTINCT stage_id::text FROM menu_link WHERE menu_name = 'roundtrip'",
-    )
+    let stages: Vec<(String,)> = sqlx::query_as(common::menu_links::sql(
+        "SELECT DISTINCT stage_id::text FROM {links} l WHERE menu_name = 'roundtrip'",
+    ))
     .fetch_all(db.pool())
     .await
     .unwrap();
@@ -2215,7 +2214,7 @@ async fn config_files_without_timestamps_import_and_are_stamped_now() {
         ),
         (
             "menu link",
-            "SELECT created FROM menu_link WHERE path = '/notimestamps'",
+            "SELECT created FROM item WHERE kind = 7 AND fields->'link'->>'uri' = '/notimestamps'",
         ),
     ] {
         let created: i64 = sqlx::query_scalar(sql)
@@ -3423,4 +3422,101 @@ async fn the_ai_profile_caps_hold_on_save_and_on_load() {
     assert_eq!(loaded.brand.voice, "ü".repeat(BRAND_VOICE_MAX_CHARS));
 
     db.cleanup().await;
+}
+
+/// A storage that is told of the lenses once, for the checks, and fails when it is
+/// told of them again, before they are saved.
+struct LensesFailLater {
+    inner: DirectConfigStorage,
+    told: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl ConfigStorage for LensesFailLater {
+    async fn load(&self, entity_type: &str, id: &str) -> anyhow::Result<Option<ConfigEntity>> {
+        self.inner.load(entity_type, id).await
+    }
+    async fn save(&self, entity: &ConfigEntity) -> anyhow::Result<()> {
+        self.inner.save(entity).await
+    }
+    async fn delete(&self, entity_type: &str, id: &str) -> anyhow::Result<bool> {
+        self.inner.delete(entity_type, id).await
+    }
+    async fn list(
+        &self,
+        entity_type: &str,
+        filter: Option<&ConfigFilter>,
+    ) -> anyhow::Result<Vec<ConfigEntity>> {
+        self.inner.list(entity_type, filter).await
+    }
+    async fn expect_lenses(
+        &self,
+        coming: &std::collections::BTreeSet<String>,
+        enabled: &std::collections::BTreeMap<String, bool>,
+    ) -> anyhow::Result<()> {
+        if self.told.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+            anyhow::bail!("the lenses went away");
+        }
+        self.inner.expect_lenses(coming, enabled).await
+    }
+    fn forget_lenses(&self, coming: &std::collections::BTreeSet<String>) {
+        self.inner.forget_lenses(coming);
+    }
+}
+
+/// When what the lenses are checked with cannot be loaded in the middle of an
+/// import, each lens is reported as not written, with what was, and the rest of
+/// the set is finished: a role has its permissions.
+#[tokio::test]
+async fn lenses_that_cannot_be_prepared_fail_alone() {
+    let db = ScratchDb::new("lenslater").await;
+    let storage = LensesFailLater {
+        inner: db.storage(),
+        told: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let role_id = "0193a5a0-0002-7000-8000-0000000000e7";
+    let dir = TempConfigDir::new("lenslater");
+    dir.write(
+        &format!("role.{role_id}.yml"),
+        &role_yaml(role_id, "lens_later", Some(&["access content"])),
+    );
+    dir.write(
+        "item_type.lens_later.yml",
+        "type: lens_later\nlabel: Later\ndescription: null\nhas_title: true\ntitle_label: null\n\
+         plugin: core\nsettings:\n  fields: []\n",
+    );
+    for lens in ["full", "card"] {
+        dir.write(
+            &format!("lens.lens_later.{lens}.yml"),
+            &format!("item_type: lens_later\nlens: {lens}\nfields:\n  - field: title\n"),
+        );
+    }
+
+    let err = import_config(&storage, db.pool(), dir.path(), false)
+        .await
+        .expect_err("the lenses were not written");
+    let failed = err
+        .downcast_ref::<ConfigImportFailed>()
+        .unwrap_or_else(|| panic!("the error must be a ConfigImportFailed, got: {err:#}"));
+    let files: Vec<&str> = failed
+        .failures
+        .iter()
+        .map(|f| f.filename.as_str())
+        .collect();
+    assert_eq!(
+        files,
+        ["lens.lens_later.card.yml", "lens.lens_later.full.yml"],
+        "{failed}"
+    );
+    for failure in &failed.failures {
+        assert_eq!(failure.error, "not written: the lenses went away");
+    }
+    assert_eq!(failed.imported.get(entity_types::ITEM_TYPE), Some(&1));
+    assert_eq!(failed.imported.get(entity_types::ROLE), Some(&1));
+    assert_eq!(failed.imported.get(entity_types::LENS), None);
+    assert_eq!(
+        permissions_of(&db, role_id).await,
+        ["access content".to_string()],
+        "the role was left without its permissions"
+    );
 }

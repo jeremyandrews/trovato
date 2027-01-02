@@ -218,7 +218,7 @@ async fn stage(app: &TestApp, prefix: &str) -> Uuid {
             "DELETE FROM stage_item_revision WHERE stage_id = $1",
             "DELETE FROM stage_deletion WHERE stage_id = $1",
             "DELETE FROM url_alias WHERE stage_id = $1",
-            "DELETE FROM menu_link WHERE stage_id = $1",
+            "DELETE FROM item WHERE kind = 7 AND stage_id = $1",
             "DELETE FROM item WHERE stage_id = $1",
             "DELETE FROM stage_publish WHERE stage_id = $1",
             "DELETE FROM stage_config WHERE tag_id = $1",
@@ -919,10 +919,7 @@ fn config_import_of_two_items_with_one_value_is_refused() {
 #[test]
 fn trovato_generate_claims_what_it_writes() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("bg11u_gen").await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("migrate");
+        let db = common::migrated_db::migrated_scratch_db("bg11u_gen").await;
         // The `blog` type the generator writes, with its body marked unique.
         sqlx::query(
             "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \

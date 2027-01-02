@@ -82,6 +82,10 @@ pub struct LoginRequest {
     /// account that has one.
     #[serde(default)]
     pub code: Option<String>,
+    /// Every other field of a JSON sign in, where a client sends the human
+    /// check token when `HUMAN_CHECK_FORMS` names `user_login`.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Typed login error for explicit status code mapping.
@@ -315,6 +319,7 @@ async fn login_form_submit(
         remember_me: posted.get("remember_me").is_some(),
         // The form has no such field: the code is asked on its own page.
         code: None,
+        extra: serde_json::Map::new(),
     };
 
     // Perform login
@@ -763,6 +768,9 @@ async fn login(
     // here as well, which spent each attempt twice. The address is still the
     // lockout's key.
     let client_id = client_ip.0;
+    // A JSON sign in stands for `user_login`: when an operator marks it, the
+    // token comes in the body.
+    json_human_check(&state, &session, "user_login", &request.extra, &client_id).await?;
 
     let client = Client {
         ip: &client_id,
@@ -900,6 +908,34 @@ async fn logout(
     Redirect::to("/user/login").into_response()
 }
 
+/// The human check of a JSON request standing for the form `form_id`, which
+/// does not pass through the forms pipeline: the token is the body's field
+/// the provider names, among `values` (the fields the request does not read
+/// itself). Nothing is asked when the form is not marked or the slot has no
+/// plugin, and a caller the session signs in is never challenged.
+///
+/// # Errors
+///
+/// `400` with the refusal's words.
+pub(super) async fn json_human_check(
+    state: &AppState,
+    session: &Session,
+    form_id: &str,
+    values: &serde_json::Map<String, serde_json::Value>,
+    client_address: &str,
+) -> Result<(), AppError> {
+    if !state.forms().human_check().marks(form_id) {
+        return Ok(());
+    }
+    let viewer = super::helpers::get_user_context(session, state).await;
+    let asking = crate::tap::RequestState::new(viewer, state.tap_services().clone());
+    state
+        .forms()
+        .human_check_values(form_id, values, &asking, client_address)
+        .await
+        .map_err(AppError::bad_request)
+}
+
 // ─── Registration ────────────────────────────────────────────────────────────
 
 /// JSON registration request body.
@@ -910,6 +946,9 @@ struct RegisterJsonRequest {
     password: String,
     #[serde(default)]
     confirm_password: Option<String>,
+    /// Every other field, where a client sends the human check token.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// The public registration mode, read once per request: whether the routes are
@@ -1479,6 +1518,7 @@ async fn do_register(
 async fn register_json(
     State(state): State<AppState>,
     axum::Extension(client_ip): axum::Extension<crate::middleware::ClientIp>,
+    session: Session,
     Json(request): Json<RegisterJsonRequest>,
 ) -> Result<Json<JsonSuccess>, AppError> {
     // The `register` bucket is counted once, per client IP, by the rate-limit
@@ -1489,6 +1529,16 @@ async fn register_json(
     if !mode.is_open() {
         return Err(registration_closed());
     }
+
+    // It stands for `user_register`: the human check token comes in the body.
+    json_human_check(
+        &state,
+        &session,
+        "user_register",
+        &request.extra,
+        &client_ip.0,
+    )
+    .await?;
 
     // Validate
     let mut errors = Vec::new();
@@ -1933,7 +1983,11 @@ fn build_profile_form(values: &serde_json::Value, mail_required: bool) -> crate:
                 .description("Required when changing your username or email address.")
                 .weight(4),
         )
-        .element("op", FormElement::submit("Save profile").weight(100))
+        // After the fields of the profile, however many there are.
+        .element(
+            "op",
+            FormElement::submit("Save profile").weight(crate::content::SUBMIT_WEIGHT),
+        )
 }
 
 /// The password change form on the profile page, `user_password_change`.
@@ -1988,8 +2042,12 @@ pub(crate) struct ProfilePage<'a> {
     pub mail_errors: Vec<crate::form::ValidationError>,
     /// What was saved.
     pub success: Option<&'a str>,
-    /// The submitted profile values, shown in place of the stored ones.
+    /// The submitted account values, shown in place of the stored ones.
     pub values: Option<serde_json::Value>,
+    /// The submission the profile's fields are shown again from, with it.
+    pub posted: Option<&'a crate::content::submission::PostedForm>,
+    /// The fields of the profile that submission has a value of, and what they showed.
+    pub typed_in: super::user_profile_form::TypedIn,
 }
 
 /// Render the profile page for `user`.
@@ -2013,17 +2071,30 @@ pub(crate) async fn render_profile(
     let user_ctx = super::helpers::user_context_for(state, user).await;
     let render =
         |form, errors| super::admin_form::render_as(state, session, &user_ctx, form, errors);
-    let form = match render(
-        build_profile_form(
-            page.values.as_ref().unwrap_or(&stored),
-            user.mail_address().is_some(),
-        ),
-        &page.profile_errors,
+    let form = build_profile_form(
+        page.values.as_ref().unwrap_or(&stored),
+        user.mail_address().is_some(),
+    );
+    let form = super::user_profile_form::build(
+        state,
+        session,
+        &user_ctx,
+        form,
+        page.posted,
+        &page.typed_in,
     )
     .await
-    {
+    .and_then(|form| {
+        state
+            .theme()
+            .render_form_with_errors(&form, &page.profile_errors)
+    });
+    let form = match form {
         Ok(html) => html,
-        Err(refusal) => return refusal,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to build the profile form");
+            return super::helpers::render_server_error("The form could not be displayed.");
+        }
     };
     let min_length = super::helpers::password_minlength(state).await;
     let password_form = match render(build_password_form(&min_length), &page.password_errors).await
@@ -2121,19 +2192,23 @@ async fn profile_update(
     // CSRF, the form state, and `tap_form_validate`, through the pipeline.
     let user_ctx = super::helpers::user_context_for(&state, &user).await;
     let tap_state = super::item_form::tap_state(&state, &user_ctx);
-    let (form_state, plugin_errors) = match super::admin_form::check_as(
+    let super::user_profile_form::Checked {
+        form_state,
+        profile,
+        errors: field_errors,
+        typed_in,
+        mut withheld,
+    } = match super::user_profile_form::check(
         &state,
         &session,
         &user_ctx,
         &posted,
         "user_profile_form",
-        Vec::new(),
     )
     .await
     {
-        Ok(form_state) => (Some(form_state), Vec::new()),
-        Err(Err(refusal)) => return refusal,
-        Err(Ok(errors)) => (None, errors),
+        Ok(checked) => checked,
+        Err(refusal) => return refusal,
     };
     let mut errors: Vec<String> = Vec::new();
     let form = ProfileFormRequest::from_posted(&posted);
@@ -2224,7 +2299,21 @@ async fn profile_update(
     }
 
     if !errors.is_empty() || form_state.is_none() {
-        let mut profile_errors = plugin_errors;
+        let mut profile_errors = field_errors;
+        // What the save would refuse of the profile, said now with the rest.
+        if let Some((id, fields)) = profile {
+            let fields = serde_json::Value::Object(fields);
+            match Box::pin(state.items().profile_problems(id, fields, &user_ctx)).await {
+                Ok(refused) => {
+                    let refused = refused.map(anyhow::Error::from);
+                    let beside = refused
+                        .as_ref()
+                        .and_then(super::admin_content::write_refusal);
+                    profile_errors.extend(beside.unwrap_or_default());
+                }
+                Err(e) => tracing::error!(error = %e, "failed to check a profile"),
+            }
+        }
         profile_errors.extend(errors.into_iter().map(crate::form::ValidationError::form));
         return render_profile(
             &state,
@@ -2233,6 +2322,8 @@ async fn profile_update(
             ProfilePage {
                 profile_errors,
                 values: Some(form_values),
+                posted: Some(&posted),
+                typed_in,
                 ..Default::default()
             },
         )
@@ -2290,12 +2381,44 @@ async fn profile_update(
 
     // Profile update is a self-service action; the acting principal is the
     // owner, with their real permissions.
-    match state.users().update(user.id, update, &user_ctx).await {
+    let saved = match profile {
+        Some((id, fields)) => {
+            let input = crate::models::UpdateItem {
+                fields: Some(serde_json::Value::Object(fields)),
+                ..Default::default()
+            };
+            let account = crate::content::profile_kind::AccountWrite::new(
+                state.users(),
+                user.id,
+                update.clone(),
+                &user_ctx,
+            );
+            // Boxed: an item's save is a large future.
+            let done = Box::pin(state.items().update_with_account(id, input, &account)).await;
+            // A plugin that guards fields stopped answering since the form was checked: the
+            // account is saved as it is when that is known before.
+            withheld = done.as_ref().is_err_and(|e| {
+                use crate::content::WriteDenied;
+                matches!(e.downcast_ref(), Some(WriteDenied::Fields(_)))
+                    && state.items().hides_every_field(&user_ctx)
+            });
+            match withheld {
+                true => state.users().update(user.id, update, &user_ctx).await,
+                false => done,
+            }
+        }
+        None => state.users().update(user.id, update, &user_ctx).await,
+    };
+    match saved {
         Ok(Some(updated_user)) => {
             if let Some(form_state) = &form_state {
+                let saved = match withheld {
+                    true => &super::user_profile_form::without(&state, &posted, &typed_in),
+                    false => &posted,
+                };
                 state
                     .forms()
-                    .submitted(form_state, &posted, None, &tap_state)
+                    .submitted(form_state, saved, None, &tap_state)
                     .await;
             }
 
@@ -2358,16 +2481,18 @@ async fn profile_update(
             } else {
                 "Profile updated successfully."
             };
-            render_profile(
-                &state,
-                &session,
-                &updated_user,
-                ProfilePage {
-                    success: Some(success_msg),
-                    ..Default::default()
-                },
-            )
-            .await
+            let mut page = ProfilePage {
+                success: Some(success_msg),
+                ..Default::default()
+            };
+            if withheld {
+                let said = super::user_profile_form::WITHHELD;
+                page.profile_errors = vec![crate::form::ValidationError::form(said)];
+                page.success = email_changing.then_some(success_msg);
+                page.posted = Some(&posted);
+                page.typed_in = typed_in;
+            }
+            render_profile(&state, &session, &updated_user, page).await
         }
         Ok(None) => {
             render_profile(
@@ -2381,16 +2506,23 @@ async fn profile_update(
             )
             .await
         }
+        // Nothing was written, and what was typed is shown again.
         Err(e) => {
-            tracing::error!(error = %e, "failed to update profile");
+            let refused = super::admin_content::write_refusal(&e).unwrap_or_else(|| {
+                tracing::error!(error = %e, "failed to update profile");
+                vec![crate::form::ValidationError::form(
+                    "An error occurred while saving your profile.",
+                )]
+            });
             render_profile(
                 &state,
                 &session,
                 &user,
                 ProfilePage {
-                    profile_errors: vec![crate::form::ValidationError::form(
-                        "An error occurred while saving your profile.",
-                    )],
+                    profile_errors: refused,
+                    values: Some(form_values),
+                    posted: Some(&posted),
+                    typed_in,
                     ..Default::default()
                 },
             )

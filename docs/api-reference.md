@@ -89,16 +89,74 @@ carries the next one in its own `X-CSRF-Token` header; send that one next.
 `Trovato.fetch` in `static/js/trovato.js` does both. A request authenticated by
 a bearer token needs no CSRF token.
 
+### Adding a passkey, an app or recovery codes
+
+A session alone does not add a way into its account. `POST /user/webauthn/register/start`
+and `POST /user/recovery-codes/generate` take, in their JSON body, the proof the account
+gives: `current_password`, `code` (a string: a code from the app or an unused recovery
+code), or `passkey`, the assertion of one of the account's passkeys. Which one is accepted
+depends on the account: a code when it has an authenticator app; a passkey when a role
+requires a second factor and it has a passkey that works on this site; the password, or a
+passkey, when it has a password; a passkey when it has only a passkey; and otherwise a sign
+in made in this session less than 10 minutes ago, with an empty body.
+
+```
+POST /user/webauthn/register/start
+Content-Type: application/json
+X-CSRF-Token: <token>
+
+{"current_password": "secret"}
+```
+
+Every start needs its own proof. Without one, or with one of a kind the account may not
+give, the answer is `403`:
+
+```json
+{
+  "code": "proof_required",
+  "message": "Current password is required.",
+  "request_id": "…",
+  "proofs": ["password"],
+  "field": "current_password"
+}
+```
+
+`proofs` lists what the account may give (`code`, `passkey`, `password`,
+`recent_sign_in`). A wrong password, code or assertion answers `403` with
+`"code": "proof_wrong"`, a locked account `"code": "proof_locked"`, a sign in that is too
+old `"code": "sign_in_again"`, and the account's limit of 5 a minute `429`. A wrong
+password or code counts toward the sign in lock, as at sign in.
+
+For a passkey, first `POST /user/webauthn/proof/start` with
+`{"purpose": "add_passkey"}` (or `"set_up_app"`, `"recovery_codes"`, `"link_provider"`).
+The answer holds `options` for `navigator.credentials.get()`, offering only the passkeys
+that work on this site, and the next `csrf_token`. Send what the browser returns as
+`passkey`. It proves one request, of that purpose, for that account, within five minutes.
+
+`POST /user/webauthn/register/finish` refuses with `403` `"code": "proof_no_longer_accepted"`
+when the account changed after the start in a way the proof would not be accepted for now:
+an app was turned on or replaced, a role began to require a second factor, the password
+changed, or the passkey that gave the proof was removed.
+
+Removing the password or a passkey ends the session's recent sign in: an account left
+with neither signs in again before it adds one.
+
+The pages `/user/two-factor` and `/user/linked-accounts` ask the same, in form fields of
+the same names (the assertion as JSON in `passkey_proof`). They are pages, not JSON: a
+refused proof draws the page again, `422`, with the reason at the field.
+
 ### Bearer Tokens
 
 For external frontends, Bearer tokens avoid cookie/CORS complexity.
 
-**Create a token** (requires session auth):
+**Create a token** (requires session auth and a CSRF token; the page `/user/tokens`
+makes one too):
 
 ```
 POST /api/v1/tokens
 Content-Type: application/json
 Cookie: <session>
+X-CSRF-Token: <token>
 
 {"name": "My Frontend"}
 ```
@@ -304,6 +362,11 @@ GET /api/v1/item/{item_id}/comments?page=1&per_page=20&include=author
 }
 ```
 
+When the comment's type adds fields ([comment items](design/Design-Content-Model.md#comment-items)),
+the object also has `fields`, their values by field name, without those the
+caller may not see: `"fields": {"rating": 4}`. It is absent when there is
+nothing to show. This holds for every answer that carries a comment.
+
 ### Create Comment
 
 Requires authentication. `subject` is optional plain text (never a text
@@ -316,7 +379,19 @@ Content-Type: application/json
 {"subject": "Re: the article", "body": "Nice article!", "parent_id": null}
 ```
 
-**Response (201):** Comment object.
+`fields` holds the values of the fields the comment type of the item's content
+type adds: `{"body": "Nice article!", "fields": {"rating": 4}}`. A name the type
+does not add is a 400. A value that breaks a field's constraints is a 422 whose
+`details` name the field and the code (`required`, `min`, `max` and so on), as
+for an item, and a field the caller may not write is refused.
+
+A value of another kind than its field's is a 422 with the code `shape`: a whole
+number is a JSON number, `4`, not `"4"` or `3.7`. A field that takes several values
+takes a list, also of one, `[4]`, and a field that takes one value no list. `null`
+empties a field. A value the comment holds already
+and an edit sends again is not judged.
+
+**Response (200):** Comment object.
 
 ### Get Comment
 
@@ -328,7 +403,10 @@ GET /api/v1/comment/{id}?include=author
 
 Requires authentication. Must be comment author or admin. `subject` absent
 leaves it unchanged; present (including `""`) replaces it, independently of
-`body` — a request can change one without the other.
+`body`, so a request can change one without the other. `fields` changes the fields
+it names and leaves the others as they are; `null` empties one. A field you may see
+but not change is refused, and so is the whole request: nothing of it is saved. So
+send the fields you change, not all of those you read.
 
 ```
 PUT /api/v1/comment/{id}
@@ -851,6 +929,7 @@ user's role (see "Rate Limits" in `INSTALL.md`).
 ```
 POST /api/v1/tokens
 Content-Type: application/json
+X-CSRF-Token: <token>
 
 {"name": "My Frontend", "expires_in_days": 90}
 ```
@@ -980,14 +1059,30 @@ caller may browse. A `type` of another kind without a field that declares it
 answers an empty page.
 
 ```
-GET /api/v1/media/browse?page=1&per_page=24&type=image&q=logo&sort=newest
+GET /api/v1/media/browse?per_page=24&type=image&q=logo&sort=newest
+GET /api/v1/media/browse?per_page=24&type=image&q=logo&sort=newest&after=<next>
 ```
 
-A page of the media library: `id`, `filename`, `mime_type`, `size`, `url`,
-`thumbnail_url`, `created`. Requires a signed-in caller. A holder of `access
-files` or `administer files` gets every file; anyone else gets the files they
-uploaded and the files an item they may view references, on the stages the
-request reads.
+A page of the media library's files: `id` (the file's), `filename`,
+`mime_type`, `size`, `url` (the file's address), `thumbnail_url` and
+`created`, and what the media item that owns the file says: `media_id`, `type`
+(the media type), `alt` (its alternative text, `""` when it is marked
+decorative, `null` when nobody has said) and `decorative`. `alt` and
+`decorative` are `null` and `false` for a caller who may not read those fields,
+and the four are `null` or `false` for a file no media item owns or whose
+media item the caller may not view.
+
+The list is read by cursor. Beside `data`, `total`, `page` (always 1) and
+`per_page`, the answer has `next`: pass it as `after` for the page after, and
+it is `null` on the last. `page` above 1, or an `offset` above 0, answers 400.
+`type` is `image`, `document` or `all`; `q` searches file names; `sort` is
+`newest` (the default), `oldest`, `name` or `size`.
+
+Requires a signed-in caller. A holder of `access files` or `administer files`
+gets every file; a holder of `access media overview`, `edit any media` or
+`administer media` gets the file of every media item, published or not; anyone
+else gets the files they uploaded and the files an item they may view
+references, on the stages the request reads.
 
 ---
 

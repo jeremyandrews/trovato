@@ -819,9 +819,16 @@ look. The repository is on the Studio only
 `/app/plugins-extra`, which keep the private details of `travel.trovato.site`
 private. Every later image of `network` needs both layers: AgriturismoPuro's
 over the new base first, then travel's `deploy/hosted/aws-image.sh` over the
-image that prints, and the last digest is the one to give `deploy.sh`. That
+image that prints, and then the dive site's (below). That
 repository is on the Studio only too
 (`/Users/jandrews/jesse-runs/local/travel.git`, `docs/hosted/AWS.md`).
+
+**And the dive site's theme** (since 2026-12-31): `darkwater`, in
+`/app/themes-extra`, without which `alaskadeepadventures.trovato.site` falls back
+to a stock look. Its `deploy/hosted/aws-image.sh` goes over the image travel's
+prints, and the digest it prints is then the one to give `deploy.sh`
+(`/Users/jandrews/jesse-runs/local/alaskadeepadventures.git`, `docs/AWS.md`).
+
 `trovato_groups` is a name the kernel keeps for itself, so it loads from
 `/app/plugins-extra` only because `PLUGIN_OVERRIDES` names it: the entry of
 `network` in `deploy/aws/plugin-overrides.json`, which `render-site.sh` reads.

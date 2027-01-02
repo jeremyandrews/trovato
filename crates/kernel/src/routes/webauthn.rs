@@ -32,10 +32,11 @@ use crate::audit::{SecurityEvent, SecurityEventKind};
 use crate::models::WebauthnCredential;
 use crate::models::webauthn_credential::{counter_regressed, encode_credential_id};
 use crate::routes::helpers::{require_csrf_header, require_login, require_login_json};
+use crate::services::account_proof::{self, ProofKind, Purpose};
 use crate::services::second_factor::{self, Factor, Owed};
 use crate::services::webauthn::{
-    PendingAuthentication, PendingRegistration, SESSION_WEBAUTHN_AUTH, SESSION_WEBAUTHN_REG,
-    ceremony_expiry, ceremony_is_live,
+    PendingAuthentication, PendingProof, PendingRegistration, SESSION_WEBAUTHN_AUTH,
+    SESSION_WEBAUTHN_PROOF, SESSION_WEBAUTHN_REG, ceremony_expiry, ceremony_is_live,
 };
 use crate::state::AppState;
 
@@ -71,12 +72,19 @@ pub struct RegisterFinishRequest {
 /// credentials are passed as `exclude_credentials` so an authenticator that is
 /// already enrolled declines rather than silently creating a duplicate.
 ///
+/// The session alone is not enough (B674): the body carries the proof that the
+/// account is its owner's, which `services::account_proof` checks before a
+/// challenge is made. Every start needs its own. A refusal answers 403 with a
+/// stable `code` and the `proofs` the account may give.
+///
 /// A session held until its account has a second factor (B353) may register one
 /// too, as long as the account has none.
 async fn register_start(
     State(state): State<AppState>,
     session: Session,
+    axum::Extension(client_ip): axum::Extension<crate::middleware::ClientIp>,
     headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
     let user = match require_login_json(&state, &session).await {
         Ok(u) => u,
@@ -91,6 +99,19 @@ async fn register_start(
             "Passkeys are not available on this site.",
         )
         .into_response();
+    };
+    let given = match account_proof::given_in_json(&body) {
+        Ok(given) => given,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let asking = account_proof::Asking {
+        session: &session,
+        purpose: Purpose::AddPasskey,
+        ip: &client_ip.0,
+    };
+    let proven = match account_proof::check(&state, &user, asking, given).await {
+        Ok(proven) => proven,
+        Err(refusal) => return refusal.into_json(),
     };
 
     let existing = match WebauthnCredential::list_for_user(state.db(), user.id).await {
@@ -135,6 +156,7 @@ async fn register_start(
         state: reg_state,
         expires_at: ceremony_expiry(chrono::Utc::now().timestamp()),
         user_id: user.id,
+        proof: Some(proven),
     };
     if let Err(e) = session.insert(SESSION_WEBAUTHN_REG, pending).await {
         tracing::error!(error = %e, "failed to store registration ceremony state");
@@ -238,6 +260,15 @@ async fn register_finish(
         .into_response();
     }
 
+    // A ceremony stored by a server from before B674 holds no proof.
+    let Some(proof) = pending.proof else {
+        state
+            .security_audit()
+            .emit(audit_failure("ceremony_without_proof"))
+            .await;
+        return no_longer_accepted();
+    };
+
     let passkey = match webauthn.finish_passkey_registration(&body.credential, &pending.state) {
         Ok(pk) => pk,
         Err(e) => {
@@ -261,8 +292,10 @@ async fn register_finish(
         .filter(|n| !n.is_empty());
 
     // A held session proved the password alone: it adds no passkey to an
-    // account that has got a factor since. Read under the account's lock, as
-    // every change to its factors is made.
+    // account that has got a factor since. And whatever proved the account at
+    // `/start` must still be what it would be asked for now, of the same
+    // password. Read under the account's lock, as every change to its
+    // factors is made.
     let held = crate::middleware::second_factor_required(&session).await;
     let here = state.factors_here();
     let opened = async {
@@ -273,17 +306,26 @@ async fn register_finish(
                 .await?
                 .is_some()
                 || second_factor::owed(&mut tx, user.id, here).await? == Owed::Passkey);
-        anyhow::Ok((tx, has_factor))
+        let still = has_factor
+            || account_proof::still_accepted(&mut tx, user.id, here, &session, &proof).await?;
+        anyhow::Ok((tx, has_factor, still))
     };
     // The credential and `passkey.registered` commit together, or neither
     // happens.
     let mut tx = match opened.await {
-        Ok((tx, false)) => tx,
-        Ok((tx, true)) => {
+        Ok((tx, false, true)) => tx,
+        Ok((tx, has_factor, _)) => {
             // Over before the event is written: that one names the account
             // on another connection, and would wait for the lock held here.
             if let Err(e) = tx.rollback().await {
                 warn!(error = %e, "failed to end a refused registration");
+            }
+            if !has_factor {
+                state
+                    .security_audit()
+                    .emit(audit_failure("proof_no_longer_accepted"))
+                    .await;
+                return no_longer_accepted();
             }
             state
                 .security_audit()
@@ -372,6 +414,129 @@ async fn register_finish(
         "credential_id": credential.id,
         "device_name": credential.display_name(),
     }))
+    .into_response()
+}
+
+/// Body of `POST /user/webauthn/proof/start`.
+#[derive(Deserialize)]
+pub struct ProofStartRequest {
+    /// What the proof is for: `add_passkey`, `set_up_app`, `recovery_codes`
+    /// or `link_provider`. The assertion proves nothing for another.
+    pub purpose: Purpose,
+}
+
+/// `POST /user/webauthn/proof/start`: the challenge for one of the account's
+/// passkeys, as the proof that the account is its owner's (B674).
+///
+/// Its own ceremony, under its own session key
+/// ([`crate::services::webauthn::SESSION_WEBAUTHN_PROOF`]): single use, tied to
+/// the account, to the purpose and to the relying party id, and with the same
+/// expiry as every other. Only passkeys that work under the current relying
+/// party id are offered. The answer to it goes, as `passkey`, in the body of
+/// the request it is for, which checks it with the signature counter as a sign
+/// in does. An account that may not give a passkey is answered 403
+/// `proof_required`, with the proofs it may give.
+async fn proof_start(
+    State(state): State<AppState>,
+    session: Session,
+    axum::Extension(client_ip): axum::Extension<crate::middleware::ClientIp>,
+    headers: HeaderMap,
+    Json(body): Json<ProofStartRequest>,
+) -> Response {
+    let user = match require_login_json(&state, &session).await {
+        Ok(u) => u,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if let Err(refusal) = require_csrf_header(&session, &headers).await {
+        return refusal.into_response();
+    }
+    let failed = || {
+        crate::error::AppError::with_status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::i18n::text("Could not start passkey verification.", &[]),
+        )
+        .into_response()
+    };
+    let here = state.factors_here();
+    let (Some(webauthn), Some(rp_id)) = (state.webauthn(), here.rp_id) else {
+        return crate::error::AppError::with_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::i18n::text("Passkeys are not available on this site.", &[]),
+        )
+        .into_response();
+    };
+    let proofs = match account_proof::accepted_for(&state, user.id).await {
+        Ok(Some(proofs)) => proofs,
+        Ok(None) => return failed(),
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user.id, "failed to read what proves an account");
+            return failed();
+        }
+    };
+    if !proofs.contains(&ProofKind::Passkey) {
+        let refused = account_proof::Refusal {
+            why: account_proof::Why::Required,
+            proofs,
+        };
+        let asking = account_proof::Asking {
+            session: &session,
+            purpose: body.purpose,
+            ip: &client_ip.0,
+        };
+        account_proof::record_refusal(&state, user.id, asking, Some(ProofKind::Passkey), &refused)
+            .await;
+        return refused.into_json();
+    }
+    let credentials = match WebauthnCredential::list_for_user(state.db(), user.id).await {
+        Ok(credentials) => credentials,
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user.id, "failed to load passkeys for a proof");
+            return failed();
+        }
+    };
+    let passkeys: Vec<_> = credentials
+        .iter()
+        .filter(|c| c.works_under(rp_id))
+        .filter_map(|c| c.passkey().ok())
+        .collect();
+    let (challenge, auth_state) = match webauthn.start_passkey_authentication(&passkeys) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(error = %e, user_id = %user.id, "failed to start a passkey proof");
+            return failed();
+        }
+    };
+    let pending = PendingProof {
+        state: auth_state,
+        expires_at: ceremony_expiry(chrono::Utc::now().timestamp()),
+        user_id: user.id,
+        purpose: body.purpose,
+        rp_id: rp_id.to_string(),
+        nonce: Uuid::new_v4().simple().to_string(),
+    };
+    if let Err(e) = session.insert(SESSION_WEBAUTHN_PROOF, pending).await {
+        tracing::error!(error = %e, "failed to store a passkey proof ceremony");
+        return failed();
+    }
+    let next_token = crate::form::csrf::generate_csrf_token(&session).await;
+    Json(serde_json::json!({
+        "options": challenge,
+        "csrf_token": next_token,
+    }))
+    .into_response()
+}
+
+/// The answer to a `/register/finish` whose proof would not be accepted now:
+/// the account changed since `/start` (an app was turned on, a role began to
+/// require a factor, the password changed), or the ceremony holds no proof.
+fn no_longer_accepted() -> Response {
+    crate::error::AppError::action_required(
+        "proof_no_longer_accepted",
+        crate::i18n::text(
+            "Your account changed while the passkey was being made. Start again.",
+            &[],
+        ),
+    )
     .into_response()
 }
 
@@ -1000,6 +1165,7 @@ async fn revoke_credential(
                 .into_response()
         }
         Ok(Some(true)) => {
+            account_proof::forget_recent_sign_in(&session).await;
             info!(user_id = %user.id, credential = %id, "passkey revoked");
             Json(serde_json::json!({ "success": true })).into_response()
         }
@@ -1084,6 +1250,7 @@ async fn remove_password(
     if let Err(e) = session.cycle_id().await {
         warn!(error = %e, "failed to cycle session after going passwordless");
     }
+    account_proof::forget_recent_sign_in(&session).await;
 
     info!(user_id = %user.id, "account went passwordless");
 
@@ -1163,7 +1330,23 @@ async fn passkeys_page(State(state): State<AppState>, session: Session) -> Respo
         }
     };
 
+    // The proof a registration asks for, shown before the button is pressed
+    // (B674).
+    let proofs = match account_proof::accepted_for(&state, user.id).await {
+        Ok(proofs) => proofs.unwrap_or_default(),
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user.id, "failed to read what proves an account");
+            return crate::routes::helpers::render_server_error(
+                "Could not render the passkeys page.",
+            );
+        }
+    };
+    let proof_names: Vec<&str> = proofs.iter().map(|p| p.as_str()).collect();
+    let recent = account_proof::signed_in_recently(&session).await;
+
     let mut context = tera::Context::new();
+    context.insert("proofs", &proof_names);
+    context.insert("signed_in_recently", &recent);
     context.insert("csrf_token", &csrf_token);
     context.insert("user", &user);
     context.insert("credentials", &views);
@@ -1208,6 +1391,11 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
         path: "/user/webauthn/register/finish",
         param: super::account::Param::Any,
         methods: || post(register_finish),
+    },
+    super::account::AccountRoute {
+        path: "/user/webauthn/proof/start",
+        param: super::account::Param::Any,
+        methods: || post(proof_start),
     },
     super::account::AccountRoute {
         path: "/user/webauthn/login/start",

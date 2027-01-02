@@ -5,6 +5,8 @@
 {% block content %}
 <div class="admin-card">
     <p>{{ t(s="Are you sure you want to delete the {name} field?", name=field.label) }}</p>
+    {% if of_profiles %}<p>{% if limited %}{{ t(s="Only some roles may see or change this field, and that limit goes with it.") }} {% endif %}{{ t(s="The values stored in it are kept, and nobody is shown them. A new field of the same name shows them to those you choose for it.") }}</p>
+    {% elif limited %}<p>{% if of_comments %}{{ t(s="Only some roles may see or change this field, and that limit goes with it. The values stored in it are kept, and nobody is shown them. A new field of the same name shows them to everybody until you limit it.") }}{% else %}{{ t(s="Only some roles may see or change this field, and that limit goes with it. The values stored in it are kept and shown to everybody who may see the item. A new field of the same name shows them to everybody too until you limit it.") }}{% endif %}</p>{% endif %}
     {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
     <p><a href="/admin/structure/types/{{ type_name }}/fields">{{ t(s="Cancel") }}</a></p>
 </div>

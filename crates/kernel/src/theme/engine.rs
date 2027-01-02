@@ -2581,6 +2581,9 @@ impl ThemeEngine {
         element.title = element.title.as_deref().map(mark);
         element.description = element.description.as_deref().map(mark);
         element.placeholder = element.placeholder.as_deref().map(mark);
+        if let Some(note) = &mut element.note {
+            note.text = note.text.as_deref().map(mark);
+        }
         match &mut element.element_type {
             ElementType::Submit { value } => *value = mark(value),
             ElementType::Select { options, .. }
@@ -2597,6 +2600,61 @@ impl ThemeEngine {
         std::borrow::Cow::Owned(element)
     }
 
+    /// `element`, the titled container `name`, as a group for assistive
+    /// technology: named by its title, which has the id `label`, and described by
+    /// its help text and its note, where it has a note, and by what is wrong with it.
+    /// A control in it that has no label of its own, a
+    /// place of a repeating field, is named by the title too, and each is
+    /// described by the group's `error` unless it has one of its own.
+    fn group(
+        element: &crate::form::FormElement,
+        name: &str,
+        label: &str,
+        error: Option<&str>,
+        field_errors: &std::collections::HashMap<&str, &str>,
+    ) -> crate::form::FormElement {
+        use crate::form::ElementType;
+        let described = format!("error-{name}");
+        let mut group = element
+            .clone()
+            .attribute("role", "group")
+            .attribute("aria-labelledby", label);
+        let noted = element.note.as_ref();
+        let help = noted.filter(|_| element.description.is_some());
+        let by: Vec<String> = help
+            .map(|_| format!("description-{name}"))
+            .into_iter()
+            .chain(noted.map(|note| note.id.clone()))
+            .chain(error.map(|_| described.clone()))
+            .collect();
+        if !by.is_empty() {
+            group = group.attribute("aria-describedby", by.join(" "));
+        }
+        for (child_name, child) in &mut group.children {
+            if matches!(
+                child.element_type,
+                ElementType::Hidden | ElementType::Markup { .. } | ElementType::Container
+            ) {
+                continue;
+            }
+            let mut control = child.clone();
+            if control.title.is_none() {
+                control = control.attribute("aria-labelledby", label);
+            }
+            // One with words of its own prints the attribute for them.
+            let own = field_errors.contains_key(child_name.as_str())
+                || control.description.is_some()
+                || control.unit.is_some();
+            if error.is_some() && !own {
+                control = control
+                    .attribute("aria-describedby", described.as_str())
+                    .attribute("aria-invalid", "true");
+            }
+            *child = control;
+        }
+        group
+    }
+
     /// Render a single form element to HTML.
     fn render_form_element(
         &self,
@@ -2609,6 +2667,14 @@ impl ThemeEngine {
         use crate::form::ElementType;
 
         let field_error = field_errors.get(name).copied();
+        // A container with a title is a group of controls named by it.
+        let title_id = (matches!(element.element_type, ElementType::Container)
+            && element.title.is_some())
+        .then(|| format!("label-{name}"));
+        let grouped = title_id
+            .as_ref()
+            .map(|label| Self::group(element, name, label, field_error, field_errors));
+        let element = grouped.as_ref().unwrap_or(element);
 
         let widget_template;
         let template_name = match &element.element_type {
@@ -2630,6 +2696,7 @@ impl ThemeEngine {
             ElementType::Fieldset { .. } => "form/fieldset.html",
             ElementType::Markup { .. } => "form/markup.html",
             ElementType::Container => "form/container.html",
+            ElementType::HumanCheck { .. } => "form/human_check.html",
         };
         // An admin form's element: its admin template when there is one.
         let admin_template = admin
@@ -2641,6 +2708,10 @@ impl ThemeEngine {
         let mut el_context = context.clone();
         el_context.insert("name", name);
         el_context.insert("element", &Self::marked_element(element));
+
+        if let Some(title_id) = &title_id {
+            el_context.insert("title_id", title_id);
+        }
 
         // Pass per-field error for aria-describedby and aria-invalid
         if let Some(error_msg) = field_error {
@@ -2903,6 +2974,70 @@ mod tests {
         assert!(html.contains(r#"<option value="a">A</option>"#), "{html}");
         assert!(!html.contains("selected"), "{html}");
         assert!(!html.contains("checked"), "{html}");
+    }
+
+    /// A human check description with no attributes is valid, and its widget
+    /// renders as a bare `div` with the script beside it.
+    #[test]
+    fn a_human_check_widget_without_attributes_renders() {
+        use crate::form::{Form, FormElement};
+        use trovato_sdk::types::{HumanCheckCsp, HumanCheckDescription, HumanCheckElement};
+        let templates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
+        let engine = ThemeEngine::new(&[templates], None, Default::default()).unwrap();
+        let widget = crate::services::human_check::validate(HumanCheckDescription {
+            script: "https://challenges.example.com/api.js".to_string(),
+            element: HumanCheckElement {
+                tag: "div".to_string(),
+                attributes: Default::default(),
+            },
+            token_field: "challenge-token".to_string(),
+            csp: HumanCheckCsp::default(),
+        })
+        .unwrap();
+        let form = Form::new("probe")
+            .element("human_check", FormElement::human_check(Some(&widget)))
+            .element("op", FormElement::submit("Send"));
+        let html = engine.render_form(&form).unwrap();
+        assert!(html.contains("<div></div>"), "{html}");
+        assert!(
+            html.contains(
+                r#"<script src="https://challenges.example.com/api.js" async defer></script>"#
+            ),
+            "{html}"
+        );
+    }
+
+    /// A browser reads the first `aria-describedby` of a control alone, so the box of a
+    /// reference has one that names all there is to say of it.
+    #[test]
+    fn a_reference_with_an_error_is_described_once() {
+        use crate::form::{FormElement, ValidationError};
+        let templates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
+        let engine = ThemeEngine::new(&[templates], None, Default::default()).unwrap();
+        let reference = |title: &str| FormElement::widget("record_reference").title(title);
+        let form = Form::new("probe")
+            .element("near", reference("Near").description("Where it is"))
+            .element(
+                "far",
+                FormElement::container()
+                    .title("Far")
+                    .child("far[0]", FormElement::widget("record_reference")),
+            );
+        let errors = ["near", "far"].map(|name| ValidationError::field(name, "No such item."));
+        let html = engine.render_form_with_errors(&form, &errors).unwrap();
+        for (name, said) in [
+            ("near", "description-near error-near"),
+            ("far[0]", "error-far"),
+        ] {
+            let (_, tag) = html
+                .split_once(&format!(r#"id="{name}_autocomplete""#))
+                .unwrap();
+            let (tag, _) = tag.split_once('>').unwrap();
+            let all: Vec<&str> = tag.split("aria-describedby=\"").skip(1).collect();
+            assert_eq!(all.len(), 1, "{name}: {tag}");
+            assert_eq!(all[0].split('"').next().unwrap().trim(), said, "{name}");
+            assert_eq!(tag.matches("aria-invalid").count(), 1, "{name}: {tag}");
+        }
     }
 
     #[test]

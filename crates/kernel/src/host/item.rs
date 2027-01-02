@@ -166,6 +166,7 @@ fn write_error_code(e: &anyhow::Error) -> i32 {
         || e.downcast_ref::<crate::content::comment_kind::CommentRefused>()
             .is_some()
         || e.downcast_ref::<crate::content::kind::LiveOnly>().is_some()
+        || e.is::<crate::content::profile_kind::ProfileRefused>()
         || e.downcast_ref::<crate::content::menu_link_kind::MenuLinkRefused>()
             .is_some()
     {
@@ -173,6 +174,7 @@ fn write_error_code(e: &anyhow::Error) -> i32 {
     }
     if e.downcast_ref::<crate::models::item::RevisionChanged>()
         .is_some()
+        || e.is::<crate::content::profile_kind::AccountHeld>()
     {
         return host_errors::ERR_ITEM_CHANGED;
     }
@@ -497,7 +499,7 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     };
 
                     let json = match result {
-                        Ok(Some(item)) => match serde_json::to_string(&item) {
+                        Ok(Some(item)) => match crate::content::item_service::told(&item) {
                             Ok(json) => json,
                             Err(_) => return host_errors::ERR_SERIALIZE_FAILED,
                         },
@@ -806,6 +808,9 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let Some(search) = services.search_service() else {
                         return host_errors::ERR_ITEM_SERVICE_UNAVAILABLE;
                     };
+                    if search.has_too_many_words(&input.query).await {
+                        return host_errors::ERR_PARAM_DESERIALIZE;
+                    }
                     let stages = caller.data().request.read_stages().to_vec();
                     let limit = input.limit.unwrap_or(10).clamp(1, MAX_SEARCH_ITEMS_LIMIT);
                     let offset = input.offset.unwrap_or(0).max(0);
@@ -822,23 +827,22 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         sort: crate::search::SearchSort::parse(input.sort.as_deref()),
                     };
                     let visibility = items.search_visibility(&user, &stages).await;
-                    let mut found = match search
-                        .search_unrecorded_filtered(
-                            &input.query,
-                            &visibility,
-                            &filter,
-                            limit,
-                            offset,
-                        )
-                        .await
-                    {
+                    let searched = async {
+                        let query = &input.query;
+                        let found = search
+                            .search_unrecorded_filtered(query, &visibility, &filter, limit, offset)
+                            .await?;
+                        items
+                            .shown_search_results(&search, found, &visibility, &filter, &user)
+                            .await
+                    };
+                    let found = match searched.await {
                         Ok(found) => found,
                         Err(e) => {
                             warn!(error = %e, "search-items host function failed");
                             return host_errors::ERR_SQL_FAILED;
                         }
                     };
-                    found.results = items.filter_search_results(found.results, &user).await;
                     let out = serde_json::json!({
                         "items": found.results.iter().map(|r| serde_json::json!({
                             "id": r.id,
@@ -927,7 +931,9 @@ fn translation_error_code(e: &anyhow::Error) -> i32 {
             | TranslationRefused::OwnLanguage
             | TranslationRefused::Title
             | TranslationRefused::LongTitle
-            | TranslationRefused::Fields,
+            | TranslationRefused::Fields
+            | TranslationRefused::UnstorableTitle
+            | TranslationRefused::UnstorableFields,
         ) => host_errors::ERR_PARAM_DESERIALIZE,
         None => write_error_code(e),
     }

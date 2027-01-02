@@ -23,9 +23,9 @@ Trovato is Italian for "found." The mark is a lowercase t with a terracotta dot 
 Trovato is at 0.108.0, working toward 1.0. The plugin contract is frozen; the version number is pre-1.0 because the CMS around it is not finished yet.
 <!-- version:end -->
 
-The remaining work before 1.0 is reviewing the security findings from private development, triaging dependency advisories, and finishing the admin interface. Some things are deliberately not done: there is no plugin registry and no package format, so a plugin is built and installed from a directory on disk; role, permission, stage and system-configuration screens are driven by config import rather than by forms; semantic search compares vectors exactly, with no approximate index; and migrations only move forward.
+The remaining work before 1.0 is reviewing the security findings from private development, triaging dependency advisories, and finishing the admin interface. Some things are not done: there is no plugin registry and no package format, so a plugin is built and installed from a directory on disk; lenses, vote kinds and a few other settings are set by config import rather than by forms; semantic search compares vectors exactly, with no approximate index; and migrations only move forward.
 
-[KNOWN-ISSUES.md](KNOWN-ISSUES.md) is the full list, and [ROADMAP.md](ROADMAP.md) says what happens to it.
+[KNOWN-ISSUES.md](KNOWN-ISSUES.md) lists the main ones, and [ROADMAP.md](ROADMAP.md) says what happens to them.
 
 ## Quick start
 
@@ -39,6 +39,8 @@ docker compose --profile full up
 ```
 
 Open http://localhost:3001 and follow the installer. The `full` profile is what starts the Trovato container; without it, `docker compose up` brings up PostgreSQL and Redis alone, which is what you want when running the server natively on port 3000.
+
+This runs the newest release. For the newest build of `main` instead, put `TROVATO_TAG=nightly` in `.env`. PostgreSQL and Redis answer on this machine only; [Docker development](docs/docker-development.md#opening-a-database-port) says how to open one on purpose.
 
 To build from source, see [INSTALL.md](INSTALL.md).
 

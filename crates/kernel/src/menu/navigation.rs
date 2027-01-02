@@ -4,7 +4,8 @@
 //!
 //! # The cache
 //!
-//! Every `menu_link` row of a stage is read in one query, every path's alias
+//! Every menu link of a stage is read in one query, which also reads what the site says of
+//! the entries of plugins ([`super::entries`]), every path's alias
 //! source in one more, and, for a language other than the site default, every
 //! translated target title in a third. The result is held in one `moka` cache
 //! with a TTL, keyed by site (in `host` mode), stage and language, so a warm render costs no menu,
@@ -29,8 +30,12 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::MenuDefinition;
+use super::entries::{MainHasEntries, Overrides, Placed};
+use crate::content::link_pages::PageOfLink;
+use crate::group::GroupTypeSet;
 use crate::metrics::CacheName;
 use crate::models::MenuLink;
+use crate::models::menu_link::StageMenus;
 use crate::state::AppState;
 use crate::tap::UserContext;
 
@@ -47,7 +52,7 @@ const CONFIG_MENUS_TTL: Duration = Duration::from_secs(300);
 /// a thousand sites with 500 links each, and at a few hundred bytes a link
 /// some 150 MB at most. It was 64 entries whatever their size, which on a
 /// network of more sites than that refused a newly read site's menus once the
-/// busier sites' filled it, so that site reread `menu_link` on every request
+/// busier sites' filled it, so that site reread its links on every request
 /// (B575j).
 const CONFIG_MENUS_CAPACITY: u64 = 500_000;
 
@@ -64,7 +69,7 @@ type ConfigMenusCache = Cache<(Option<Uuid>, Uuid, String), Arc<ConfigMenus>>;
 /// stored after it (B575ac).
 static CONFIG_MENUS_EPOCH: Mutex<u64> = Mutex::new(0);
 
-/// The epoch to take before a read of `menu_link`, to pass to
+/// The epoch to take before a read of the links, to pass to
 /// [`store_config_menus`] with what the read found.
 fn config_menus_epoch(epoch_lock: &Mutex<u64>) -> u64 {
     *epoch_lock
@@ -109,7 +114,7 @@ fn config_menus_cache() -> ConfigMenusCache {
 }
 
 /// What one stage's menus weigh in [`CONFIG_MENUS`]: one for the entry, one
-/// for each link and each alias it holds, and [`DOCS_PAGE_WEIGHT`] for each
+/// for each link, each alias and each override of an entry it holds, and [`DOCS_PAGE_WEIGHT`] for each
 /// page [`ConfigMenus::docs_pages`] may come to hold: it is filled after the
 /// entry is weighed.
 fn config_menus_weight(menus: &ConfigMenus) -> u32 {
@@ -117,6 +122,7 @@ fn config_menus_weight(menus: &ConfigMenus) -> u32 {
         .links
         .len()
         .saturating_add(menus.sources.len())
+        .saturating_add(menus.overrides.values().map(BTreeMap::len).sum())
         .saturating_add(menus.top_level("docs").count() * DOCS_PAGE_WEIGHT);
     u32::try_from(held).map_or(u32::MAX, |held| held.saturating_add(1))
 }
@@ -158,7 +164,7 @@ pub struct MenuTreeLink {
     pub children: Vec<MenuTreeLink>,
 }
 
-/// One `menu_link` row as the cache holds it.
+/// One menu link as the cache holds it.
 #[derive(Debug, Clone)]
 struct CachedLink {
     /// The row, its path and title already localized for the entry's language.
@@ -166,6 +172,17 @@ struct CachedLink {
     /// The row's path as stored, without query or fragment: what the viewer
     /// filter checks.
     follow_path: String,
+    /// The title its page has in the entry's language, when the link is without words of
+    /// its own there and its text is the page's title. The link's row holds the text.
+    page_title: Option<PageTitle>,
+}
+
+/// The title of a page in the language of a menu, which a viewer is shown who may see
+/// the page.
+#[derive(Debug, Clone)]
+struct PageTitle {
+    title: String,
+    page: Arc<PageOfLink>,
 }
 
 /// Every config menu of one stage, in one language.
@@ -175,6 +192,8 @@ pub struct ConfigMenus {
     links: Vec<CachedLink>,
     /// What each link path that is an alias stands for.
     sources: HashMap<String, String>,
+    /// What the site says of the entries plugins put in its menus, by menu.
+    overrides: BTreeMap<String, Overrides>,
     /// The pages the top level of the `docs` menu leads to, by the link's path
     /// as drawn: read when a page first draws them ([`super::docs::cards`])
     /// and dropped with the menus.
@@ -223,7 +242,17 @@ impl ConfigMenus {
     /// page its alias stands for, and every link under a dropped one goes with
     /// it. The network's administrators keep every link; a site's own may not
     /// open every page, so theirs are checked.
-    pub fn links_viewer_may_follow(&self, state: &AppState, viewer: &UserContext) -> Vec<MenuLink> {
+    ///
+    /// `groups` are the group types of the site. A link that is drawn with the title of its
+    /// page is so only for who may see the page
+    /// ([`ItemService::sees_pages_of_links`](crate::content::ItemService::sees_pages_of_links));
+    /// anybody else is shown the text of the link.
+    fn links_viewer_may_follow(
+        &self,
+        state: &AppState,
+        viewer: &UserContext,
+        groups: Option<&GroupTypeSet>,
+    ) -> Vec<MenuLink> {
         let refused: HashSet<Uuid> = if opens_every_page(viewer) {
             HashSet::new()
         } else {
@@ -238,7 +267,18 @@ impl ConfigMenus {
                 .map(|cached| cached.link.id)
                 .collect()
         };
-        let links: Vec<MenuLink> = self.links.iter().map(|c| c.link.clone()).collect();
+        let sees = state.items().sees_pages_of_links(viewer, groups);
+        let links: Vec<MenuLink> = self
+            .links
+            .iter()
+            .map(|cached| {
+                let mut link = cached.link.clone();
+                if let Some(page) = cached.page_title.as_ref().filter(|p| sees(&p.page)) {
+                    link.title.clone_from(&page.title);
+                }
+                link
+            })
+            .collect();
         without_descendants_of(links, refused)
     }
 }
@@ -289,7 +329,20 @@ async fn load_config_menus(
     stage: Uuid,
     language: &str,
 ) -> anyhow::Result<ConfigMenus> {
-    let links = MenuLink::find_by_stage(state.db(), stage).await?;
+    // Words are the content translation plugin's. Without it every link shows the original.
+    let plugin = state.is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION);
+    let translated = plugin && language != state.default_language();
+    // A link has words in the default language when it was written in another one.
+    let worded = plugin && state.known_languages().len() > 1;
+    let StageMenus {
+        links,
+        overrides,
+        words,
+    } = if worded {
+        MenuLink::find_by_stage_in(state.db(), stage, language).await?
+    } else {
+        MenuLink::find_by_stage(state.db(), stage).await?
+    };
 
     // One alias lookup for both uses: the viewer filter asks what a path
     // without its query stands for, localization what the path as written does.
@@ -311,14 +364,19 @@ async fn load_config_menus(
         .iter()
         .map(|link| strip_query(&link.path).to_string())
         .collect();
-    let links = localize_menu_links(state, links, &sources, language).await?;
+    let links = localize_menu_links(state, links, &sources, language, translated, words).await?;
     Ok(ConfigMenus {
         links: links
             .into_iter()
             .zip(follow_paths)
-            .map(|(link, follow_path)| CachedLink { link, follow_path })
+            .map(|((link, page_title), follow_path)| CachedLink {
+                link,
+                follow_path,
+                page_title,
+            })
             .collect(),
         sources,
+        overrides,
         docs_pages: tokio::sync::OnceCell::new(),
     })
 }
@@ -338,27 +396,37 @@ async fn load_config_menus(
 ///   negotiation passes through (`/static`, `/api`), does not.
 ///
 /// A link that exists in `language` gains the `/{language}` prefix, so the click
-/// stays in the language. An item link's title is also replaced by the
-/// translated item's title **when the link's own title is the target's
-/// default-language title**, which is the common case of a menu label mirroring a
-/// page title. A label somebody wrote by hand is theirs, and is left as they
-/// wrote it.
+/// stays in the language. An item link whose target has no translation keeps its address,
+/// which opens the original.
 ///
-/// An item link whose target has no translation is untouched, address and label
-/// both. A translated label on an untranslated page is a promise the click
-/// breaks.
+/// What a link shows, the first there is of:
+///
+/// - its own words in `language`, which are in `words`, by the link;
+/// - the translated title of its page **when the link's own title is the page's
+///   default-language title**, for a viewer who may see the page: the second part of each
+///   answer. A label somebody wrote by hand is theirs, and is left as they wrote it;
+/// - its title as stored.
 ///
 /// One query for every menu of the stage, made when the cache is filled: `sources`
-/// is the alias resolution the loader already holds.
+/// is the alias resolution the loader already holds. `translated` is whether pages are
+/// translated into `language`, which they are not into the default one: there a link
+/// shows its own words or its title as stored.
 async fn localize_menu_links(
     state: &AppState,
-    links: Vec<MenuLink>,
+    mut links: Vec<MenuLink>,
     sources: &HashMap<String, String>,
     language: &str,
-) -> anyhow::Result<Vec<MenuLink>> {
+    translated: bool,
+    words: HashMap<Uuid, String>,
+) -> anyhow::Result<Vec<(MenuLink, Option<PageTitle>)>> {
+    for link in &mut links {
+        if let Some(own) = words.get(&link.id) {
+            crate::content::translation::overlay_title(&mut link.title, own);
+        }
+    }
     let languages = state.languages();
     if links.is_empty() || languages.prefix(language).is_empty() {
-        return Ok(links);
+        return Ok(links.into_iter().map(|link| (link, None)).collect());
     }
     // The default language on a site that prefixes it: every link the
     // language serves gains `/{default}`, and there is nothing to translate.
@@ -370,7 +438,7 @@ async fn localize_menu_links(
                 if let Some(path) = path_in_language(&link.path, language, &known) {
                     link.path = path;
                 }
-                link
+                (link, None)
             })
             .collect());
     }
@@ -397,10 +465,10 @@ async fn localize_menu_links(
     // Translations live in the content translation plugin's table, which a
     // site without that plugin does not have: reading it there failed the
     // whole load, and every menu on the page came back empty (B371).
-    let translations = if state.is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION) {
-        state.items().translated_titles_for(&ids, language).await?
+    let pages = if translated {
+        state.items().pages_of_links(&ids, language).await?
     } else {
-        std::collections::HashMap::new()
+        HashMap::new()
     };
 
     Ok(links
@@ -414,17 +482,23 @@ async fn localize_menu_links(
                 {
                     link.path = path;
                 }
-                return link;
+                return (link, None);
             };
-            let Some((translated_title, default_title)) = translations.get(&id) else {
-                return link;
+            let Some(page) = pages.get(&id) else {
+                return (link, None);
             };
 
             link.path = format!("/{language}{}", link.path);
-            if link.title == *default_title {
-                crate::content::translation::overlay_title(&mut link.title, translated_title);
-            }
-            link
+            let page_title =
+                (!words.contains_key(&link.id) && link.title == page.original).then(|| {
+                    let mut title = link.title.clone();
+                    crate::content::translation::overlay_title(&mut title, &page.translated);
+                    PageTitle {
+                        title,
+                        page: Arc::clone(&page.facts),
+                    }
+                });
+            (link, page_title)
         })
         .collect())
 }
@@ -619,8 +693,8 @@ pub(super) struct TreeNode {
 /// The one tree builder: the links under `root` (`None` for the top level),
 /// each with the links under it, in the order `nodes` is in.
 ///
-/// Depth is bounded, which keeps a parent cycle written straight into the
-/// table from recursing forever.
+/// No node is drawn under itself, nor is `root`: where it would be, it is left out with what
+/// is under it. Depth is bounded too.
 pub(super) fn build_tree<R: Requested + ?Sized>(
     nodes: &[TreeNode],
     root: Option<&str>,
@@ -630,30 +704,34 @@ pub(super) fn build_tree<R: Requested + ?Sized>(
         under: &HashMap<Option<&'a str>, Vec<&'a TreeNode>>,
         parent: Option<&'a str>,
         requested: &R,
-        depth: usize,
+        above: &mut Vec<&'a str>,
     ) -> Vec<MenuTreeLink> {
         const MAX_DEPTH: usize = 16;
-        if depth > MAX_DEPTH {
+        if above.len() > MAX_DEPTH {
             return Vec::new();
         }
-        under
-            .get(&parent)
-            .into_iter()
-            .flatten()
-            .map(|node| MenuTreeLink {
+        let mut links = Vec::new();
+        for node in under.get(&parent).into_iter().flatten() {
+            if above.contains(&node.key.as_str()) {
+                continue;
+            }
+            above.push(&node.key);
+            links.push(MenuTreeLink {
                 title: node.title.clone(),
                 path: node.path.clone(),
                 active: requested.is_active(&node.path),
-                children: level(under, Some(&node.key), requested, depth + 1),
-            })
-            .collect()
+                children: level(under, Some(&node.key), requested, above),
+            });
+            above.pop();
+        }
+        links
     }
     // Grouped once, so a menu costs what it holds and not its square.
     let mut under: HashMap<Option<&str>, Vec<&TreeNode>> = HashMap::new();
     for node in nodes {
         under.entry(node.parent.as_deref()).or_default().push(node);
     }
-    level(&under, root, requested, 0)
+    level(&under, root, requested, &mut root.into_iter().collect())
 }
 
 /// Config links as trees, one per menu name, leaving out hidden links and
@@ -697,7 +775,7 @@ fn config_trees(
         .collect()
 }
 
-/// Plugin entries this viewer may see as trees: the root entries, and the
+/// The `placed` plugin entries this viewer may see as trees: the root entries, and the
 /// entries under every parent path, keyed by that path.
 ///
 /// An entry's own children hang under it, so `/user`'s list carries the
@@ -708,12 +786,11 @@ fn config_trees(
 /// that language ([`path_in_language`]). The registered path stays the key, so
 /// `menus_by_parent` is looked up the same way in every language.
 fn plugin_trees(
-    state: &AppState,
+    placed: &Placed<'_>,
     viewer: &UserContext,
     requested: &RequestedPage<'_>,
 ) -> (Vec<MenuTreeLink>, BTreeMap<String, Vec<MenuTreeLink>>) {
-    let registry = state.menu_registry();
-    let parents: Vec<String> = registry.parent_paths().map(str::to_string).collect();
+    let parents: Vec<String> = placed.parents().into_iter().map(str::to_string).collect();
     let in_language = |path: String| -> String {
         if !requested.prefixed {
             return path;
@@ -726,14 +803,14 @@ fn plugin_trees(
         title: entry.title,
         path: in_language(entry.path),
     };
-    let mut nodes: Vec<TreeNode> = registry
-        .root_entries_for(viewer)
+    let mut nodes: Vec<TreeNode> = placed
+        .roots_for(viewer)
         .into_iter()
         .map(|entry| node(None, entry))
         .collect();
     for parent in &parents {
         nodes.extend(
-            registry
+            placed
                 .children_for(parent, viewer)
                 .into_iter()
                 .map(|entry| node(Some(parent), entry)),
@@ -791,7 +868,17 @@ pub async fn site_menus(
     requested: &str,
 ) -> SiteMenus {
     let config = config_menus(state, crate::models::stage::LIVE_STAGE_ID, language).await;
-    let followable = config.links_viewer_may_follow(state, viewer);
+    // This server's copy, which is read from the database when a type changes.
+    let groups = if config
+        .links
+        .iter()
+        .any(|cached| cached.page_title.is_some())
+    {
+        state.items().group_rules().types().await.ok()
+    } else {
+        None
+    };
+    let followable = config.links_viewer_may_follow(state, viewer, groups.as_deref());
     let menu = |name: &str| -> Vec<MenuLink> {
         followable
             .iter()
@@ -807,9 +894,20 @@ pub async fn site_menus(
         &known_languages,
         !languages.prefix(language).is_empty(),
     );
-    let (mut menus_tree, menus_by_parent) = plugin_trees(state, viewer, &requested);
-    let mut menus = state.menu_registry().root_menus_for(viewer);
-    if state.runtime().tenant_resolution == crate::middleware::TenantResolution::Host {
+    let main = MainHasEntries::on(state);
+    let overrides = config.overrides.iter();
+    let placed = Placed::new(
+        state.menu_registry(),
+        main,
+        overrides.map(|(menu, overrides)| (menu.as_str(), overrides)),
+    );
+    let (mut menus_tree, menus_by_parent) = plugin_trees(&placed, viewer, &requested);
+    let mut menus: Vec<MenuDefinition> = placed
+        .roots_for(viewer)
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect();
+    if !main.0 {
         menus.clear();
         menus_tree.clear();
     }
@@ -829,9 +927,95 @@ pub async fn site_menus(
 mod tests {
     use super::*;
 
+    /// The main menu a single site draws of `entries` with the overrides `said`, as
+    /// `/a(/b /c(/d))`.
+    fn main_entries(entries: serde_json::Value, said: serde_json::Value) -> String {
+        fn text(links: &[MenuTreeLink]) -> String {
+            let one = |link: &MenuTreeLink| match link.children.as_slice() {
+                [] => link.path.clone(),
+                under => format!("{}({})", link.path, text(under)),
+            };
+            links.iter().map(one).collect::<Vec<_>>().join(" ")
+        }
+        let plugin = vec![("p".to_string(), entries.to_string())];
+        let registry = super::super::MenuRegistry::from_tap_results(plugin);
+        let said = super::super::entries::stored(&said);
+        let placed = Placed::new(&registry, MainHasEntries(true), [("main", &said)]);
+        let viewer = UserContext::administrator(Uuid::from_u128(7), Vec::new());
+        let requested = RequestedPage::new("/none", "en", &[], false);
+        let (roots, by_parent) = plugin_trees(&placed, &viewer, &requested);
+        for (parent, tree) in &by_parent {
+            let drawn = text(tree);
+            let mut paths = drawn.split(['(', ')', ' ']);
+            assert!(
+                paths.all(|path| path != parent),
+                "{parent} is under itself: {drawn}"
+            );
+        }
+        text(&roots)
+    }
+
+    /// An entry a plugin registered at two places can be above and under another when that
+    /// one is moved. It is never drawn under itself, and where that is not so it stays.
+    #[test]
+    fn no_entry_is_drawn_under_itself() {
+        use serde_json::json;
+        let twice = json!([
+            { "path": "/a", "title": "A" },
+            { "path": "/b", "title": "B" },
+            { "path": "/x", "title": "X", "parent": "/b", "method": "POST" },
+            { "path": "/x", "title": "X", "parent": "/a" }
+        ]);
+        assert_eq!(main_entries(twice.clone(), json!({})), "/a(/x) /b(/x)");
+        let moved = json!({ "/b": { "parent": "/x" } });
+        assert_eq!(main_entries(twice, moved), "/a(/x(/b))");
+
+        // By way of an entry that its plugin, or the site, hides.
+        for (shown, hidden) in [(false, json!({})), (true, json!({ "shown": false }))] {
+            let by_way = json!([
+                { "path": "/a", "title": "A" },
+                { "path": "/x", "title": "X", "parent": "/a" },
+                { "path": "/x", "title": "X", "parent": "/b", "method": "POST" },
+                { "path": "/h", "title": "H", "parent": "/x", "visible": shown },
+                { "path": "/b", "title": "B", "parent": "/h" }
+            ]);
+            let mut said = json!({ "/b": { "parent": "/x" } });
+            if shown {
+                assert_eq!(main_entries(by_way.clone(), json!({})), "/a(/x(/h(/b)))");
+                said["/h"] = hidden;
+            }
+            assert_eq!(main_entries(by_way, said), "/a(/x(/b))");
+        }
+
+        // What is hidden makes no round: the second place of `/x` stays.
+        let broken = json!([
+            { "path": "/a", "title": "A" },
+            { "path": "/m", "title": "M" },
+            { "path": "/y", "title": "Y", "parent": "/a" },
+            { "path": "/y", "title": "Y", "parent": "/m", "method": "POST" },
+            { "path": "/x", "title": "X", "parent": "/a" },
+            { "path": "/x", "title": "X", "parent": "/y", "method": "POST" }
+        ]);
+        let said = json!({ "/m": { "parent": "/x", "shown": false } });
+        assert_eq!(main_entries(broken, said), "/a(/y(/x) /x)");
+
+        // Two entries at two places each: every branch goes as far as it can.
+        let two = json!([
+            { "path": "/a", "title": "A" },
+            { "path": "/m", "title": "M" },
+            { "path": "/k", "title": "K", "parent": "/m" },
+            { "path": "/b", "title": "B", "parent": "/m" },
+            { "path": "/x", "title": "X", "parent": "/b", "method": "POST" },
+            { "path": "/x", "title": "X", "parent": "/a" },
+            { "path": "/b", "title": "B", "parent": "/k", "method": "POST" }
+        ]);
+        let said = json!({ "/m": { "parent": "/x" } });
+        assert_eq!(main_entries(two, said), "/a(/x(/m(/k(/b) /b)))");
+    }
+
     /// Every site of a large network keeps its menus cached. A cache holding
     /// fewer entries than the network has sites evicts one site's menus for
-    /// another's, and a site whose entry went reads `menu_link` again on its
+    /// another's, and a site whose entry went reads its links again on its
     /// next request: an extra statement per request on most sites of a busy
     /// network (B575j).
     /// A site's own administrator is checked link by link (B656).
@@ -869,7 +1053,7 @@ mod tests {
     /// its own cached. moka admits a new entry to a full cache only when it
     /// is read more often than the entry it would evict, so with room for
     /// fewer sites than a network has, a new site's menus were refused on
-    /// every request and each of its requests read `menu_link` again: a
+    /// every request and each of its requests read its links again: a
     /// statement per request on that site, which the thousand sites test
     /// forbids (B575j).
     #[test]
@@ -936,10 +1120,12 @@ mod tests {
                 hidden,
                 plugin: "core".to_string(),
                 stage_id: stage,
+                follows_page: false,
                 created: 0,
                 changed: 0,
             },
             follow_path: "/a".to_string(),
+            page_title: None,
         };
         let top = docs(None, false);
         let under = docs(Some(top.link.id), false);

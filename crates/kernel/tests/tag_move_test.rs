@@ -50,30 +50,6 @@ fn admin() -> UserContext {
 // The old tables
 // =============================================================================
 
-/// Migrate `pool` to just before the tags move. On a release without it,
-/// every migration: that release's tables are the old ones.
-async fn migrate_to_before_the_move(pool: &PgPool) {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-    let mut migrator = sqlx::migrate::Migrator::new(dir.as_path())
-        .await
-        .expect("read the migrations");
-    let first = migrator
-        .migrations
-        .iter()
-        .find(|m| m.description.replace(' ', "_") == MOVE)
-        .map_or(i64::MAX, |m| m.version);
-    migrator.migrations = migrator
-        .migrations
-        .iter()
-        .filter(|m| m.version < first)
-        .cloned()
-        .collect();
-    migrator
-        .run(pool)
-        .await
-        .expect("migrate to before the move");
-}
-
 /// The id a test gives its `n`th row of a kind: they sort by kind, then `n`.
 fn id(kind: u8, n: u32) -> Uuid {
     Uuid::from_u128((0x0b11_u128 << 112) | (u128::from(kind) << 96) | u128::from(n))
@@ -170,6 +146,21 @@ async fn old_tag(
         .await
         .expect("a parent");
     }
+}
+
+/// Give `site` its own copy of the main site's category `id`.
+async fn give_category(pool: &PgPool, id: &str, site: Uuid) {
+    sqlx::query(
+        "INSERT INTO category (tenant_id, id, label, hierarchy, weight, tag_type) \
+         SELECT $2, id, label, hierarchy, weight, tag_type FROM category \
+         WHERE id = $1 AND tenant_id = $3",
+    )
+    .bind(id)
+    .bind(site)
+    .bind(DEFAULT_TENANT_ID)
+    .execute(pool)
+    .await
+    .expect("the site's own category");
 }
 
 /// The tags of a release before the move: a graph in a category of several
@@ -613,6 +604,40 @@ async fn gather_rows(app: &TestApp, definition: Value) -> Value {
 /// The stored gathers a site may have written over the old tables: the tags of
 /// a category with each one's parents' labels, through both tables, and the
 /// `category_term` record type, alone and joined to the hierarchy.
+/// A recorded answer without the tag of the other site. The release that was
+/// recorded listed every site's tags of a category to a reader with no site;
+/// since every site has its own categories (S8) that reader gets the main
+/// site's. Nothing else of the recording may differ.
+fn main_sites(recorded: &str, site_tag: Uuid) -> String {
+    let Some(at) = recorded.find(&format!("{{\"id\":\"{site_tag}\"")) else {
+        return recorded.to_string();
+    };
+    let end = at + recorded[at..].find('}').expect("the row ends") + 1;
+    let (before, after) = (&recorded[..at], &recorded[end..]);
+    let rows = match before.strip_suffix(',') {
+        Some(before) => format!("{before}{after}"),
+        None => format!("{before}{}", after.strip_prefix(',').unwrap_or(after)),
+    };
+    let (head, tail) = rows.split_once("\"total\":").expect("a total");
+    let digits = tail
+        .find(|c: char| !c.is_ascii_digit())
+        .expect("more follows");
+    let total: i64 = tail[..digits].parse().expect("a number");
+    format!("{head}\"total\":{}{}", total - 1, &tail[digits..])
+}
+
+/// [`main_sites`] of the rows of a recorded gather.
+fn main_sites_rows(mut recorded: Value, site_tag: Uuid) -> Value {
+    let site_tag = json!(site_tag);
+    let items = recorded["items"].as_array_mut().expect("rows");
+    let all = items.len();
+    items.retain(|row| row["id"] != site_tag);
+    let gone = all - items.len();
+    let total = recorded["total"].as_u64().expect("a total") - gone as u64;
+    recorded["total"] = json!(total);
+    recorded
+}
+
 fn stored_gathers() -> Vec<(&'static str, Value)> {
     vec![
         (
@@ -734,8 +759,7 @@ fn fixture(name: &str, answer: &str) -> String {
 #[test]
 fn the_move_keeps_every_tag_as_it_was() {
     run_test(async {
-        let db = ScratchDb::create("bg11p13_move").await;
-        migrate_to_before_the_move(db.pool()).await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p13_move", MOVE).await;
         let old = seed_old(db.pool()).await;
         let mut before = old_rows(db.pool()).await;
         assert_eq!(before.len(), 10 + MANY_TAGS as usize);
@@ -811,7 +835,10 @@ fn the_move_keeps_every_tag_as_it_was() {
         let recorded: BTreeMap<String, String> = serde_json::from_str(&recorded).unwrap();
         for (path, answer) in &answers {
             assert!(answer.starts_with("200 "), "{path}: {answer}");
-            assert_eq!(Some(answer), recorded.get(path), "{path}");
+            let recorded = recorded
+                .get(path)
+                .map(|recorded| main_sites(recorded, old.site_topic));
+            assert_eq!(Some(answer), recorded.as_ref(), "{path}");
         }
 
         // Stored gathers over the old names return the rows they returned.
@@ -823,10 +850,22 @@ fn the_move_keeps_every_tag_as_it_was() {
             );
             assert_eq!(
                 rows,
-                serde_json::from_str::<Value>(&recorded).unwrap(),
+                main_sites_rows(serde_json::from_str(&recorded).unwrap(), old.site_topic),
                 "{name}"
             );
         }
+        // The other site has its tag, in its own category of the name.
+        let on_site = Scope {
+            tenant: id(9, 1),
+            network_host: false,
+        };
+        let own: Vec<Uuid> = tenant_scope::scope(on_site, app.state.categories().list_tags(TOPICS))
+            .await
+            .expect("the site's tags")
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(own, [old.site_topic]);
 
         // What the move made: the same tags, as items.
         // The cycle lost the link that closed it, Z under X; nothing else.
@@ -914,8 +953,7 @@ fn the_move_keeps_every_tag_as_it_was() {
 #[test]
 fn a_tag_with_the_id_of_an_item_stops_the_move() {
     run_test(async {
-        let db = ScratchDb::create("bg11p13_clash").await;
-        migrate_to_before_the_move(db.pool()).await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p13_clash", MOVE).await;
         let old = seed_old(db.pool()).await;
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, fields, created, changed, \
@@ -950,8 +988,7 @@ fn a_tag_with_the_id_of_an_item_stops_the_move() {
 #[test]
 fn a_tag_with_the_slug_of_a_tag_item_stops_the_move() {
     run_test(async {
-        let db = ScratchDb::create("bg11p13_slug").await;
-        migrate_to_before_the_move(db.pool()).await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p13_slug", MOVE).await;
         let old = seed_old(db.pool()).await;
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, fields, created, changed, \
@@ -982,9 +1019,8 @@ fn a_tag_with_the_slug_of_a_tag_item_stops_the_move() {
 #[test]
 fn a_stopped_move_goes_on_where_it_stopped() {
     run_test(async {
-        let db = ScratchDb::create("bg11p13_resume").await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p13_resume", MOVE).await;
         let pool = db.pool();
-        migrate_to_before_the_move(pool).await;
         let old = seed_old(pool).await;
         let mut before = old_rows(pool).await;
         // Something refuses a tag far into the second batch.
@@ -1043,9 +1079,8 @@ fn a_stopped_move_goes_on_where_it_stopped() {
 #[test]
 fn every_cycle_is_cut_beside_another() {
     run_test(async {
-        let db = ScratchDb::create("bg11p13_cycles").await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p13_cycles", MOVE).await;
         let pool = db.pool();
-        migrate_to_before_the_move(pool).await;
         exec(
             pool,
             &format!(
@@ -1112,9 +1147,8 @@ fn every_cycle_is_cut_beside_another() {
 #[test]
 fn a_tag_with_the_lowest_id_moves() {
     run_test(async {
-        let db = ScratchDb::create("bg11p13_nil").await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p13_nil", MOVE).await;
         let pool = db.pool();
-        migrate_to_before_the_move(pool).await;
         old_category(pool, TOPICS).await;
         let (nil, root) = (Uuid::nil(), id(1, 1));
         let net = DEFAULT_TENANT_ID;
@@ -1142,9 +1176,8 @@ fn a_tag_with_the_lowest_id_moves() {
 #[test]
 fn the_tag_type_is_read_on_each_tags_site() {
     run_test(async {
-        let db = ScratchDb::create("bg11p13_type").await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p13_type", MOVE).await;
         let pool = db.pool();
-        migrate_to_before_the_move(pool).await;
         old_category(pool, TOPICS).await;
         let (site, main_tag, site_tag) = (id(9, 1), id(1, 1), id(1, 2));
         exec(
@@ -1212,8 +1245,7 @@ fn the_tag_type_is_read_on_each_tags_site() {
 #[test]
 fn kept_links_survive_a_save() {
     run_test(async {
-        let db = ScratchDb::create("bg11p13_links").await;
-        migrate_to_before_the_move(db.pool()).await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p13_links", MOVE).await;
         let old = seed_old(db.pool()).await;
         trovato_kernel::db::run_migrations(db.pool())
             .await
@@ -1419,10 +1451,9 @@ fn deleting_a_category_deletes_its_tag_items() {
 }
 
 /// A tag delete takes a tag item and nothing else: an item of another kind
-/// sent as a tag stays. A site cannot delete a category of the network, and
-/// nothing of it changes when it tries; the network's delete of that
-/// category takes the tags sites added to it, as the cascade of the old rows
-/// did, leaving none of them behind without a category.
+/// sent as a tag stays. A category's delete takes the category of one site with
+/// that site's tags of it, leaving none behind without a category, and touches
+/// no other site's of the name.
 #[test]
 fn a_delete_takes_only_what_it_may() {
     run_test(async {
@@ -1463,7 +1494,9 @@ fn a_delete_takes_only_what_it_may() {
                 weight: None,
             })
             .await
-            .expect("a category of the network");
+            .expect("a category of the main site");
+        // The site has its own of the name.
+        give_category(&app.db, &category, site).await;
         let make = |label: &str| CreateTag {
             category_id: category.clone(),
             label: label.to_string(),
@@ -1479,7 +1512,7 @@ fn a_delete_takes_only_what_it_may() {
         };
         let site_tag = tenant_scope::scope(on_site, categories.create_tag(make("Site's own")))
             .await
-            .expect("a site's tag in the network's category");
+            .expect("a site's tag in its own category");
 
         // An item that is not a tag, sent as one, stays.
         let post_type = format!("bg11p13_p_{}", suffix());
@@ -1532,30 +1565,40 @@ fn a_delete_takes_only_what_it_may() {
             .unwrap();
         assert_eq!(kept, Some(post), "the item is not a tag, and stays");
 
-        // The site's delete of the network's category changes nothing.
-        let refused = tenant_scope::scope(on_site, categories.delete_category(&category))
-            .await
-            .unwrap();
-        assert!(!refused, "not the site's category");
-        let left: Vec<Uuid> =
+        // A delete takes the category of one site and that site's tags of it,
+        // whichever site it is.
+        let left = async || -> Vec<Uuid> {
             sqlx::query_scalar("SELECT id FROM item WHERE category_id = $1 ORDER BY id")
                 .bind(&category)
                 .fetch_all(&app.db)
                 .await
-                .unwrap();
-        let mut both = vec![network_tag.id, site_tag.id];
-        both.sort();
-        assert_eq!(left, both, "both tags stay");
-        assert!(categories.category_exists(&category).await.unwrap());
-
-        // The network's delete takes the category and every site's tag of it.
+                .unwrap()
+        };
         assert!(categories.delete_category(&category).await.unwrap());
-        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE category_id = $1")
-            .bind(&category)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
-        assert_eq!(left, 0, "no tag is left without its category");
+        assert_eq!(left().await, [site_tag.id], "the site's tag stays");
+        assert!(!categories.category_exists(&category).await.unwrap());
+        assert!(
+            tenant_scope::scope(on_site, categories.category_exists(&category))
+                .await
+                .unwrap(),
+            "and its category"
+        );
+        // The main site has none of the name now: nothing is found to delete.
+        assert!(!categories.delete_category(&category).await.unwrap());
+        assert_eq!(left().await, [site_tag.id]);
+        assert!(
+            tenant_scope::scope(on_site, categories.delete_category(&category))
+                .await
+                .unwrap()
+        );
+        assert!(
+            left().await.is_empty(),
+            "no tag is left without its category"
+        );
+        assert!(
+            !categories.delete_tag(network_tag.id).await.unwrap(),
+            "the main site's tag went with its category"
+        );
     });
 }
 
@@ -1962,6 +2005,7 @@ fn a_tag_is_made_of_the_type_its_site_has() {
             .execute(&app.db)
             .await
             .expect("a site");
+        give_category(&app.db, &category, site).await;
         for (name, kind) in [(&own, "tag"), (&content, "content")] {
             sqlx::query(
                 "INSERT INTO item_type (type, label, plugin, settings, kind, template) \
@@ -2106,5 +2150,803 @@ fn a_descendant_filter_walks_a_tag_of_many_parents_once() {
                 .await
                 .expect("the walk ends");
         assert_eq!(found, vec![holder]);
+    });
+}
+
+// =============================================================================
+// The tag form, a tag's item address and its config file
+// =============================================================================
+
+/// A tag type of the test's own, of kind tag: the `tag` type's fields and
+/// `field_colour`, a text of at most six characters, and `field_note`. It goes when the test
+/// ends, with its tags, after the category that names it.
+async fn tag_type_with_a_colour(app: &TestApp) -> String {
+    let name = format!("bg11p13c_{}", suffix());
+    let (pool, owned) = (app.db.clone(), name.clone());
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM item WHERE type = $1",
+            "DELETE FROM item_type WHERE type = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(&owned).execute(&pool).await;
+        }
+    });
+    let settings = json!({
+        "has_page": false,
+        "fields": [
+            {"field_name": "description", "field_type": "TextLong", "label": "Description",
+             "required": false, "cardinality": 1, "settings": {}},
+            {"field_name": "weight", "field_type": "Integer", "label": "Weight",
+             "required": false, "cardinality": 1, "settings": {}},
+            {"field_name": "slug", "field_type": {"Text": {"max_length": 128}}, "label": "Slug",
+             "required": false, "cardinality": 1, "settings": {}},
+            {"field_name": "parent", "field_type": {"RecordReference": name.clone()},
+             "label": "Parents", "required": false, "cardinality": -1,
+             "settings": {"system": true}},
+            {"field_name": "field_colour", "field_type": {"Text": {"max_length": 6}},
+             "label": "Colour", "required": false, "cardinality": 1, "settings": {}},
+            {"field_name": "field_note", "field_type": {"Text": {"max_length": null}},
+             "label": "Note", "required": false, "cardinality": 1, "settings": {}}
+        ]
+    });
+    sqlx::query(
+        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, \
+         settings, kind) VALUES ($1, 'Colour tag', '', TRUE, 'Name', 'core', $2, 'tag')",
+    )
+    .bind(&name)
+    .bind(&settings)
+    .execute(&app.db)
+    .await
+    .expect("a tag type of the test's own");
+    app.state
+        .content_types()
+        .reload_from_db()
+        .await
+        .expect("the types read again");
+    name
+}
+
+/// A category of the test's own whose tags are of `tag_type`.
+async fn category_of_type(app: &TestApp, name: &str, tag_type: &str) -> String {
+    let category = shared_category(app, name).await;
+    sqlx::query("UPDATE category SET tag_type = $2 WHERE id = $1")
+        .bind(&category)
+        .bind(tag_type)
+        .execute(&app.db)
+        .await
+        .expect("the category's tag type");
+    category
+}
+
+/// POST `body` as a form to `uri`: the status, the `Location` and the page.
+async fn post_form(
+    app: &TestApp,
+    cookies: &str,
+    uri: &str,
+    body: String,
+) -> (StatusCode, String, String) {
+    let response = app
+        .request_with_cookies(
+            Request::post(uri)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    answered(response).await
+}
+
+/// GET `uri`: the status, the `Location` and the page.
+async fn get_page(app: &TestApp, cookies: &str, uri: &str) -> (StatusCode, String, String) {
+    let response = app
+        .request_with_cookies(Request::get(uri).body(Body::empty()).unwrap(), cookies)
+        .await;
+    answered(response).await
+}
+
+async fn answered(response: axum::response::Response) -> (StatusCode, String, String) {
+    let status = response.status();
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
+    (
+        status,
+        location,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+/// The `<input>` of `form` named `name`, whole.
+fn input_named<'a>(form: &'a str, name: &str) -> &'a str {
+    let at = form
+        .find(&format!(r#"name="{name}""#))
+        .unwrap_or_else(|| panic!("no input {name} in {form}"));
+    let start = form[..at].rfind('<').expect("the input's start");
+    let end = form[at..].find('>').expect("the input's end") + at;
+    &form[start..=end]
+}
+
+/// The stored value of the tag item `id`'s `field_colour`, in either shape.
+async fn colour_of(app: &TestApp, id: Uuid) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(fields->'field_colour'->>'value', fields->>'field_colour') \
+         FROM item WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&app.db)
+    .await
+    .expect("the tag")
+}
+
+/// A field a site adds to its tag type is on the tag form, beside the tag's
+/// own; a value its constraint refuses is shown again with the refusal and
+/// saves nothing, and one it takes is saved on the tag item, shown on the edit
+/// form and changed by it, each save a revision the tag's history lists.
+#[test]
+fn a_field_on_the_tag_type_shows_on_the_tag_form_is_checked_and_saves() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_plugin_enabled("trovato_categories").await;
+        let tag_type = tag_type_with_a_colour(app).await;
+        let category = category_of_type(app, "form", &tag_type).await;
+        let cookies = common::owned_login(app, "bg11p13_form", true).await.1;
+        let add = format!("/admin/structure/categories/{category}/tags/add");
+
+        let (status, _, html) = get_page(app, &cookies, &add).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let form = common::form_in(&html, "category_tag_form").expect("the tag form");
+        for name in ["label", "description", "slug", "weight", "field_colour"] {
+            input_named(form, name);
+        }
+        assert!(form.contains("Colour"), "{form}");
+
+        // Too long for the field: refused at the field, nothing saved.
+        let (status, _, page) = post_form(
+            app,
+            &cookies,
+            &add,
+            format!(
+                "{}&label=Teal+tag&weight=0&field_colour=far+too+long",
+                common::form_fields(&html, "category_tag_form")
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let again = common::form_in(&page, "category_tag_form").expect("the form again");
+        let colour = input_named(again, "field_colour");
+        assert!(colour.contains(r#"aria-invalid="true""#), "{colour}");
+        assert!(colour.contains("far too long"), "{colour}");
+        let made: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE category_id = $1")
+            .bind(&category)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(made, 0, "a refused value saves no tag");
+
+        // A value it takes is saved on the tag item.
+        let (status, _, html) = get_page(app, &cookies, &add).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, location, page) = post_form(
+            app,
+            &cookies,
+            &add,
+            format!(
+                "{}&label=Teal+tag&weight=0&field_colour=teal",
+                common::form_fields(&html, "category_tag_form")
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+        assert_eq!(
+            location,
+            format!("/admin/structure/categories/{category}/tags")
+        );
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM item WHERE category_id = $1 AND title = 'Teal tag' AND kind = 2",
+        )
+        .bind(&category)
+        .fetch_one(&app.db)
+        .await
+        .expect("the tag item");
+        assert_eq!(colour_of(app, id).await.as_deref(), Some("teal"));
+        let tag = app.state.categories().get_tag(id).await.unwrap().unwrap();
+        assert_eq!(
+            tag.slug.as_deref(),
+            Some("teal-tag"),
+            "a slug from the label"
+        );
+
+        // The edit form shows it, links to the tag's revisions, and changes it.
+        let edit = format!("/admin/structure/tags/{id}/edit");
+        let (status, _, html) = get_page(app, &cookies, &edit).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let form = common::form_in(&html, "category_tag_form").expect("the edit form");
+        assert!(
+            input_named(form, "field_colour").contains(r#"value="teal""#),
+            "{form}"
+        );
+        // The page escapes the slashes of an address in an attribute.
+        assert!(
+            html.replace("&#x2F;", "/")
+                .contains(&format!(r#"href="/item/{id}/revisions""#)),
+            "the tag's revisions are a link away: {html}"
+        );
+        let (status, _, page) = post_form(
+            app,
+            &cookies,
+            &edit,
+            format!(
+                "{}&label=Teal+tag&slug=teal-tag&weight=0&field_colour=navy",
+                common::form_fields(&html, "category_tag_form")
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+        assert_eq!(colour_of(app, id).await.as_deref(), Some("navy"));
+        let revisions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM item_revision WHERE item_id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(revisions, 2, "each save is a revision");
+        let (status, _, page) = get_page(app, &cookies, &format!("/item/{id}/revisions")).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page.contains("Teal tag"), "{page}");
+    });
+}
+
+/// `/item/{id}` of a tag answers 301 to the tag's page; where the tag has
+/// none, to its category's page, the category's tag list, for a viewer who
+/// may open it. Anyone else gets the 404 the address gave before.
+#[test]
+fn a_tags_item_address_moves_to_its_page_or_its_category() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_plugin_enabled("trovato_categories").await;
+        let category = shared_category(app, "address").await;
+        let tag = app
+            .state
+            .categories()
+            .create_tag(new_tag(&category, "Addressed"))
+            .await
+            .expect("a tag");
+        let cookies = common::owned_login(app, "bg11p13_address", true).await.1;
+        let address = format!("/item/{}", tag.id);
+
+        let (status, location, _) = get_page(app, &cookies, &address).await;
+        assert_eq!(
+            (status, location.as_str()),
+            (
+                StatusCode::MOVED_PERMANENTLY,
+                format!("/admin/structure/categories/{category}/tags").as_str()
+            ),
+            "a tag with no page of its own goes to its category's"
+        );
+        let (status, location, _) = get_page(app, "", &address).await;
+        assert_eq!(
+            (status, location.as_str()),
+            (StatusCode::NOT_FOUND, ""),
+            "a visitor may not open the category's list"
+        );
+
+        // A route that serves the category's tags gives the tag a page.
+        let query = trovato_kernel::gather::GatherQuery {
+            query_id: format!("bg11p13_address_{}", suffix()),
+            label: "BG11p13 address".to_string(),
+            description: None,
+            definition: QueryDefinition {
+                base_table: "item".to_string(),
+                ..Default::default()
+            },
+            display: QueryDisplay {
+                items_per_page: Some(10),
+                routes: serde_json::from_value(json!([{
+                    "path": format!("/{category}/{{slug}}"),
+                    "params": [{ "segment": "slug", "param": "topic", "tag_category": category }]
+                }]))
+                .expect("a route"),
+                ..Default::default()
+            },
+            plugin: "core".to_string(),
+            created: 0,
+            changed: 0,
+        };
+        app.state
+            .gather()
+            .register_query(query.clone())
+            .await
+            .expect("register the gather");
+        {
+            let (pool, id) = (app.db.clone(), query.query_id.clone());
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await;
+            });
+        }
+        let page = format!("/{category}/addressed");
+        for cookies in [cookies.as_str(), ""] {
+            let (status, location, _) = get_page(app, cookies, &address).await;
+            assert_eq!(
+                (status, location.as_str()),
+                (StatusCode::MOVED_PERMANENTLY, page.as_str()),
+                "the tag's own page, for anyone who may see the tag"
+            );
+        }
+    });
+}
+
+/// A tag's config file carries the tag's extra fields under `fields`, only
+/// when it has any, so every other tag's file is as it was; importing it
+/// writes them, and a file without `fields` leaves the stored ones alone.
+#[test]
+fn a_tags_config_file_carries_its_extra_fields() {
+    use trovato_kernel::config_storage::yaml::{export_config, import_config};
+    run_test(async {
+        let app = shared_app().await;
+        let tag_type = tag_type_with_a_colour(app).await;
+        let category = category_of_type(app, "config", &tag_type).await;
+        let categories = app.state.categories();
+        let coloured = categories
+            .create_tag(new_tag(&category, "Coloured"))
+            .await
+            .expect("a tag");
+        let plain = categories
+            .create_tag(new_tag(&category, "Plain"))
+            .await
+            .expect("a tag");
+        sqlx::query(
+            "UPDATE item SET fields = fields || '{\"field_colour\": \"teal\"}'::jsonb \
+             WHERE id = $1",
+        )
+        .bind(coloured.id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+        let out = tempfile::tempdir().expect("a directory");
+        export_config(app.config_storage().as_ref(), &app.db, out.path(), false)
+            .await
+            .expect("the export");
+        let file = |id: Uuid| {
+            std::fs::read_to_string(out.path().join(format!("tag.{id}.yml")))
+                .unwrap_or_else(|e| panic!("tag.{id}.yml: {e}"))
+        };
+        let with = file(coloured.id);
+        let without = file(plain.id);
+        assert!(with.contains("\nfields:\n"), "{with}");
+        assert!(with.contains("field_colour: teal"), "{with}");
+        assert!(
+            !without.contains("fields:"),
+            "a tag of no extra fields: {without}"
+        );
+        for name in ["description", "slug", "weight", "parent"] {
+            assert!(
+                !with.contains(&format!("  {name}:")),
+                "a tag's own value is not under fields: {with}"
+            );
+        }
+
+        // A field the file does not name, stored since the export.
+        sqlx::query(
+            "UPDATE item SET fields = fields || '{\"field_note\": \"later\"}'::jsonb \
+             WHERE id = $1",
+        )
+        .bind(coloured.id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+        // The file changed, imported: its fields are the tag's, all of them.
+        let into = tempfile::tempdir().expect("a directory");
+        std::fs::write(
+            into.path().join(format!("tag.{}.yml", coloured.id)),
+            with.replace("field_colour: teal", "field_colour: navy"),
+        )
+        .unwrap();
+        import_config(app.config_storage().as_ref(), &app.db, into.path(), false)
+            .await
+            .expect("the import");
+        assert_eq!(colour_of(app, coloured.id).await.as_deref(), Some("navy"));
+        let note: Option<String> =
+            sqlx::query_scalar("SELECT fields->>'field_note' FROM item WHERE id = $1")
+                .bind(coloured.id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(note, None, "a field the file does not name is removed");
+
+        // A file in the format before, without `fields`: the field stays.
+        let into = tempfile::tempdir().expect("a directory");
+        let before: String = with
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with("fields:") && !line.starts_with("  field_colour"))
+            .collect();
+        assert!(!before.contains("field_colour"), "{before}");
+        std::fs::write(
+            into.path().join(format!("tag.{}.yml", coloured.id)),
+            before.replace("label: Coloured", "label: Recoloured"),
+        )
+        .unwrap();
+        import_config(app.config_storage().as_ref(), &app.db, into.path(), false)
+            .await
+            .expect("the import");
+        assert_eq!(colour_of(app, coloured.id).await.as_deref(), Some("navy"));
+        let tag = categories.get_tag(coloured.id).await.unwrap().unwrap();
+        assert_eq!(tag.label, "Recoloured");
+    });
+}
+
+/// The value of the tag item `id`'s `field_note`, as stored.
+async fn note_of(app: &TestApp, id: Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT fields->>'field_note' FROM item WHERE id = $1")
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .expect("the tag")
+}
+
+/// A tag edit changes the added fields it names and no other: one another
+/// write stored while the edit waited for its category's lock stays, and one
+/// named as null is removed.
+#[test]
+fn a_tag_edit_changes_only_the_added_fields_it_names() {
+    use trovato_kernel::content::tag_kind::TagChange;
+    run_test(async {
+        let app = shared_app().await;
+        let tag_type = tag_type_with_a_colour(app).await;
+        let category = category_of_type(app, "named", &tag_type).await;
+        let tag = app
+            .state
+            .categories()
+            .create_tag(new_tag(&category, "Named"))
+            .await
+            .expect("a tag");
+        sqlx::query(
+            "UPDATE item SET fields = fields || '{\"field_colour\": \"teal\"}'::jsonb \
+             WHERE id = $1",
+        )
+        .bind(tag.id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let change = |name: &str, value: Value| TagChange {
+            fields: Some(serde_json::Map::from_iter([(name.to_string(), value)])),
+            ..Default::default()
+        };
+
+        // The edit reads the tag, then waits for the category while another
+        // writer, holding it, stores a field the edit does not name.
+        let (mut tx, pid) = hold_category(app, &category).await;
+        let edit = {
+            let change = change("field_colour", json!("navy"));
+            tokio::spawn(
+                async move { app.state.items().update_tag(tag.id, change, &admin()).await },
+            )
+        };
+        wait_for_waiters(app, pid, 1).await;
+        sqlx::query(
+            "UPDATE item SET fields = fields || '{\"field_note\": \"meanwhile\"}'::jsonb \
+             WHERE id = $1",
+        )
+        .bind(tag.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        edit.await.unwrap().expect("the edit").expect("the tag");
+        assert_eq!(colour_of(app, tag.id).await.as_deref(), Some("navy"));
+        assert_eq!(
+            note_of(app, tag.id).await.as_deref(),
+            Some("meanwhile"),
+            "the other writer's field stays"
+        );
+
+        let items = app.state.items();
+        items
+            .update_tag(tag.id, change("field_note", Value::Null), &admin())
+            .await
+            .expect("the edit")
+            .expect("the tag");
+        assert_eq!(note_of(app, tag.id).await, None);
+        assert_eq!(colour_of(app, tag.id).await.as_deref(), Some("navy"));
+    });
+}
+
+/// The workflow stages are rows of `category_tag`, not tag items: the tag
+/// screens still add and edit one for an administrator, as before.
+#[test]
+fn the_tag_screens_still_write_a_workflow_stage() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_plugin_enabled("trovato_categories").await;
+        let label = format!("BG11p13 stage {}", suffix());
+        {
+            let (pool, label) = (app.db.clone(), label.clone());
+            defer_cleanup(move || async move {
+                let _ = sqlx::query(
+                    "DELETE FROM category_tag WHERE category_id = 'stages' AND label LIKE $1",
+                )
+                .bind(format!("{label}%"))
+                .execute(&pool)
+                .await;
+            });
+        }
+        let cookies = common::owned_login(app, "bg11p13_stage", true).await.1;
+        let add = "/admin/structure/categories/stages/tags/add";
+        let (status, _, html) = get_page(app, &cookies, add).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let (status, _, page) = post_form(
+            app,
+            &cookies,
+            add,
+            format!(
+                "{}&label={}&weight=0&parent_id=",
+                common::form_fields(&html, "category_tag_form"),
+                urlencoding::encode(&label)
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM category_tag WHERE category_id = 'stages' AND label = $1",
+        )
+        .bind(&label)
+        .fetch_one(&app.db)
+        .await
+        .expect("the stage, a row of category_tag");
+
+        let edit = format!("/admin/structure/tags/{id}/edit");
+        let (status, _, html) = get_page(app, &cookies, &edit).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(
+            !html.replace("&#x2F;", "/").contains("/revisions"),
+            "a stage has no revisions to link to: {html}"
+        );
+        let (status, _, page) = post_form(
+            app,
+            &cookies,
+            &edit,
+            format!(
+                "{}&label={}&slug=&weight=3&parent_id=",
+                common::form_fields(&html, "category_tag_form"),
+                urlencoding::encode(&format!("{label} renamed"))
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+        let (stored, weight): (String, i16) =
+            sqlx::query_as("SELECT label, weight FROM category_tag WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!((stored, weight), (format!("{label} renamed"), 3));
+    });
+}
+
+/// A tag edit that leaves the parent selector at the parent it shows keeps
+/// every parent the tag has: the second of a tag of two parents, and a parent
+/// in another category, which the move keeps and no selector could name. The
+/// form shows that parent, and the save changes only the added field.
+#[test]
+fn a_tag_form_left_at_its_parent_keeps_every_parent() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_plugin_enabled("trovato_categories").await;
+        let tag_type = tag_type_with_a_colour(app).await;
+        let category = category_of_type(app, "kept", &tag_type).await;
+        let elsewhere = shared_category(app, "elsewhere").await;
+        let categories = app.state.categories();
+        let make = |category: &str, label: &str, parents: Vec<Uuid>| {
+            categories.create_tag(CreateTag {
+                parent_ids: Some(parents),
+                ..new_tag(category, label)
+            })
+        };
+        let first = make(&category, "First", vec![]).await.unwrap().id;
+        let second = make(&category, "Second", vec![]).await.unwrap().id;
+        let outside = make(&elsewhere, "Outside", vec![]).await.unwrap().id;
+        let two = make(&category, "Two", vec![first, second])
+            .await
+            .unwrap()
+            .id;
+        let across = make(&category, "Across", vec![]).await.unwrap().id;
+        // A link between categories, as the move leaves one: no write makes it.
+        sqlx::query(
+            "UPDATE item SET fields = fields || jsonb_build_object('parent', \
+             jsonb_build_array($2::text)) WHERE id = $1",
+        )
+        .bind(across)
+        .bind(outside.to_string())
+        .execute(&app.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO item_tag_parent (tag_id, parent_id, tenant_id) VALUES ($1, $2, $3)",
+        )
+        .bind(across)
+        .bind(outside)
+        .bind(DEFAULT_TENANT_ID)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let parents = async |id: Uuid| {
+            let mut ids: Vec<Uuid> = categories
+                .get_parents(id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        let cookies = common::owned_login(app, "bg11p13_kept", true).await.1;
+
+        for (id, label) in [(two, "Two"), (across, "Across")] {
+            let before = parents(id).await;
+            let shown = categories.get_parents(id).await.unwrap()[0].id;
+            let edit = format!("/admin/structure/tags/{id}/edit");
+            let (status, _, html) = get_page(app, &cookies, &edit).await;
+            assert_eq!(status, StatusCode::OK, "{html}");
+            let form = common::form_in(&html, "category_tag_form").expect("the edit form");
+            assert!(
+                form.contains(&format!(r#"value="{shown}" selected"#)),
+                "{label}: the selector shows the parent the tag has: {form}"
+            );
+            let slug = label.to_lowercase();
+            let (status, _, page) = post_form(
+                app,
+                &cookies,
+                &edit,
+                format!(
+                    "{}&label={label}&slug={slug}&weight=0&parent_id={shown}&field_colour=teal",
+                    common::form_fields(&html, "category_tag_form")
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{label}: {page}");
+            assert_eq!(colour_of(app, id).await.as_deref(), Some("teal"), "{label}");
+            assert_eq!(parents(id).await, before, "{label}: every parent stays");
+        }
+
+        // A parent chosen replaces them.
+        let edit = format!("/admin/structure/tags/{two}/edit");
+        let (_, _, html) = get_page(app, &cookies, &edit).await;
+        let chosen = if categories.get_parents(two).await.unwrap()[0].id == first {
+            second
+        } else {
+            first
+        };
+        let (status, _, page) = post_form(
+            app,
+            &cookies,
+            &edit,
+            format!(
+                "{}&label=Two&slug=two&weight=0&parent_id={chosen}&field_colour=teal",
+                common::form_fields(&html, "category_tag_form")
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+        assert_eq!(parents(two).await, vec![chosen]);
+    });
+}
+
+/// A tag form reads its tag type again when the type cache let go of it, so
+/// an added field's value is saved, not dropped.
+#[test]
+fn a_tag_form_saves_its_fields_when_the_type_cache_let_go() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_plugin_enabled("trovato_categories").await;
+        let tag_type = tag_type_with_a_colour(app).await;
+        let category = category_of_type(app, "evicted", &tag_type).await;
+        let cookies = common::owned_login(app, "bg11p13_evicted", true).await.1;
+        let add = format!("/admin/structure/categories/{category}/tags/add");
+        let (status, _, html) = get_page(app, &cookies, &add).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        app.state.content_types().invalidate(&tag_type);
+        let (status, _, page) = post_form(
+            app,
+            &cookies,
+            &add,
+            format!(
+                "{}&label=Evicted&weight=0&field_colour=teal",
+                common::form_fields(&html, "category_tag_form")
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM item WHERE category_id = $1 AND title = 'Evicted' AND kind = 2",
+        )
+        .bind(&category)
+        .fetch_one(&app.db)
+        .await
+        .expect("the tag item");
+        assert_eq!(colour_of(app, id).await.as_deref(), Some("teal"));
+    });
+}
+
+/// A tag's config file whose added field holds a value the tag type refuses
+/// imports nothing: the import fails naming the file, and the tag, its
+/// fields and its history stay as they were.
+#[test]
+fn a_tags_config_file_with_a_refused_field_value_imports_nothing() {
+    use trovato_kernel::config_storage::yaml::{export_config, import_config};
+    run_test(async {
+        let app = shared_app().await;
+        let tag_type = tag_type_with_a_colour(app).await;
+        let category = category_of_type(app, "refused", &tag_type).await;
+        let tag = app
+            .state
+            .categories()
+            .create_tag(new_tag(&category, "Checked"))
+            .await
+            .expect("a tag");
+        sqlx::query(
+            "UPDATE item SET fields = fields || '{\"field_colour\": \"teal\"}'::jsonb \
+             WHERE id = $1",
+        )
+        .bind(tag.id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let revisions = async || -> i64 {
+            sqlx::query_scalar("SELECT count(*) FROM item_revision WHERE item_id = $1")
+                .bind(tag.id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+        };
+        let before = revisions().await;
+
+        let out = tempfile::tempdir().expect("a directory");
+        export_config(app.config_storage().as_ref(), &app.db, out.path(), false)
+            .await
+            .expect("the export");
+        let name = format!("tag.{}.yml", tag.id);
+        let file = std::fs::read_to_string(out.path().join(&name)).expect("the tag's file");
+        assert!(file.contains("field_colour: teal"), "{file}");
+        let into = tempfile::tempdir().expect("a directory");
+        std::fs::write(
+            into.path().join(&name),
+            file.replace("field_colour: teal", "field_colour: far too long")
+                .replace("label: Checked", "label: Rechecked"),
+        )
+        .unwrap();
+        let refused = import_config(app.config_storage().as_ref(), &app.db, into.path(), false)
+            .await
+            .expect_err("a value the field refuses");
+        let failed = refused
+            .downcast_ref::<trovato_kernel::config_storage::yaml::ConfigImportFailed>()
+            .expect("a failed import");
+        let files: Vec<&str> = failed
+            .failures
+            .iter()
+            .map(|f| f.filename.as_str())
+            .collect();
+        assert_eq!(files, [name.as_str()], "{refused:#}");
+        assert_eq!(colour_of(app, tag.id).await.as_deref(), Some("teal"));
+        let stored = app
+            .state
+            .categories()
+            .get_tag(tag.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.label, "Checked");
+        assert_eq!(revisions().await, before, "nothing written");
     });
 }

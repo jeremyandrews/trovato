@@ -73,6 +73,9 @@ raw_sql = true
 ```bash
 docker rm -f ritrovo-kernel
 
+docker run --rm -v ritrovo-index:/index -v ritrovo-uploads:/uploads alpine \
+  chown -R 10001:10001 /index /uploads
+
 docker run -d --name ritrovo-kernel --network ritrovo -p 3000:3000 \
   -e DATABASE_URL=postgres://trovato:trovato@ritrovo-postgres:5432/ritrovo \
   -e REDIS_URL=redis://ritrovo-redis:6379/0 \

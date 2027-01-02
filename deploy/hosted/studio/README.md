@@ -29,7 +29,9 @@ Created by BG33 on 2026-12-11.
   created; the new base applies to sites created after it, and an existing
   site is recreated, or its stored domain row is rewritten by the operator,
   to move to `<site>.trovato.site`.
-- **Secrets:** `install.env` (mode 0600): the Postgres password, `CRON_KEY` and
+- **Secrets:** `install.env` (mode 0600): the Postgres password, `CRON_KEY`,
+  `ENCRYPTION_KEY` (`openssl rand -hex 32`; the network administrator and every
+  site owner need a second factor, and an authenticator app needs the key) and
   the network administrator `operator`'s password. Never print or commit it.
 - **Site plugins:** `plugins-extra/` (mounted read only, appended to
   `PLUGINS_DIR`; a name the image has needs `PLUGIN_OVERRIDES`), one directory per plugin (`<name>/<name>.info.toml`,
@@ -50,7 +52,8 @@ curl -s --resolve rudere.trovato.site:3100:127.0.0.1 http://rudere.trovato.site:
 
 A file a command reads (an import, a config directory) must be inside the
 container: `docker cp <path> trovato-hosted-trovato-1:/tmp/<name>` first, or
-pipe it to `./trovato import -`.
+pipe it to `./trovato import -`. A copied file keeps its mode, and user 10001 has to be
+able to read it.
 
 ## The lock
 
@@ -88,6 +91,10 @@ test -s "$DUMP" && echo "dumped to $DUMP"
    (`docker buildx imagetools inspect ghcr.io/jeremyandrews/trovato:nightly-<sha7>`).
 2. Record every site's front page status and `<title>` (`curl --resolve`).
 3. Dump (above).
+   Coming from an image that ran as root (0.107.0 and older, and builds of `main` from before 2027), hand
+   over the uploads first, with the new digest already in `compose.yaml`:
+   `dc stop trovato cron`, then `dc run --rm --no-deps --user 0:0 --entrypoint chown
+   trovato -R 10001:10001 /data/uploads`. The old image still reads them if you go back.
 4. Change the digest (and its comment) in `compose.yaml`, then
    `dc up -d --wait`. Migrations run at start.
 5. Check every site's front page answers as in 2; append one line to

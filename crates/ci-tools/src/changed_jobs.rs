@@ -1,13 +1,14 @@
 //! What a CI run needs of the Coverage job, the Theme accessibility checks, the
 //! Test shards' second pass (B575bv, B575bx), a release image of its own
-//! (B575by) and the modes of the Admin accessibility checks (B575ce).
+//! (B575by), the modes of the Admin accessibility checks (B575ce) and the
+//! Pagefind Harness job (B575cf).
 //!
 //! They ran on every pull request, whatever it changed, and took most of a
 //! run's job minutes. The `changes` job of `ci.yml` asks this module once, and
-//! Coverage, the theme and the admin checks and the image build read its answers;
-//! a Test shard asks it for the second pass itself, so that it need not wait for
-//! a runner to take that job (`scripts/ci-test-passes.sh`). Every other job runs
-//! as before, and no other event skips anything for what changed.
+//! Coverage, the theme and the admin checks, the image build and the Pagefind
+//! Harness read its answers; a Test shard asks it for the second pass itself, so
+//! that it need not wait for a runner to take that job
+//! (`scripts/ci-test-passes.sh`). Every other job but Build runs as before, and no other event skips anything for what changed.
 //!
 //! The rules fail in different directions, on purpose:
 //!
@@ -23,13 +24,25 @@
 //!   once on every pull request.
 //! * The release `Dockerfile` is built only when a changed path is one the
 //!   image build, or the job that tests the image, reads specially
-//!   ([`needs_release_image`]). Otherwise the Cluster job tests the kernel and
+//!   ([`needs_release_image`]), or a changed Rust file names
+//!   `debug_assertions`, so its code differs by profile ([`profile_code`],
+//!   B575cf). Otherwise the Cluster job tests the kernel and
 //!   the plugins the run built anyway, in the same runtime stage: it runs on
 //!   every pull request either way, and `main` always builds the real image.
-//! * The administration's checks run on every pull request, on every page. They
-//!   run in all four modes when a changed path is a stylesheet or one the
-//!   checks themselves run on ([`checks_every_mode`]), and otherwise in
-//!   [`STANDING_MODES`]. A path nobody listed checks those two.
+//! * The administration's checks are skipped only when every changed path is
+//!   one proven unable to reach them ([`cannot_change_the_administration`],
+//!   B575cd). Otherwise they open every page: in all four modes when a changed
+//!   path is a stylesheet or one the checks themselves run on
+//!   ([`checks_every_mode`]), and else in [`STANDING_MODES`]. A path nobody
+//!   listed checks those two.
+//! * The Pagefind Harness runs only when a changed path is search code, or one
+//!   its job runs on ([`runs_the_harness`]), or when the Flake gate selects one
+//!   of its tests ([`selected_harness_test`]). It builds the kernel too, so a
+//!   change to anything else there that breaks the harness shows on `main`.
+//!
+//! The job Build, the kernel compiled for release, asks nothing here: it runs on
+//! every push to `main` and every dispatched run, and on no pull request
+//! (B575cf). [`release_build`] words that for the summary.
 //!
 //! What a pull request leaves out runs on `main`. A list of changed files that
 //! cannot be read, is empty or is cut short runs everything.
@@ -37,7 +50,8 @@
 use std::fmt;
 use std::path::Path;
 
-use crate::flake_gate::select::git_command;
+use crate::flake_gate::select::{git_command, select, workspace_packages};
+use crate::flake_gate::{PAGEFIND_HARNESS, prebuilt_groups};
 
 /// One answer: whether the jobs run, and why, for the job summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,12 +94,11 @@ pub struct ThemesAnswer {
 }
 
 /// The modes the administration is checked in. Displayed as the `admin_modes`
-/// output of the `changes` job: `all`, or a JSON array of names. An answer that
-/// skips the checks whole would be `none`, as in [`Themes`]; nothing gives it,
-/// and what reads the output takes it, like any answer it does not know, for
-/// `all`.
+/// output of the `changes` job: `none`, `all`, or a JSON array of names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Modes {
+    /// No mode: the checks are skipped whole.
+    None,
     /// Every mode `npm test` runs in `tests/admin-a11y/`.
     All,
     /// These, each a project of `tests/admin-a11y/playwright.config.mjs`.
@@ -95,6 +108,7 @@ pub enum Modes {
 impl fmt::Display for Modes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::None => f.write_str("none"),
             Self::All => f.write_str("all"),
             Self::Only(names) => write!(f, "{}", serde_json::Value::from(names.as_slice())),
         }
@@ -123,6 +137,8 @@ pub struct Decision {
     pub release_image: Answer,
     /// Which modes the Admin accessibility checks run in.
     pub admin_modes: ModesAnswer,
+    /// Whether the Pagefind Harness job runs.
+    pub harness: Answer,
 }
 
 /// A theme of the checkout: a directory under `themes/` with a `theme.toml`.
@@ -142,7 +158,8 @@ pub struct Theme {
 /// request may skip", has the comparison.
 pub const STANDING_THEMES: [&str; 2] = ["pietra", "trovato_rs"];
 
-/// The two modes every pull request checks the administration in. `light`
+/// The two modes every pull request that could change the administration checks
+/// it in. `light`
 /// stays because many specs run in it alone. Until B575ce, six runs of two pull
 /// requests failed an accessibility check in `rtl` on a page `light` passed, all
 /// from markup or label text; `narrow` had one such run, from a pull request that
@@ -173,10 +190,12 @@ const COVERAGE_NAMES: &[&str] = &[
     "rust-toolchain.toml",
 ];
 
-/// Directories proven unable to change a theme's demo site or its checks. The
-/// evidence for each is in `docs/testing-ci.md`, "What a pull request may
-/// skip"; add one only with evidence of the same kind.
-const NO_THEME_DIRS: &[&str] = &[
+/// Directories proven unable to change the kernel or either kind of site it is
+/// checked on, a theme's demo site or the administration's. The evidence for
+/// each is in `docs/testing-ci.md`, "What a pull request may skip"; add one only
+/// with evidence of the same kind, for both. The administration's checks read
+/// one part of `docs/` ([`cannot_change_the_administration`]).
+const NO_SITE_DIRS: &[&str] = &[
     "changelog.d/",
     "crates/kernel-test-common/src/",
     "deploy/",
@@ -239,6 +258,77 @@ pub fn needs_release_image(path: &str) -> bool {
         || RELEASE_IMAGE_NAMES.contains(&name)
 }
 
+/// Directories whose content the Pagefind Harness job runs on or compares: the
+/// harness, the codec it proves, the search settings and queue the index code
+/// reads, Cargo's settings, and the tool that lists the job's test binaries for
+/// the Flake gate.
+const HARNESS_DIRS: &[&str] = &[
+    ".cargo/",
+    "crates/ci-tools/src/flake_gate/",
+    "crates/kernel/src/search/",
+    "crates/pagefind-harness/",
+    "crates/search-index/",
+];
+
+/// Files the job runs on, the kernel's files that fill and build the index
+/// (`cron/mod.rs` also names what the harness imports), and the kernel's files
+/// they call to choose an item's text, fields and comments and to write a field
+/// as text. Unit tests follow all of these, and name what is left out.
+const HARNESS_FILES: &[&str] = &[
+    ".github/workflows/ci.yml",
+    ".rustfmt.toml",
+    // It names the Pagefind release, which the harness is pinned to.
+    "Dockerfile",
+    "clippy.toml",
+    "crates/ci-tools/src/bin/ci-changed-jobs.rs",
+    "crates/ci-tools/src/bin/flake-gate.rs",
+    "crates/ci-tools/src/changed_jobs.rs",
+    "crates/kernel/src/content/body_field.rs",
+    "crates/kernel/src/content/field_value.rs",
+    "crates/kernel/src/content/kind.rs",
+    "crates/kernel/src/content/page_meta.rs",
+    "crates/kernel/src/cron/mod.rs",
+    "crates/kernel/src/cron/pagefind.rs",
+    "crates/kernel/src/cron/search_index.rs",
+    "crates/kernel/src/cron/search_update.rs",
+    "crates/kernel/src/display/format.rs",
+    "crates/kernel/src/display/lens.rs",
+    "crates/kernel/src/display/looks.rs",
+    "crates/kernel/src/display/plan.rs",
+    "crates/kernel/src/display/prepare.rs",
+    "crates/kernel/src/display/store.rs",
+    "crates/kernel/src/display/tree.rs",
+    "crates/kernel/src/models/comment.rs",
+    "crates/kernel/src/plugin/field_guards.rs",
+    "crates/kernel/src/routes/helpers.rs",
+    "scripts/ci-pack-prebuilt.sh",
+    "scripts/ci-tools-bin.sh",
+    "scripts/flake-gate.sh",
+];
+
+/// Files that change how the harness builds, wherever they are: it has a lock
+/// file of its own, built `--locked`, which a new dependency of any crate under
+/// it makes stale.
+const HARNESS_NAMES: &[&str] = &[
+    "Cargo.lock",
+    "Cargo.toml",
+    "build.rs",
+    "rust-toolchain.toml",
+];
+
+/// Whether a change to `path` is one to search code, or to what the Pagefind
+/// Harness job runs on.
+pub fn runs_the_harness(path: &str) -> bool {
+    // The pin alone: only the security audit reads it.
+    if path == ".cargo/advisory-db-pin" {
+        return false;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    HARNESS_DIRS.iter().any(|dir| path.starts_with(dir))
+        || HARNESS_FILES.contains(&path)
+        || HARNESS_NAMES.contains(&name)
+}
+
 /// What the theme jobs themselves run on, so that a change to it could break
 /// or blind the checks of any theme: a directory with its `/`, or a file.
 const EVERY_THEME: &[&str] = &[
@@ -293,10 +383,11 @@ pub fn breaks_coverage(path: &str) -> bool {
     COVERAGE_DIRS.iter().any(|dir| path.starts_with(dir)) || COVERAGE_NAMES.contains(&name)
 }
 
-/// Whether a change to `path` is proven unable to change a theme's demo site
-/// or its checks.
-pub fn cannot_change_a_theme(path: &str) -> bool {
-    if NO_THEME_DIRS.iter().any(|dir| path.starts_with(dir)) {
+/// Whether a change to `path` is proven unable to change the kernel, a theme's
+/// demo site or the administration's, or what checks them, `docs/admin/` aside:
+/// what the two lists below share.
+fn cannot_change_a_site(path: &str) -> bool {
+    if NO_SITE_DIRS.iter().any(|dir| path.starts_with(dir)) {
         return true;
     }
     // The pin alone, not `.cargo/`: only the security audit reads it.
@@ -310,12 +401,27 @@ pub fn cannot_change_a_theme(path: &str) -> bool {
         [file] => file.ends_with(".md"),
         // Integration tests and their fixtures.
         ["crates", _, "tests", _, ..] => true,
-        // A plugin's Rust code: the theme sites run no compiled plugin. The
-        // rest of a plugin's directory (its manifest, templates, stylesheets
-        // and migrations) is read by a kernel that finds it on disk.
-        ["plugins", _, "src", _, ..] => true,
         _ => false,
     }
+}
+
+/// Whether a change to `path` is proven unable to change a theme's demo site
+/// or its checks.
+pub fn cannot_change_a_theme(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    // A plugin's Rust code: the theme sites run no compiled plugin. The rest of
+    // a plugin's directory (its manifest, templates, stylesheets and
+    // migrations) is read by a kernel that finds it on disk.
+    cannot_change_a_site(path) || matches!(parts.as_slice(), ["plugins", _, "src", _, ..])
+}
+
+/// Whether a change to `path` is proven unable to change the administration or
+/// its checks. Not a plugin's Rust code, as for a theme: the site these checks
+/// seed installs compiled plugins. And nothing under `docs/admin/`:
+/// `tests/admin-a11y/routes.mjs` takes the pages to open from the inventory
+/// there, and `aria.spec.mjs` names `screen-reader/`.
+pub fn cannot_change_the_administration(path: &str) -> bool {
+    cannot_change_a_site(path) && !path.starts_with("docs/admin/")
 }
 
 /// Whether a change to `path` could break or blind the checks of every theme.
@@ -491,6 +597,14 @@ fn decide_themes(files: &[String], themes: &[Theme]) -> ThemesAnswer {
 
 /// The modes' answer for a pull request that changes `files`.
 fn decide_modes(files: &[String], themes: &[Theme]) -> ModesAnswer {
+    let Some(first) = files.iter().find(|f| !cannot_change_the_administration(f)) else {
+        return ModesAnswer {
+            modes: Modes::None,
+            why: "every changed file is on the list of paths that cannot change the \
+                  administration; the checks run on `main`"
+                .to_string(),
+        };
+    };
     match files.iter().find(|f| checks_every_mode(f)) {
         Some(f) => ModesAnswer {
             modes: Modes::All,
@@ -501,9 +615,12 @@ fn decide_modes(files: &[String], themes: &[Theme]) -> ModesAnswer {
         },
         None => ModesAnswer {
             modes: Modes::Only(STANDING_MODES.map(String::from).to_vec()),
-            why: "nothing changed is a stylesheet or a file these checks run on; every page is \
-                  checked, and the other modes are on `main`"
-                .to_string(),
+            why: format!(
+                "`{}` is not on the list of paths that cannot change the administration, so \
+                 every page is checked; nothing changed is a stylesheet or a file these checks \
+                 run on, so the other modes are on main",
+                named(first, themes)
+            ),
         },
     }
 }
@@ -526,8 +643,9 @@ pub fn decide(event: &str, files: Result<&[String], &str>, themes: &[Theme]) -> 
             release_image: answer,
             admin_modes: ModesAnswer {
                 modes: Modes::All,
-                why,
+                why: why.clone(),
             },
+            harness: Answer { run: true, why },
         }
     };
     if event != "pull_request" {
@@ -577,13 +695,181 @@ pub fn decide(event: &str, files: Result<&[String], &str>, themes: &[Theme]) -> 
                 .to_string(),
         },
     };
+    let harness = match files.iter().find(|f| runs_the_harness(f)) {
+        Some(f) => Answer {
+            run: true,
+            why: format!(
+                "`{}` is search code or a file the harness's job runs on",
+                named(f, themes)
+            ),
+        },
+        None => Answer {
+            run: false,
+            why: "nothing changed is search code or a file its job runs on; the harness runs \
+                  on `main`"
+                .to_string(),
+        },
+    };
     Decision {
         coverage,
         themes: decide_themes(files, themes),
         second_pass,
         release_image,
         admin_modes: decide_modes(files, themes),
+        harness,
     }
+}
+
+/// How to read what the changed files hold, where their paths alone do not say.
+/// Each answers with its first find, nothing, or why it could not be told, and
+/// is asked only when the paths left its job out: both read the whole tree.
+pub struct Reading<P, H> {
+    /// A changed Rust file whose code differs by profile ([`profile_code`]).
+    pub profile_code: P,
+    /// A harness test the Flake gate selects ([`selected_harness_test`]).
+    pub harness_test: H,
+}
+
+impl Decision {
+    /// The decision once the files were read. Reading only ever adds a job: what
+    /// a path asked for stays, with its reason, and what could not be read runs.
+    #[must_use]
+    pub fn after_reading<P, H>(mut self, reading: Reading<P, H>) -> Self
+    where
+        P: FnOnce() -> Result<Option<String>, String>,
+        H: FnOnce() -> Result<Option<String>, String>,
+    {
+        let add = |answer: &mut Answer, read: Result<Option<String>, String>, what: &str| {
+            let why = match read {
+                Ok(None) => return,
+                Ok(Some(found)) => format!("`{}` {what}", shown(&found)),
+                Err(why) => format!("the changed files could not be read: {}", shown(&why)),
+            };
+            *answer = Answer { run: true, why };
+        };
+        if !self.release_image.run {
+            add(
+                &mut self.release_image,
+                (reading.profile_code)(),
+                "names debug_assertions, so its code differs in a release build",
+            );
+        }
+        if !self.harness.run {
+            add(
+                &mut self.harness,
+                (reading.harness_test)(),
+                "is a harness test that the Flake gate selects for this change",
+            );
+        }
+        self
+    }
+}
+
+/// The answers for a pull request that changes `files`, `reading` what they hold
+/// where the paths leave a job out. A Test shard wants `the_second_pass_alone`,
+/// which the paths settle, and there are six: for it nothing is read.
+pub fn decide_reading<P, H>(
+    files: Result<&[String], &str>,
+    themes: &[Theme],
+    the_second_pass_alone: bool,
+    reading: Reading<P, H>,
+) -> Decision
+where
+    P: FnOnce() -> Result<Option<String>, String>,
+    H: FnOnce() -> Result<Option<String>, String>,
+{
+    let decision = decide("pull_request", files, themes);
+    if the_second_pass_alone {
+        decision
+    } else {
+        decision.after_reading(reading)
+    }
+}
+
+/// What becomes of the job Build, the kernel compiled for release and the
+/// plugins, in a run on `event`: the workflow's own condition, in words, for the
+/// summary.
+pub fn release_build(event: &str, decision: &Decision) -> Answer {
+    if event != "pull_request" {
+        return Answer {
+            run: true,
+            why: format!("a {event} run skips nothing for what changed"),
+        };
+    }
+    let kernel = if decision.release_image.run {
+        "Cluster image compiles the kernel for release here"
+    } else {
+        "nothing here compiles the kernel for release"
+    };
+    Answer {
+        run: false,
+        why: format!(
+            "a pull request leaves it to `main`; {kernel}, and Build tests builds the same plugins"
+        ),
+    }
+}
+
+/// The first of `files` that is a Rust file outside a crate's `tests/` and names
+/// `debug_assertions` in one of `trees`: code compiled in one profile and not in
+/// the other. Asked of both sides of a change, so that code taken out counts.
+///
+/// # Errors
+///
+/// When git cannot search a tree.
+pub fn profile_code(
+    root: &Path,
+    files: &[String],
+    trees: &[&str],
+) -> Result<Option<String>, String> {
+    let mut naming: Vec<String> = Vec::new();
+    for tree in trees {
+        let out = git_command(root)
+            .args(["grep", "-l", "-z", "-F", "debug_assertions", tree])
+            .args(["--", "*.rs"])
+            .output()
+            .map_err(|e| format!("git did not start: {e}"))?;
+        // 1 is no match, and nothing else when git said nothing.
+        if !out.status.success() && !(out.status.code() == Some(1) && out.stderr.is_empty()) {
+            return Err(format!(
+                "git grep failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let listed = String::from_utf8_lossy(&out.stdout);
+        let before = format!("{tree}:");
+        naming.extend(
+            listed
+                .split_terminator('\0')
+                .filter_map(|entry| entry.strip_prefix(&before))
+                .map(String::from),
+        );
+    }
+    let in_tests = |path: &str| {
+        let parts: Vec<&str> = path.split('/').collect();
+        matches!(parts.as_slice(), ["tests", _, ..] | [_, _, "tests", _, ..])
+    };
+    Ok(files
+        .iter()
+        .find(|f| !in_tests(f) && naming.contains(f))
+        .cloned())
+}
+
+/// The target of a harness test the Flake gate selects for what the checkout at
+/// `root` changes since `base`, by the gate's own selection: it may pick one for
+/// a word the test shares with a changed helper or fixture, when no path of the
+/// harness changed. The gate takes such a test's binary from the harness's job.
+///
+/// # Errors
+///
+/// When the gate's selection fails.
+pub fn selected_harness_test(root: &Path, base: &str) -> Result<Option<String>, String> {
+    let message = |f: crate::flake_gate::Fail| f.message.unwrap_or_default();
+    let pkgs = workspace_packages(root).map_err(message)?;
+    let (picks, _) = select(root, base).map_err(message)?;
+    Ok(picks
+        .iter()
+        .find(|p| prebuilt_groups(std::slice::from_ref(*p), &pkgs).contains(&PAGEFIND_HARNESS))
+        .map(|p| p.target.clone()))
 }
 
 /// The paths in the output of `git diff --name-only -z`, held to the number of
@@ -1322,6 +1608,7 @@ mod tests {
             "templates/admin/dashboard.html",
             "static/js/admin.js",
             "plugins/trovato_blog/templates/a.html",
+            "plugins/trovato_blog/src/lib.rs",
             "docs/admin/inventory.md",
             "tests/theme-a11y/specs/axe.spec.mjs",
             // The theme checks' own, which these never run.
@@ -1333,13 +1620,326 @@ mod tests {
             "Cargo.lock",
             "a-path-nobody-listed",
             // Names that only hold a listed one.
-            "docs/base.css.md",
+            "static/base.css.md",
             "tests/admin-a11y-more/a.mjs",
         ] {
             assert_eq!(modes(&[path]), PAIR, "{path}");
         }
-        let why = decided(&["docs/a.md"]).admin_modes.why;
+        let why = decided(&["crates/kernel/src/state.rs"]).admin_modes.why;
         assert!(why.contains("main"), "{why}");
+    }
+
+    #[test]
+    fn a_change_that_cannot_reach_the_administration_skips_its_checks() {
+        let safe = [
+            "crates/kernel/tests/file_scan_slot_test.rs",
+            "crates/kernel/tests/fixtures/a.css",
+            "crates/kernel-test-common/src/lib.rs",
+            "changelog.d/b365-file-scan-test-time.md",
+            "upgrading.d/202612310000-a-note.md",
+            "docs/groups.md",
+            "docs/design/themes.md",
+            "docs/administration.md",
+            "verification/Trovato/Access.lean",
+            "deploy/aws/scripts/lib.sh",
+            "KNOWN-ISSUES.md",
+            ".cargo/advisory-db-pin",
+        ];
+        for path in safe {
+            assert_eq!(modes(&[path]), "none", "{path}");
+        }
+        assert_eq!(modes(&safe), "none");
+        let why = decided(&safe).admin_modes.why;
+        assert!(why.contains("main"), "{why}");
+    }
+
+    #[test]
+    fn whatever_is_not_proven_safe_runs_the_administrations_checks() {
+        for path in [
+            "crates/kernel/src/state.rs",
+            "crates/kernel/src/tests/a.rs",
+            "crates/kernel/migrations/2027_a.sql",
+            "crates/kernel/Cargo.toml",
+            "crates/kernel-test-common/Cargo.toml",
+            "crates/image-pipeline/README.md",
+            "templates/admin/dashboard.html",
+            "static/css/admin.css",
+            // The seeded site runs compiled plugins, which no theme site does.
+            "plugins/trovato_blog/src/lib.rs",
+            "plugins/test_plugin_api/src/lib.rs",
+            "plugins/trovato_blog/tests/a.rs",
+            "tests/admin-a11y/specs/axe.spec.mjs",
+            "tests/admin-a11y/fixtures/b629/README.md",
+            // `routes.mjs` reads the inventory.
+            "docs/admin/inventory.md",
+            "docs/admin/accessibility.md",
+            ".cargo/config.toml",
+            "Cargo.lock",
+            "scripts/ci-test-shard.sh",
+            "a-path-nobody-listed",
+            "docs",
+            "docs-site/a.html",
+        ] {
+            assert_ne!(modes(&[path]), "none", "{path}");
+            // One of them among safe paths is enough, wherever it stands.
+            assert_ne!(modes(&["docs/groups.md", path]), "none", "{path}");
+            assert_ne!(modes(&[path, "docs/groups.md"]), "none", "{path}");
+        }
+    }
+
+    /// The two lists differ in what the administration's site has and a
+    /// theme's has not: compiled plugins, and `docs/admin/`.
+    #[test]
+    fn the_administrations_list_is_the_themes_without_plugins_and_the_inventory() {
+        for (path, theme, admin) in [
+            ("docs/groups.md", true, true),
+            ("docs/admin/inventory.md", true, false),
+            ("plugins/trovato_blog/src/lib.rs", true, false),
+            ("crates/kernel/src/state.rs", false, false),
+        ] {
+            assert_eq!(cannot_change_a_theme(path), theme, "{path}");
+            assert_eq!(cannot_change_the_administration(path), admin, "{path}");
+        }
+    }
+
+    /// `text` without the lines that are only a comment.
+    fn code_of(text: &str) -> String {
+        text.lines()
+            .filter(|l| {
+                let l = l.trim_start();
+                !["#", "//", "* ", "/*"].iter().any(|c| l.starts_with(c))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// `text` with the strings that only a comma stands between made one path:
+    /// `'a', 'b'` is `'a/b'`.
+    fn joined(text: &str) -> String {
+        let quote = |c: char| "'\"`".contains(c);
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(quote) {
+            out.push_str(&rest[..at]);
+            let after = &rest[at + 1..];
+            let next = after
+                .trim_start()
+                .strip_prefix(',')
+                .map(str::trim_start)
+                .filter(|next| next.starts_with(quote));
+            if let Some(next) = next {
+                out.push('/');
+                rest = &next[1..];
+            } else {
+                out.push_str(&rest[at..=at]);
+                rest = after;
+            }
+        }
+        out + rest
+    }
+
+    /// The words of `text`, comments aside, that name a path of the list that
+    /// skips the administration's checks, or a directory of it: from the root,
+    /// from anywhere below it (`../../docs/a.md`, `$ROOT/docs/a.md`), or as the
+    /// pieces of a path put together (`join(root, 'docs', 'a.md')`), which are
+    /// read as one. It takes no file to exist, and a word that only looks like
+    /// such a path counts.
+    fn safe_paths_in(text: &str) -> Vec<String> {
+        joined(&code_of(text))
+            .split(|c: char| c.is_whitespace() || "\"'`;()<>|&=,:{}[]".contains(c))
+            .filter(|word| {
+                let parts: Vec<&str> = word
+                    .split('/')
+                    .filter(|p| !p.is_empty() && *p != ".")
+                    .collect();
+                let safe = |path: &str| {
+                    cannot_change_the_administration(path)
+                        || cannot_change_the_administration(&format!("{path}/x"))
+                };
+                // A single name ending in `.md` is a file of the root only
+                // where nothing but the way there stands before it.
+                let from_root = parts
+                    .iter()
+                    .skip_while(|p| **p == ".." || p.starts_with('$'))
+                    .count();
+                (0..parts.len()).any(|at| {
+                    let rest = &parts[at..];
+                    (rest.len() > 1 || rest.len() == from_root || !rest[0].ends_with(".md"))
+                        && safe(&rest.join("/"))
+                })
+            })
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn a_read_of_a_listed_path_is_found_however_it_is_written() {
+        for (text, found) in [
+            ("run: cat docs/groups.md", "docs/groups.md"),
+            (
+                "readFileSync(join(here, '../../docs/design/a.md'))",
+                "../../docs/design/a.md",
+            ),
+            ("join(root, 'docs')", "docs"),
+            ("join(root, 'docs', 'design')", "docs/design"),
+            (
+                "join(root, 'crates', 'kernel', 'tests', 'fixtures', 'a.json')",
+                "crates/kernel/tests/fixtures/a.json",
+            ),
+            (
+                "join(\n  root,\n  \"crates\",\n  \"kernel-test-common\",\n  \"src\",\n)",
+                "crates/kernel-test-common/src",
+            ),
+            (
+                "join('.cargo', 'advisory-db-pin')",
+                ".cargo/advisory-db-pin",
+            ),
+            ("  cp -r \"$ROOT/deploy\" .", "$ROOT/deploy"),
+            ("source \"${ROOT}/verification/a.sh\"", "/verification/a.sh"),
+            ("cat changelog.d/*.md", "changelog.d/*.md"),
+            ("ls upgrading.d/", "upgrading.d/"),
+            (
+                "import '../../../crates/kernel/tests/fixtures/a.json'",
+                "../../../crates/kernel/tests/fixtures/a.json",
+            ),
+            (
+                "ls crates/kernel-test-common/src",
+                "crates/kernel-test-common/src",
+            ),
+            ("cat .cargo/advisory-db-pin", ".cargo/advisory-db-pin"),
+            ("cat \"$ROOT/README.md\"", "$ROOT/README.md"),
+            ("open('../../KNOWN-ISSUES.md')", "../../KNOWN-ISSUES.md"),
+            ("grep x *.md", "*.md"),
+        ] {
+            assert_eq!(safe_paths_in(text), [found], "{text}");
+        }
+        for text in [
+            "  # docs/groups.md",
+            "// see docs/design/display.md",
+            "readFileSync('../../docs/admin/inventory.md')",
+            "join(root, 'docs', 'admin', 'inventory.md')",
+            "goto('/admin/content')",
+            "cat tests/admin-a11y/fixtures/b629/README.md",
+            "cargo build -p trovato-kernel --bin trovato",
+        ] {
+            assert_eq!(safe_paths_in(text), Vec::<String>::new(), "{text}");
+        }
+    }
+
+    /// The modules a module at `file` takes by a relative path.
+    fn imports_of(root: &Path, file: &str) -> Vec<String> {
+        let dir = root.join(file).parent().unwrap().to_path_buf();
+        let text = code_of(&std::fs::read_to_string(root.join(file)).unwrap());
+        text.split(['\'', '"', '`'])
+            .filter(|word| word.starts_with("./") || word.starts_with("../"))
+            .filter(|word| word.ends_with(".mjs") || word.ends_with(".js"))
+            .filter_map(|word| dir.join(word).canonicalize().ok())
+            .map(|path| {
+                let path = path.strip_prefix(root.canonicalize().unwrap()).unwrap();
+                path.to_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    /// The files among `next` and every module they import, in turn, each
+    /// found to name no path that skips the administration's checks; or the
+    /// first that does, with what it names.
+    fn read_by_the_checks(
+        root: &Path,
+        mut next: Vec<String>,
+    ) -> Result<Vec<String>, (String, Vec<String>)> {
+        // The rule names the paths to list them; the modes job takes one line of
+        // it, and a change to it checks every mode.
+        const RULE: &str = "crates/ci-tools/src/changed_jobs.rs";
+        assert!(checks_every_mode(RULE));
+        let mut read: Vec<String> = Vec::new();
+        while let Some(file) = next.pop() {
+            // A compiled plugin is what a build wrote.
+            if file.ends_with(".wasm") || file == RULE || read.contains(&file) {
+                continue;
+            }
+            let bytes = std::fs::read(root.join(&file)).unwrap();
+            let found = safe_paths_in(&String::from_utf8_lossy(&bytes));
+            if !found.is_empty() {
+                return Err((file, found));
+            }
+            if file.ends_with(".mjs") || file.ends_with(".js") {
+                next.extend(imports_of(root, &file));
+            }
+            read.push(file);
+        }
+        Ok(read)
+    }
+
+    #[test]
+    fn a_read_is_found_through_every_module_between() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        write("a.spec.mjs", "import { b } from './b.js';\n");
+        write(
+            "b.js",
+            "import { c } from './c.js';\nimport './a.spec.mjs';\n",
+        );
+        write("c.js", "");
+        let read = || read_by_the_checks(dir.path(), vec!["a.spec.mjs".to_string()]);
+        assert_eq!(read().unwrap(), ["a.spec.mjs", "b.js", "c.js"]);
+        write("c.js", "readFileSync('../docs/groups.md');\n");
+        let found = vec!["../docs/groups.md".to_string()];
+        assert_eq!(read().unwrap_err(), ("c.js".to_string(), found));
+    }
+
+    /// The administration's jobs in `ci.yml`, the kernel's among them.
+    fn administrations_jobs(root: &Path) -> String {
+        let workflow = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+        let start = workflow
+            .find("\n  admin-a11y-modes:\n")
+            .expect("the admin-a11y-modes job");
+        let jobs = &workflow[start..];
+        let end = jobs
+            .find("\n  theme-a11y-themes:\n")
+            .expect("the job after them");
+        jobs[..end].to_string()
+    }
+
+    /// The list that skips the administration's checks holds while nothing
+    /// they run reads a path on it: their jobs, every script those run, and the
+    /// specs with what they import. If this fails, take the path off the list
+    /// (`cannot_change_the_administration`), or do not read it.
+    #[test]
+    fn nothing_the_administrations_checks_run_reads_a_path_that_skips_them() {
+        let root = crate::paths::repo_root();
+        let jobs = administrations_jobs(&root);
+        assert_eq!(safe_paths_in(&jobs), Vec::<String>::new(), "the jobs");
+        // Their kernel is the program alone: with the tests or every target, the
+        // directories of tests would be compiled into what they run.
+        for line in jobs.lines().filter(|l| l.contains("cargo ")) {
+            for word in ["test", "--all-targets", "--tests", "--workspace", "--all"] {
+                assert!(!line.split_whitespace().any(|w| w == word), "{line}");
+            }
+        }
+
+        let mut files = files_run(&root, &jobs, &[]);
+        for name in ["global-setup.mjs", "playwright.config.mjs", "package.json"] {
+            files.push(format!("tests/admin-a11y/{name}"));
+        }
+        for dir in ["tests/admin-a11y/scripts", "tests/admin-a11y/specs"] {
+            for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                files.push(format!("{dir}/{name}"));
+            }
+        }
+        let read = read_by_the_checks(&root, files)
+            .unwrap_or_else(|(file, found)| panic!("{file} reads {found:?}"));
+        for file in [
+            "scripts/ci-database-role.sh",
+            "tests/admin-a11y/routes.mjs",
+            "tests/admin-a11y/scripts/seed-site.sh",
+            "tests/admin-a11y/specs/axe.spec.mjs",
+            "tests/theme-a11y/scripts/parts.mjs",
+            "tests/theme-a11y/scripts/unpack-kernel.sh",
+        ] {
+            assert!(read.iter().any(|f| f == file), "{file} was not read");
+        }
     }
 
     #[test]
@@ -1413,15 +2013,7 @@ mod tests {
     #[test]
     fn every_script_of_the_administrations_jobs_checks_every_mode() {
         let root = crate::paths::repo_root();
-        let workflow = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
-        let start = workflow
-            .find("\n  admin-a11y-modes:\n")
-            .expect("the admin-a11y-modes job");
-        let jobs = &workflow[start..];
-        let jobs = &jobs[..jobs
-            .find("\n  theme-a11y-themes:\n")
-            .expect("the job after them")];
-        let run = files_run(&root, jobs, &[]);
+        let run = files_run(&root, &administrations_jobs(&root), &[]);
         assert!(run.len() >= 5, "{run:?}");
         // A compiled plugin is what a build wrote: there on one machine and not on
         // the next.
@@ -1578,5 +2170,498 @@ mod tests {
         assert_eq!(job.matches("actions/download-artifact@").count(), 1);
         assert!(job.contains("name: prebuilt-a11y-kernel\n"));
         assert!(workflow.contains("tar -C target/debug -cf - trovato trovato.commit | zstd"));
+    }
+
+    /// Whether a pull request that changes `files` runs the harness.
+    fn runs_harness(files: &[&str]) -> bool {
+        decided(files).harness.run
+    }
+
+    #[test]
+    fn a_change_that_is_no_search_code_skips_the_harness() {
+        let ordinary = [
+            "crates/kernel/src/routes/admin.rs",
+            "crates/kernel/src/content/item_service.rs",
+            "crates/kernel/src/state.rs",
+            "crates/kernel/migrations/2027_a.sql",
+            "crates/kernel/tests/search_index_writers_test.rs",
+            "crates/kernel/tests/cron/a.rs",
+            // Scheduled work that is no search.
+            "crates/kernel/src/cron/tap_turns.rs",
+            "crates/kernel/src/cron/tasks.rs",
+            "crates/kernel-test-common/src/lib.rs",
+            "plugins/trovato_search/src/lib.rs",
+            "templates/search.html",
+            "static/js/search.js",
+            "docs/design/incremental-search-index.md",
+            "changelog.d/a.md",
+            ".cargo/advisory-db-pin",
+            ".github/workflows/lean.yml",
+            "scripts/ci-test-shard.sh",
+            "crates/ci-tools/src/shared_files.rs",
+            // Names that only hold a listed one.
+            "crates/search-index-more/src/lib.rs",
+            "crates/kernel/src/cron.rs.txt",
+            "docs/Dockerfile.md",
+        ];
+        for path in ordinary {
+            assert!(!runs_harness(&[path]), "{path}");
+        }
+        let answer = decided(&ordinary).harness;
+        assert!(!answer.run && answer.why.contains("`main`"), "{answer:?}");
+    }
+
+    #[test]
+    fn search_code_and_what_the_harness_job_runs_on_run_the_harness() {
+        for path in [
+            "crates/pagefind-harness/corpus/a.html",
+            "crates/pagefind-harness/Cargo.lock",
+            "crates/pagefind-harness/tests/tokenizer_parity.rs",
+            "crates/search-index/src/codec.rs",
+            "crates/search-index/assets/pagefind-1.3.0/pagefind.js",
+            "crates/kernel/src/cron/mod.rs",
+            "crates/kernel/src/cron/pagefind.rs",
+            "crates/kernel/src/cron/search_index.rs",
+            "crates/kernel/src/cron/search_update.rs",
+            "crates/kernel/src/search/index_queue.rs",
+            "crates/kernel/src/content/body_field.rs",
+            "crates/kernel/src/display/lens.rs",
+            "crates/kernel/src/display/prepare.rs",
+            "crates/kernel/src/display/tree.rs",
+            "crates/kernel/src/models/comment.rs",
+            "crates/kernel/src/routes/helpers.rs",
+            "Cargo.toml",
+            "Cargo.lock",
+            "crates/kernel/Cargo.toml",
+            "crates/kernel/build.rs",
+            "rust-toolchain.toml",
+            "clippy.toml",
+            ".rustfmt.toml",
+            ".cargo/config.toml",
+            "Dockerfile",
+            ".github/workflows/ci.yml",
+            "scripts/flake-gate.sh",
+            "scripts/ci-pack-prebuilt.sh",
+            "scripts/ci-tools-bin.sh",
+            "crates/ci-tools/src/flake_gate/run.rs",
+            "crates/ci-tools/src/changed_jobs.rs",
+            "crates/ci-tools/src/bin/ci-changed-jobs.rs",
+        ] {
+            assert!(runs_harness(&[path]), "{path}");
+            // Among ordinary paths too, and the reason names it.
+            let answer = decided(&["docs/a.md", "crates/kernel/src/state.rs", path]).harness;
+            assert!(answer.run && answer.why.contains(path), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_nobody_can_read_or_another_event_runs_the_harness() {
+        assert!(runs_harness(&[]));
+        let short = paths_of(b"docs/a.md\0", 2).unwrap_err();
+        for why in ["git failed", short.as_str()] {
+            let answer = decide("pull_request", Err(why), &themes()).harness;
+            assert!(answer.run && answer.why.contains(why), "{answer:?}");
+        }
+        let docs = ["docs/groups.md".to_string()];
+        for event in ["push", "workflow_dispatch", "schedule", ""] {
+            assert!(decide(event, Ok(&docs), &themes()).harness.run, "{event}");
+        }
+    }
+
+    /// The text of the job `name` in `ci.yml`, to the next one.
+    fn job_text(root: &Path, name: &str) -> String {
+        let workflow = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+        let at = workflow.find(&format!("\n  {name}:\n")).expect(name);
+        let mut lines = workflow[at + 1..].lines();
+        let first = lines.next().unwrap();
+        let rest =
+            lines.take_while(|l| !(l.starts_with("  ") && l[2..].starts_with(char::is_alphabetic)));
+        std::iter::once(first)
+            .chain(rest)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Every file the harness's job runs is one whose change runs it.
+    #[test]
+    fn every_script_of_the_harness_job_runs_the_harness() {
+        let root = crate::paths::repo_root();
+        let run = files_run(&root, &job_text(&root, "pagefind-harness"), &[]);
+        for script in ["scripts/flake-gate.sh", "scripts/ci-pack-prebuilt.sh"] {
+            assert!(run.iter().any(|f| f == script), "{run:?}");
+        }
+        let missing: Vec<&String> = run.iter().filter(|f| !runs_the_harness(f)).collect();
+        assert!(missing.is_empty(), "not on the list: {missing:?}");
+    }
+
+    /// Every kernel file the code that builds the index calls is on the list,
+    /// or here with the reason it is not; and the list names only files there
+    /// are.
+    #[test]
+    fn what_the_search_index_is_built_from_runs_the_harness() {
+        const LEFT_OUT: &[&str] = &[
+            // Which items a visitor may see: a service over a database, which no
+            // test of the harness has.
+            "content/mod.rs",
+            // Types, ids and the boxing of a future: nothing of the index's text.
+            "models/mod.rs",
+            "models/role.rs",
+            "models/stage.rs",
+            "shallow.rs",
+            "tap/mod.rs",
+            // What a page draws around a field's text, or in place of it: scripts,
+            // widths, maps and spreads; and the check of a template's source.
+            "display/behaviour.rs",
+            "display/cell_width.rs",
+            "display/lint.rs",
+            "display/map.rs",
+            "display/maps.rs",
+            "display/spread.rs",
+            // The files a plugin declares its display in: the harness loads none.
+            "display/plugin_defs.rs",
+        ];
+        let root = crate::paths::repo_root();
+        let src = root.join("crates/kernel/src");
+        let mut called: Vec<String> = Vec::new();
+        for file in ["pagefind", "search_index", "search_update"] {
+            let text = std::fs::read_to_string(src.join(format!("cron/{file}.rs"))).unwrap();
+            let text = text.split("#[cfg(test)]").next().unwrap();
+            for path in text.split("crate::").skip(1) {
+                let path: String = path
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || "_:".contains(*c))
+                    .collect();
+                // The modules alone: a Mac finds `comment.rs` for the type `Comment`.
+                let parts: Vec<&str> = path
+                    .split("::")
+                    .take_while(|p| p.starts_with(|c: char| c.is_ascii_lowercase()))
+                    .collect();
+                let file = (1..=parts.len()).rev().find_map(|n| {
+                    let module = parts[..n].join("/");
+                    [format!("{module}.rs"), format!("{module}/mod.rs")]
+                        .into_iter()
+                        .find(|f| src.join(f).is_file())
+                });
+                called.push(file.unwrap_or_else(|| panic!("crate::{path} is in no file")));
+            }
+        }
+        // A method is called on a value, and no `crate::` path names its file: the
+        // display code that writes a field as text is followed from sibling to
+        // sibling, through every file of it that is on the list.
+        for file in HARNESS_FILES {
+            let Some(name) = file.strip_prefix("crates/kernel/src/display/") else {
+                continue;
+            };
+            let text = std::fs::read_to_string(src.join("display").join(name)).unwrap();
+            for line in text.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                for path in line.split("super::").skip(1) {
+                    let module: String = path
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    let sibling = format!("display/{module}.rs");
+                    // Else an item of the module itself, or of the file a unit
+                    // test sits in.
+                    if src.join(&sibling).is_file() {
+                        called.push(sibling);
+                    }
+                }
+            }
+        }
+        for file in ["display/tree.rs", "display/prepare.rs"] {
+            assert!(called.iter().any(|f| f == file), "{called:?}");
+        }
+        called.sort();
+        called.dedup();
+        assert!(called.len() > 8, "{called:?}");
+        let missing: Vec<&String> = called
+            .iter()
+            .filter(|f| !LEFT_OUT.contains(&f.as_str()))
+            .filter(|f| !runs_the_harness(&format!("crates/kernel/src/{f}")))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "neither listed nor left out: {missing:?}"
+        );
+        for path in HARNESS_DIRS.iter().chain(HARNESS_FILES) {
+            assert!(root.join(path).exists(), "{path}");
+        }
+    }
+
+    /// A new file of `cron/` is search code, or named here as none.
+    #[test]
+    fn every_file_of_the_scheduled_work_is_search_code_or_left_out() {
+        const LEFT_OUT: &[&str] = &[
+            // The order in which the sites take their turns.
+            "tap_turns.rs",
+            // Clean up, and the check for a new release.
+            "tasks.rs",
+        ];
+        let cron = "crates/kernel/src/cron";
+        let mut left_out: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(crate::paths::repo_root().join(cron)).unwrap() {
+            let entry = entry.unwrap();
+            let mut name = entry.file_name().into_string().unwrap();
+            if entry.path().is_dir() {
+                name.push_str("/a.rs");
+            }
+            if !runs_the_harness(&format!("{cron}/{name}")) {
+                left_out.push(name);
+            }
+        }
+        left_out.sort();
+        assert_eq!(left_out, LEFT_OUT, "neither listed nor left out");
+    }
+
+    /// An answer of [`Reading`] that found `path`.
+    fn found(path: &str) -> Result<Option<String>, String> {
+        Ok(Some(path.to_string()))
+    }
+
+    #[test]
+    fn what_the_files_hold_only_ever_adds_a_job() {
+        let kernel = || decided(&["crates/kernel/src/a.rs"]);
+        let nothing = Reading {
+            profile_code: || Ok(None),
+            harness_test: || Ok(None),
+        };
+        assert_eq!(kernel().after_reading(nothing), kernel());
+        // Code that differs by profile builds the image, and no harness.
+        let d = kernel().after_reading(Reading {
+            profile_code: || found("crates/kernel/src/a.rs"),
+            harness_test: || Ok(None),
+        });
+        assert!(d.release_image.run && !d.harness.run, "{d:?}");
+        assert!(
+            d.release_image.why.contains("`crates/kernel/src/a.rs`"),
+            "{d:?}"
+        );
+        // A harness test the Flake gate selects runs the harness alone.
+        let d = kernel().after_reading(Reading {
+            profile_code: || Ok(None),
+            harness_test: || found("tokenizer_parity"),
+        });
+        assert!(!d.release_image.run && d.harness.run, "{d:?}");
+        assert!(d.harness.why.contains("`tokenizer_parity`"), "{d:?}");
+        // What cannot be read runs both, and says why in plain characters.
+        let d = kernel().after_reading(Reading {
+            profile_code: || Err("git\n::error::x".to_string()),
+            harness_test: || Err("git\n::error::x".to_string()),
+        });
+        assert!(d.release_image.run && d.harness.run, "{d:?}");
+        for why in [&d.release_image.why, &d.harness.why] {
+            assert!(
+                why.contains("git") && !why.contains("::") && !why.contains('\n'),
+                "{why}"
+            );
+        }
+        // What a path asked for stays, with its reason, and nothing is read for it.
+        let d = decided(&["Cargo.lock"]);
+        assert_eq!(
+            d.clone().after_reading(Reading {
+                profile_code: || panic!("read for an image the path asked for"),
+                harness_test: || panic!("read for a harness the path asked for"),
+            }),
+            d
+        );
+        // Each on its own: this path asks for the harness and not for the image.
+        let d = decided(&["crates/search-index/src/codec.rs"]);
+        assert!(d.harness.run && !d.release_image.run, "{d:?}");
+        let d = d.after_reading(Reading {
+            profile_code: || found("a.rs"),
+            harness_test: || panic!("read for a harness the path asked for"),
+        });
+        assert!(d.release_image.run, "{d:?}");
+    }
+
+    #[test]
+    fn the_second_pass_is_told_without_reading_the_files() {
+        let files = ["crates/kernel/src/a.rs".to_string()];
+        let d = decide_reading(
+            Ok(&files),
+            &themes(),
+            true,
+            Reading {
+                profile_code: || panic!("read for a shard"),
+                harness_test: || panic!("read for a shard"),
+            },
+        );
+        assert!(!d.second_pass.run, "{d:?}");
+        let d = decide_reading(
+            Ok(&files),
+            &themes(),
+            false,
+            Reading {
+                profile_code: || found("a.rs"),
+                harness_test: || found("a"),
+            },
+        );
+        assert!(d.release_image.run && d.harness.run, "{d:?}");
+    }
+
+    #[test]
+    fn a_rust_file_that_names_debug_assertions_is_code_that_differs_by_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |name: &str, text: &str| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let differs = "#[cfg(debug_assertions)]\nfn a() {}\n";
+        write("crates/k/src/now.rs", "fn a() {}\n");
+        write("crates/k/src/before.rs", differs);
+        write("crates/k/src/gone.rs", differs);
+        write("crates/k/src/never.rs", "fn a() { debug_assert!(true); }\n");
+        write("crates/k/src/tests/odd \u{e9}.rs", differs);
+        write("crates/k/tests/a.rs", differs);
+        write("crates/k/notes.md", differs);
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "base"]);
+        write("crates/k/src/now.rs", differs);
+        write("crates/k/src/before.rs", "fn a() {}\n");
+        std::fs::remove_file(root.join("crates/k/src/gone.rs")).unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "change"]);
+        let first = |path: &str| {
+            let files = ["docs/a.md".to_string(), path.to_string()];
+            profile_code(root, &files, &["HEAD^1", "HEAD"]).unwrap()
+        };
+        for path in [
+            "crates/k/src/now.rs",
+            // On the base alone: what was one profile's is now both's.
+            "crates/k/src/before.rs",
+            "crates/k/src/gone.rs",
+            "crates/k/src/tests/odd \u{e9}.rs",
+        ] {
+            assert_eq!(first(path).as_deref(), Some(path), "{path}");
+        }
+        for path in [
+            "crates/k/src/never.rs",
+            "crates/k/tests/a.rs",
+            "crates/k/notes.md",
+            "crates/k/src/absent.rs",
+        ] {
+            assert_eq!(first(path), None, "{path}");
+        }
+        // No file of a tree naming it is an answer; no such tree is none.
+        git(root, &["rm", "-q", "-r", "crates"]);
+        git(root, &["commit", "-q", "--allow-empty", "-m", "none"]);
+        let files = ["crates/k/src/now.rs".to_string()];
+        assert_eq!(profile_code(root, &files, &["HEAD"]), Ok(None));
+        assert!(profile_code(root, &files, &["no-such-tree"]).is_err());
+    }
+
+    /// A checkout with a harness beside a shared helper, and the harness test
+    /// the Flake gate selects for the change `edit` makes.
+    fn harness_test_after(edit: fn(&dyn Fn(&str, &str))) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |name: &str, text: &str| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/kernel-test-common\"]\n\
+             exclude = [\"crates/pagefind-harness\"]\n",
+        );
+        for name in ["kernel-test-common", "pagefind-harness"] {
+            write(
+                &format!("crates/{name}/Cargo.toml"),
+                &format!("[package]\nname = \"{name}\"\n"),
+            );
+        }
+        let helpers = "pub fn report() {\n    a();\n}\n\npub fn unused() {\n    a();\n}\n";
+        write("crates/kernel-test-common/src/lib.rs", helpers);
+        write(
+            "crates/pagefind-harness/tests/parity.rs",
+            "#[test]\nfn one() {\n    report();\n}\n",
+        );
+        write("crates/pagefind-harness/src/lib.rs", "pub fn a() {}\n");
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "base"]);
+        edit(&write);
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "change"]);
+        selected_harness_test(root, "HEAD^1").unwrap()
+    }
+
+    #[test]
+    fn a_harness_test_the_flake_gate_selects_is_found_whatever_changed() {
+        const HELPERS: &str = "crates/kernel-test-common/src/lib.rs";
+        // By a word the test shares with a helper: no path of the harness.
+        let by_word = harness_test_after(|write| {
+            write(
+                HELPERS,
+                "pub fn report() {\n    b();\n}\n\npub fn unused() {\n    a();\n}\n",
+            );
+        });
+        assert_eq!(by_word.as_deref(), Some("parity"));
+        let own = harness_test_after(|write| {
+            write(
+                "crates/pagefind-harness/tests/parity.rs",
+                "#[test]\nfn one() {\n    report();\n    report();\n}\n",
+            );
+        });
+        assert_eq!(own.as_deref(), Some("parity"));
+        let other = harness_test_after(|write| {
+            write(
+                HELPERS,
+                "pub fn report() {\n    a();\n}\n\npub fn unused() {\n    b();\n}\n",
+            );
+        });
+        assert_eq!(other, None);
+        let dir = tempfile::tempdir().unwrap();
+        assert!(selected_harness_test(dir.path(), "HEAD^1").is_err());
+    }
+
+    #[test]
+    fn the_release_build_is_left_to_main_and_says_so() {
+        let plain = release_build("pull_request", &decided(&["crates/kernel/src/state.rs"]));
+        assert!(!plain.run && plain.why.contains("`main`"), "{plain:?}");
+        assert!(plain.why.contains("nothing here compiles"), "{plain:?}");
+        let image = release_build("pull_request", &decided(&["Cargo.lock"]));
+        assert!(
+            !image.run && image.why.contains("Cluster image"),
+            "{image:?}"
+        );
+        let docs = ["docs/groups.md".to_string()];
+        for event in ["push", "workflow_dispatch"] {
+            assert!(release_build(event, &decide(event, Ok(&docs), &themes())).run);
+        }
+    }
+
+    /// Leaving `Build` to `main` rests on this: no job waits for it, it hands
+    /// nothing on, and the plugins it builds are those Build tests builds, by
+    /// the same script (scripts/ci-check-plugin-build-parity.sh holds that job
+    /// to it).
+    #[test]
+    fn nothing_reads_what_the_release_build_makes() {
+        let root = crate::paths::repo_root();
+        let job = code_of(&job_text(&root, "build"));
+        let runs: Vec<&str> = job
+            .lines()
+            .filter_map(|l| l.trim_start().strip_prefix("run: "))
+            .collect();
+        let plugins = "./scripts/ci-build-plugins.sh";
+        assert_eq!(runs, ["cargo build -p trovato-kernel --release", plugins]);
+        for word in ["upload-artifact", "actions/cache", "outputs:", "shared-key"] {
+            assert!(!job.contains(word), "{word}");
+        }
+        assert!(job_text(&root, "build-tests").contains(&format!("run: {plugins}")));
+        let workflow = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+        for line in code_of(&workflow).lines() {
+            let line = line.trim();
+            assert!(!line.contains("needs.build."), "{line}");
+            assert_ne!(line, "- build");
+            if let Some(needs) = line.strip_prefix("needs:") {
+                let mut names = needs.split(|c: char| " [],".contains(c));
+                assert!(!names.any(|n| n == "build"), "{line}");
+            }
+        }
     }
 }

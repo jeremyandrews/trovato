@@ -251,7 +251,10 @@ cargo run --release --manifest-path crates/pagefind-harness/Cargo.toml -- \
 
 **CI runs all of these tests, the CLI comparisons included.** The harness is not
 a root workspace member, so no other job builds it. The `Pagefind Harness` job
-in `ci.yml` does it on its own manifest and lockfile:
+in `ci.yml` does it on its own manifest and lockfile. It runs on every push to
+`main`, and on a pull request that changes search code or what the job runs on
+([the list](../testing-ci.md#the-pagefind-harness-and-the-release-build)). Any
+other kernel change that breaks the harness shows on `main`. The job does this:
 
 * it downloads the pinned `pagefind` 1.3.0 Linux release and sets
   `PAGEFIND_BIN`;
@@ -810,10 +813,10 @@ How to read the table:
     * An item write (`item`) queues the item when it was or is published on
       Live: a create, an edit, a publish, an unpublish, a move off Live, and a
       delete (op 2). An update that changes only `comment_count` or
-      `search_vector`, which the comment table's own triggers rewrite for
-      every comment, queues nothing.
-    * A comment write (`comment`) queues the comment's item when the comment
-      was or is published.
+      `search_vector` queues nothing.
+    * A comment write (`comment`) queues the comment's item, once however many are
+      written, when the comment was or is published. The search in the database does not
+      touch the item for it: a comment has a search entry of its own there.
     * An alias write (`url_alias`) queues the item its source names
       (`/item/<uuid>`), before and after, because the alias is the result's
       link.

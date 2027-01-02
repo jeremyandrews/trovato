@@ -151,9 +151,10 @@ or were wrong are marked **changed**.
 - **Changed**: form encoded comment posts (new, edit, delete, moderation) do go
   through `FormService::process` and `tap_form_validate`. JSON posts and the
   JSON `PUT` and `DELETE` do not.
-- Search folds the published comments' subject and body into the host item's
-  search vector at weight D; feeds ignore comments; gathers may use `comment`
-  as an admin only base table.
+- When this was written, search folded the published comments' subject and
+  body into the host item's search vector at weight D (gone
+  since part 11); feeds ignore comments; gathers may use `comment` as an admin only
+  base table.
 - Erasure (`services/user_erasure.rs`) turns an erased account's comments that
   have replies into tombstones and deletes the rest.
 
@@ -840,31 +841,136 @@ reads a page of a million comment thread from an index in order.
 
 ### Search
 
-The fold of every published comment into the host's search vector stops: it
-rebuilds the host's vector over the whole thread on every comment write
-(quadratic over a 1,000,000 comment thread) and a `tsvector` cannot exceed
-1 MB. Instead each comment item keeps its own `search_vector` (the item
-trigger already writes one per row), which is empty unless the comment is
-visible in the thread: published and every ancestor published. When a
-comment's status changes, the search index queue recomputes its subtree's
-vectors (one range read), so hiding a parent removes its replies' text from
-search and publishing it again restores it. A search whose type has
-`search.comments` on matches a content item either directly or through a
-matching published comment of it:
+An item's search vector holds its own words alone. Each comment item has an entry of its
+own in `search_vector`, and a comment write writes that one row: it neither locks nor
+rewrites the host's. Before, every comment write rebuilt the host's vector over the whole
+thread, which grew with the thread, and a `tsvector` cannot exceed 1 MB: a thread
+whose words came to more took no comment any more.
+
+**What an entry holds**: what every reader of the comment may see, all at weight D. The
+title, the body and the added `Text`, `TextLong`, `List` and `Link` fields; no field limited
+to roles, no link to an item (neither id nor text), no value of a field the type does
+not have, nothing of a tombstone. It is empty unless the comment is published and every
+comment above it is. A field that an enabled plugin may guard is in the entry, and a
+search for a viewer that plugin hides it from reads the words of the comment without it.
+
+**The query** (`crates/kernel/src/search/entries.rs`) goes word by word, not comment by
+comment. A single `tsquery` asked of the host or of one comment would miss a post that says
+one word and is answered with the other. So every piece of what was typed is asked of the
+host and of its comments together:
+
+- a word (as a prefix) is there when the host or any visible comment has it;
+- a quoted phrase is whole in one entry, the host's or one comment's;
+- an excluded word or phrase removes the post when the host or any visible comment
+  has it;
+- `or` divides what was typed into groups, `(a and b) or c`, and a post is found by any;
+- a piece of stop words alone asks nothing.
 
 ```sql
--- shape only; the part writes it with SeaQuery
-SELECT ... FROM item i WHERE i.kind = 0 AND i.search_vector @@ $q
-UNION
-SELECT ... FROM item c JOIN item i ON i.id = c.host_id
- WHERE c.kind = 1 AND c.status = 1 AND c.search_vector @@ $q
-   AND i.kind = 0
+-- shape only: $1 is the texts of the pieces, each once, and all that are wanted
+WITH found AS MATERIALIZED (
+  SELECT id, type, <rank>, <the viewer's SearchVisibility> AS shown FROM item
+  WHERE kind = 0 AND (id, <its comments are searched>) IN (
+    SELECT h, with_comments FROM (
+      SELECT h, bit_or(own) AS own, bit_or(said) AS said FROM (
+        SELECT id AS h, <a bit for each piece it has> AS own, 0 AS said
+        FROM item WHERE kind = 0 AND search_vector @@ <any wanted>
+        UNION ALL
+        SELECT host_id, 0, <a bit for each piece it has>
+        FROM item WHERE kind = 1 AND status = 1 AND search_vector @@ <any wanted>
+      ) rows GROUP BY h) f, (VALUES (TRUE), (FALSE)) v(with_comments)
+    WHERE <own, or own | said if with_comments, holds every piece of a group>))
+SELECT <the total>, <the types>, <the page> FROM found
 ```
 
-Each branch uses its own partial GIN index; the host rows then go through
-the same `SearchVisibility` predicate as every search, so a comment never
-surfaces a host the viewer may not see, and a comment is never a result of
-its own.
+The posts and the comments are read once each, however many words are typed and however
+often one is repeated. The first form of this part asked a subquery for each word: the planner
+guessed 200 rows for each, and the same common word typed five times took a minute.
+The total, the types to choose from, the page and the posts a plugin may decide are all
+of the one set that was found.
+
+An excluded piece is looked for after that: in the comments of each post while the posts found are
+2,000 or fewer, else by the index in every comment. Which of the two it is, the database
+knows when it has counted them, and it does not begin the other.
+
+**Limits.** A search takes 32 different words and phrases. One with more is refused with a
+sentence that says so (400), not made without some of them. A statement of a search may
+take 10 seconds, as a gather's may, and is given up then with a page that says so (503):
+it holds one of the few connections every page waits for. Words too common to be indexed
+ask for nothing and do not count. The chat is not refused: it asks with the first 32 words
+of a long question. The time of a search grows with the number of comments that hold its
+words, so on a site with several million comments a very short or very common word can reach the 10
+seconds, and the person gets the message in place of results.
+
+Each side has a partial GIN index (`idx_item_words`, `idx_item_comment_words`). The host
+goes through the same `SearchVisibility` as in every search, in the page and the total
+alike, so a comment never surfaces a host its viewer may not see, and is never a result
+of its own. Whether comments count is asked of the host as it is: the switch
+`search.comments`, a comment mode that is hidden on the item or its type, and a type left out
+of search take effect at once and rewrite no comment.
+
+**The order.** A post that holds every searched word itself comes before one that needs its
+comments. Then the rank: that of the post's own words, and at least that of one word at
+weight D, times the type's boost. Then the newer post. It depends on no page, so the
+pages agree.
+
+**Hiding** is immediate. A comment that is unpublished, marked as spam or published again has the
+entries under it made again in the same transaction, up to 10,000. Above that the thread
+is written down in `comment_search_pending`, whose replies no search reads, and cron makes their
+entries in batches (`CronService::drain_comment_entries`).
+
+**A comment type that changes** says something else of its comments: a field is limited, goes,
+or has other labels. The save writes no comment, however many there are. The
+database notes the type and the fields in `comment_search_fields` (the trigger
+`comment_type_changed`), whoever writes the type, a server of the release before too, and from its commit on a search reads the
+words of a comment that holds one of those fields from the fields themselves, by what the
+type says now. Cron makes the entries again in batches of 1,000 comments, for up to a
+minute in each run, and then removes the note. What
+becomes visible is found once its entry is made; what is hidden is not found from the
+commit on. A comment that is being written while the type changes is waited for (the lock
+`comment_type_held` takes), so each entry is either noted or written by the new type. Cron
+waits for the same before it begins, because a server of the release before does not.
+
+**The chat** leaves out what ranks below `rag_min_score`, but for a post of which a comment
+says a word asked for: that is worth little in a rank, whatever the comment says.
+
+A gather with a full text filter asks the same question, so a listing of posts
+finds one by its comments, and a listing of comments each by its own entry.
+
+**What it costs**, measured on a laptop that was busy with other work, with 100,000 posts and
+1,000,000 comments. The median of seven requests, in milliseconds, with the part before
+and after it; the results and totals are the same in both:
+
+| Search | Posts found | Before | After |
+| --- | --- | --- | --- |
+| a rare word | 6 | 65 | 64 |
+| a word that a tenth of the comments hold | 61,313 | 508 | 1,175 |
+| two such words | 37,550 | 420 | 1,221 |
+| a rare word and a common one | 3 | 94 | 506 |
+| a common word without another | 23,763 | 356 | 1,250 |
+| a rare word without a common one | 3 | 43 | 30 |
+| either of two words | 61,316 | 560 | 827 |
+| a phrase | 8,652 | 923 | 195 |
+| the same common word five times | 61,313 | 558 | 1,180 |
+| five short beginnings of words | 100,000 | 3,305 | 3,718 |
+| twenty of them | 91,824 | 4,071 | 6,157 |
+
+A search reads every comment that holds a word once, where the release before read one row
+for a post with all its comments. Making one comment write cheap is paid for here. The
+database does not compile the statement (`jit`): it guesses a cost high enough to, and
+compiling took longer than finding a rare word many times over. A field that a plugin hides
+costs something only for the comments that hold a value in it, whose words are made
+again for that viewer: about 3.5 to 5.5 seconds for the 89,883 comments that hold the common word. The same
+holds for the fields of a changed type until cron has passed. The save of such a type took
+64 ms with a million comments, and the longest wait of a comment posted beside it was 0.3
+seconds. The pass takes half a second for 1,000 comments, so about twelve minutes of work
+for a million, spread over runs of up to a minute each. The write itself (a new comment, in milliseconds):
+
+| Comments on the post | Before | After |
+| --- | --- | --- |
+| 10 | 2 | 1 |
+| 1,000 | 37 | 1 |
+| 100,000 | 2,668 | 1 |
 
 ## Tags as items
 
@@ -937,32 +1043,104 @@ and field access for free, which fields on the account row do not.
 
 ### Shape
 
-- A profile is an item of the one type of kind `profile`, `profile`; a site
-  adds fields to it. A second type of kind `profile` is refused, so a user
-  has one profile, not one per type.
+- A profile is an item of the one type of kind `profile` its site has, `profile`.
+  The kernel ships the type, so every site has it, a site made later too, and it
+  is owned and edited as every shipped type is ([hosted
+  tenancy](hosted-tenancy.md), "What S5 built"): a site that adds a field, on
+  the screens or with a config import, gets a copy that is that site's alone. The
+  kernel's six notification fields stay in each copy. A second type of kind
+  `profile` is refused, in the catalogue and on a site, so a user has one
+  profile, not one per type.
 - It belongs to its user through `item.author_id`, with
   `UNIQUE (author_id) WHERE kind = 4`: exactly one profile per user. No new
   column.
-- Profiles are network wide, like the accounts they belong to: a profile
-  item is written with the network's default `tenant_id` and read through an
-  explicit network scope (`tenant_scope::network`), never the request's site
-  filter, so a user who registered on site A has the same profile on site B
-  and the unique index above holds network wide. A per site profile, if ever
-  wanted, is a later addition (a `tenant_id` in the key), not this part. `{op} own` permissions then mean what
-  they should: a user edits their own profile.
-- Created with the account, in the same transaction as the `users` row, by
-  `UserService::create_in` (registration, admin creation, bulk creation,
-  import, external login). The profile migration creates one for every
-  existing account, batched.
+- A profile belongs to its account's site: it carries the account's `tenant_id`
+  and is read with the ordinary site filter, like every item, so a profile
+  never shows on another site. An account belongs to one site too, so the
+  unique index above still means one profile per person. An account a new site
+  takes over takes its profile along, with all it holds: a value of a field the new
+  site's type does not have stays unread. (An earlier version of this page made
+  profiles network wide; that was written before accounts had a site.)
+- Created with the account, in the same transaction as the `users` row, by one
+  database function, `create_profiles`, which every statement that inserts an
+  account calls (`User::create` for registration, the installer, admin and bulk
+  creation and external login; the importer; the first account of a new site;
+  `trovato generate` and its demo site). A test reads the kernel's source and
+  fails on an insert into `users` without it. A service account and the
+  anonymous one have none. The profile migration makes one for every existing
+  account, 10,000 at a time. An account a server of the previous release made
+  during the upgrade gets its profile when its person opens
+  `/user/profile`, or from `CALL profiles_for_accounts(10000);`; a read by
+  anybody else never writes one.
+- No screen, tool, import or plugin makes, copies or deletes a profile by
+  itself, and its author never changes.
 - `display_name`, `timezone` and `language` stay on `users`: they are read on
   every request to render the account, and a profile field must not be on that
   path. The profile type may show them on its form as account elements, not
   fields.
-- Deleted with the account in the same transaction; erasure deletes it and
-  its revisions.
+- As old as its account: `created` and `changed` start at the account's own date.
+- Listings that show no profile read none, however many accounts there are: the
+  indexes that order them leave profiles out (`idx_item_no_profile_created` and
+  its siblings, `profile_items_plan_test`).
+- A gather that joins `item` or `item_translation`, or asks whether a row of them
+  exists, never reaches a profile or a translation of one, for any viewer. A
+  gather that lists profiles, or translations, and filters or orders by a field
+  leaves out the profiles whose fields the viewer is not shown, and the options
+  of an exposed filter never come from them: which rows match, their order and
+  their number would tell what the field holds. Every filter that is not a
+  comparison of a plain column counts as one by a field, the tag, search and
+  plugin operators under any name. `profile_gather_shapes_test` and
+  `profile_gather_joins_test` run every shape of a gather with other values in the
+  hidden fields and compare the answers: a new operator, place or relationship mode
+  goes into their lists.
+- No group holds a profile, and no import record changes one, takes the
+  kernel's own fields off its type, names a field of it twice, or lets one of the
+  kernel's hold more than the kernel reads from it.
+- A cached page that lists profiles carries a cache tag of its own, `profiles`,
+  which a change of an account's state purges. Every other listing stays cached.
+- Made while the account moves to another site, it ends on that site:
+  `create_profiles` holds the account as a reference does, and a change of
+  `users.tenant_id` waits for that.
+- Deleted with the account in the same transaction, with its revisions and
+  translations, also when the account's posts are kept under another name. A
+  trigger on `users` does the same for a statement that knows no profiles.
 - `/user/{id}` and `/users/{name}` render the account with its profile item
   through the profile type's lens; `/user/profile` is the profile item's edit
   form built by `FormBuilder`, with the account elements beside it.
+
+**Built (BG11 part 14, first pull request):** the type, the migration, creation
+and deletion with the account, the rule of the Kind step
+(`crate::access::profile`, its SQL form and the Lean model), the section
+`profile_fields` of the person's data export, and `tap_user_update` for a save.
+
+**Built (second pull request):** who sees each field, below, and the two pages.
+
+- `/user/{id}` and `/users/{name}` draw the profile through the type's `full` lens,
+  each field the viewer is shown, and never the six fields about notifications: those
+  are settings, not something a person says. Which fields could be shown is known
+  before the profile is read, so the page of a site that opened none runs no statement
+  it did not run before.
+- `/user/profile` has the fields after the account's own elements, in the same form
+  (`user_profile_form`, `routes/user_profile_form.rs`). Both halves are checked and
+  what is wrong is shown at once, each beside its field. Both are saved in one
+  transaction (`ItemService::update_with_account`), so what is refused in one half
+  changes nothing in the other, and plugins hear of it once, by `tap_user_update`. The
+  account's elements keep their names: no field of a profile can take one of them. A
+  post changes the fields it has an element of. The form marks a box or a list that may
+  post nothing (`_shown_<field>`), so one that was emptied is told from one a program
+  left out. A required field that is empty and stays empty refuses nothing.
+- The menus come before the account, and the account before the profile, in this save
+  too. It holds the account from the start as its own update does, so two saves of one
+  account take turns. A save writes the fields the person changed over those stored when
+  its turn comes, so two of different fields keep both, and of two of one field the later
+  stays. Changed is measured against what the form showed: a browser posts every field,
+  and the form's state has a digest of each as it was drawn (`form/as_posted.rs`). A form
+  shown again keeps the digests of the first, so what was typed stays a change.
+- No workflow moderates a profile, as none moderates a menu link. The type's form does
+  not offer it, and the form, the registry and a config import refuse it; a type that has
+  it already is read as one without.
+- The type takes no new Media or File field, nor one in a section: `access/files.rs`
+  opens a file by the content that shows it, and has no rule for a profile yet.
 
 ### Field access per field
 
@@ -972,6 +1150,56 @@ of `administer users`). New profile fields default to `private`. The kernel
 applies it in the existing field access path (`tap_field_access` and the
 gather field projection), so a private field never reaches a template, a
 gather row, search, the JSON API, MCP or the data export of someone else.
+
+Built as follows.
+
+- **One place.** `ItemService::field_access_decisions_on` closes the fields that the
+  setting does not open to the viewer, before a site's limits of a field and before any
+  plugin is asked. So a limit or a plugin can take a field away and never open one.
+- **The setting is a site's own**, as the profile type is. A read that crosses sites
+  (`network_wide`) shows no field of a profile of another site than the request's, whose
+  type is the one that is read, and chooses and orders none by one. Only a network
+  administrator is shown them: `administer users` is a permission on one site's accounts.
+- **A field without the setting is private**, and so is one with a word the kernel does
+  not know. The field screen and a config import refuse such a word. The kernel's six
+  fields are private always.
+- **A gather that filters or orders profiles by a field** asks which fields the viewer is
+  shown before it runs. When they are shown every field it reads, it lists the profiles
+  by them. When one is closed, or the gather reads something that may hold any
+  field (a search, a ranking, a plugin's operator), it leaves out every profile but the
+  viewer's own, and that one too while a plugin that guards fields is missing or does not
+  answer. A field that a limit or a plugin refuses the viewer lists no profile at all when
+  it steers, their own neither, and who administers accounts is held to that as well
+  (`ItemService::refused_profile_fields`). One who is refused any field finds only their
+  own profile by what may be any. An administrator is refused none, as for content. A joined profile is reached by nobody, whatever its fields say. A list of
+  translations asks only when a profile has one.
+- **A link to an item** in a profile reads as empty wherever a gather reads the field
+  without asking who may open the item: in a filter, an order, a part of the link, the
+  choices of a filter, an include matched by it, and in the words a translation has for it.
+  So it is for comments, by the same code (`gather/item_links.rs`), for everybody. A row
+  shows the link to who may open the item. A filter or an order on the whole of the fields
+  reads a profile that holds such a link as one without fields. No other field holds one:
+  a write of the profile type is refused when a field that is no `Link`, and is new, of
+  another type than before or open to more than the person, has a name under which a
+  profile, a translation of one or what a stage holds of either has such a link
+  (`profile_kind::refuse_links_left`). It holds the type's row and then, for a new or
+  changed field, those of the profiles, so a save that is under way is waited for, and a
+  later one is held to the type as it then is.
+- **What is left of a deleted field** in a profile is shown to nobody and chooses nobody, by
+  the same code: with the field went who may see it. It stays stored, and in the person's
+  own download, and a new field of the name shows it to those that field is open to.
+- **The values a filter offers** come from the fields the viewer is shown, and those of an
+  open field are read each time and never kept, so a closed field, a changed value and a
+  blocked person are gone from them at once.
+- **A translation of a profile** shows a field when the profile does, to every viewer and
+  whoever wrote it: it is decided as the profile it translates, with the person it is about
+  and the site it is on (`ItemService::profile_rows`). So nobody sees the words of a deleted
+  field, and a limit holds for them.
+- **A kept page** names the profile it shows, and a change of the type empties the cache of
+  its site, so closing a field takes it off every kept page.
+- **The audit trail and stored proposals** still keep no word of a profile, whatever its
+  fields say: they are read later, when a field may have been closed.
+
 Profiles are not searchable in this plan: their search vector is empty, as for
 every kind but content and comments. A people search is a gather over
 profiles that projects `public` fields only.
@@ -993,8 +1221,10 @@ All are `private`. A plugin adds a channel by adding a Boolean field to the
 profile type in its install config (`notify_<channel>`), which the editable
 types rule below keeps editable. `user_mail_preference` stays: it is the
 one click unsubscribe ledger behind a token in each mail, runtime state the
-law requires to work without signing in, and the mail host call keeps
-honouring both it and `notify_email`.
+law requires to work without signing in, and the mail host call honours
+both it and `notify_email`: `mail.send-to-user` answers that the member opted
+out when either says no. A profile without the value, and an account without a
+profile, are mailed. The other five fields are stored and read by nothing yet.
 
 ## Forms and submissions
 
@@ -1152,7 +1382,7 @@ test covers it.
 | comment | today's rule exactly: the host is viewable, and the comment is published, or the viewer is its signed in author, or holds `administer comments`; no tap is asked for view, as today | host viewable and comments open, `post comments` | today's: `tap_comment_access` (Deny wins, then Grant), else own with `edit own comments` / `delete own comments`, or `administer comments` |
 | tag | today's category rule: a published tag of a site wide category is seen by anyone, with no permission read; an owned category's by `administer categories`, the owner's declared permission or its `tap_vocabulary_owner_access` grant | `administer categories`; on a site wide category the term permission (`create category terms`); on an owned one the owner's answer or declared permission, never to the anonymous visitor | same, with `edit category terms` and `delete category terms` |
 | form submission | holders of `view <type> submissions` (on that site), and a signed in submitter for their own when the form grants `view own <type> submissions` (never the anonymous visitor, whose nil id authors every anonymous submission); nobody else, not `access content`, not `view any content`, not an editor | `submit <type> form`, within dates and limits | `delete <type> submissions`; submissions are not editable after submit except by `edit <type> submissions` |
-| profile | the profile item: `access user profiles` or own; each field: its `visibility` | the kernel only, with the account | own, or `administer users` |
+| profile | the profile item: own, `administer users`, or `access user profiles` while the account is active, as its page `/user/{id}`; each field: its `visibility` | the kernel only, with the account | own, or `administer users`; it is deleted only with the account |
 
 The role grants that open content (`view any content`, `edit any content`,
 `{op} any {type}`) never apply to a non-content kind, because the Kind step
@@ -1171,8 +1401,8 @@ and private profile fields (field access).
 
 Cross site: every new table and column is per site (`item_unique` keys on
 `tenant_id`, `item_aggregate` keys on per site items and tags or on
-`<tenant_id>:<type>`, the new item columns live on per site rows; profiles
-are the one network kind, below), and the comment, tag and
+`<tenant_id>:<type>`, the new item columns live on per site rows, profiles
+among them), and the comment, tag and
 profile rules read the host, category or account within the request's site
 through `tenant_scope`, as today. A comment's host and a reply's parent must
 be in the comment's site; a tag's parent in its category's site.
@@ -1229,7 +1459,7 @@ observe them on the scale fixture.
 | Profile of a user | unique `(author_id) WHERE kind = 4` | Index Scan, one row |
 | Unique claim | `item_unique` primary key | Index Scan, one row per value |
 | Every content listing | its existing indexes, rebuilt without translations where they serve listings (`idx_item_content_created` with `kind = 0`, the `idx_item_listed_*` with `kind <> 8`; done in BG167), the front page and feed's `(promote, sticky, created)` and `(type, created)` family, the field index `created` indexes) | as today; the predicate is implied by the index, so no filter step |
-| Comment search | GIN `(search_vector) WHERE kind = 1 AND status = 1` beside the existing one, made `WHERE kind = 0` | two Bitmap Index Scans, then the join on `host_id` |
+| Comment search | GIN `(search_vector) WHERE kind = 1` (`idx_item_comment_words`) beside the one of the items, `WHERE kind = 0 OR host_id IS NULL` (`idx_item_words`) | two Bitmap Index Scans for all the words together, two more for the excluded ones when many posts are found, then the hosts by primary key. The work is proportional to the entries that hold the word, so a word in very many comments costs more than it did |
 
 No statement uses `OFFSET`. Every pager that showed a total over a non-content
 kind shows the maintained count.
@@ -1272,7 +1502,7 @@ only in a 2.0.
   that names `comment`, beside the comment taps. It is not indexed, shown or
   altered before its save through an item tap.
 - `tap_user_register`, `_update`, `_delete` are unchanged; a profile edit fires
-  `tap_user_update` as an edit on `/user/profile` does today, and
+  `tap_user_update` once, as an edit on `/user/profile` does today, and
   `tap_item_update` only for plugins that list `profile`.
 - A plugin that declared `db_tables = ["comment"]` (in tree, only
   `trovato_spam`, which moves to `item-api`) reads a view `comment` with the
@@ -1738,7 +1968,29 @@ every kind is an item.
    Depends on: 8. Split if the agent's first hour shows it will run over:
    the move of reads and writes is one part, erasure and spam a second.
 
-10. **Comment fields and forms (BG11k).**
+10. **Comment fields and forms (BG11k).** **Built (BG11p10):**
+    `crates/kernel/src/content/comment_fields.rs`,
+    `crates/kernel/src/routes/comment_fields.rs`, tests
+    `crates/kernel/tests/comment_fields_test.rs`,
+    `crates/kernel/tests/comment_fields_access_test.rs`,
+    `crates/kernel/tests/comment_field_links_test.rs` and
+    `crates/kernel/tests/comment_types_per_site_test.rs`. How it works is in
+    [Design-Content-Model.md](Design-Content-Model.md#comment-items). Decided on
+    the way:
+    - A content type names one comment type. A comment keeps the type it was
+      made with, and a reply takes the type its host names now.
+    - The subject and the body keep the elements and messages they had, so a
+      comment type without fields of its own gives the HTML it gave.
+    - A form with added fields is posted by the browser. The script that posts a
+      comment without leaving the page sends the subject and body alone, so it
+      leaves such a form to the browser.
+    - A field an older comment never had is not asked of its edit, though it is
+      required.
+    - A gather that chooses comments by a field its viewer may not see, or reads
+      it through a join of `item`, finds no comment of the type that hides it.
+    - A content type names a comment type of its own site. Only the main site
+      makes one; a site changes those it has.
+    - Files and media are not offered on a comment type.
     Scope: comment forms built by `FormBuilder` from the comment type (form
     ids kept); the field UI for comment types; `settings.comment_type` on
     content types; extra comment fields in the thread templates, the API JSON
@@ -1752,6 +2004,18 @@ every kind is an item.
     Depends on: 3, 9.
 
 11. **Comment search entries (BG11l).**
+    **Built (BG11p11):** `crates/kernel/src/search/entries.rs` and nine migrations from
+    `20270102202604_search_index_without_comments.sql`. Differs from the scope below in six
+    ways. A search goes word by word over the post and its comments together
+    ([Search](#search)): the union of two searches this part first drew missed a post whose
+    words are divided between the two. The static index still queues the host once
+    for a comment write, because a page of the static index holds its comments; only the
+    database search stops touching the host. The entries of the replies to a hidden
+    comment are made in its own transaction, and by cron above 10,000 of them,
+    not by the search index queue. Everything in a comment weighs D, and
+    a post with every word itself comes first. A comment mode that a type hides leaves its
+    comments out of search now, as it did only on the item itself. And a comment type
+    has no search settings screen.
     Scope: the host fold removed from `item_search_vector`; the comment
     branch of the search union with its partial GIN; the incremental index
     queue entries for a comment write limited to the comment.
@@ -1835,8 +2099,36 @@ every kind is an item.
     (`insert_tag_item`, `edit_tag_item`, `delete_tag_items`), the one
     `ItemService`'s tag writes use once they have judged the writer, so a
     category's delete takes its tags in one transaction with the tag delete's
-    code. The tag admin forms on `FormBuilder`, the `/item/{id}` redirect to
-    the category page and the guide are the second half.
+    code.
+    **Built, second half (BG11p13):** the tag admin forms keep their ids
+    (`category_tag_form`, `category_tag_delete_form`) and their own elements
+    for the label, description, slug, weight and parent, under the names they
+    had, and add every other field of the category's tag type as `FormBuilder`
+    builds it for an item form, with the field modes of the viewer; the
+    submission builder reads those back. A save is `ItemService::create_tag`
+    or `update_tag` (the added fields in `NewTag::fields` and
+    `TagChange::fields`), so the type's field checks judge it, a refused value
+    shows beside its field, the tag rule decides the writer (with the owner
+    route's key on an owner's screens) and the label, the parents and the
+    fields are one revision and one `tap_categories_term_update`; the edit
+    form links to `/item/{id}/revisions`. `/item/{id}` of a tag with no page
+    of its own answers 301 to its category's tag list for a viewer who may
+    open it, and 404 to anyone else, as before; the JSON address keeps its
+    404. A tag's config file carries its added fields under `fields`, only
+    when it has any; an import judges them with `item_checks::check_write`
+    before anything is written, rewrites the ids they name when it copies the
+    set into a site, and leaves them as they are for a file without the key.
+    The parent selector shows a tag's first parent; a save that leaves it
+    there keeps every parent (`TagChange::parent_ids` is `None`), so a second
+    parent and one of another category survive an edit. The added fields are
+    built by the item form's own builder
+    (`item_form::field_builder`), so a Media field offers the media the editor
+    may choose and a reference shows its title. They have no "add another" of
+    their own on the tag form: a repeating multi value field shows its stored
+    values and an empty slot while it has room, and a List or Media field of
+    several values is one control, as on every item form. A workflow stage
+    stays a row of `category_tag`: its form has no added fields and no
+    revisions link.
     Scope: the batched `_incompatible_` migration of every non-stage
     `category_tag` row to tag items (ids kept, one revision each, counts
     rebuilt), `category_tag_hierarchy` re-pointed and renamed, stage rows
@@ -1857,7 +2149,7 @@ every kind is an item.
 
 14. **Profiles as items (BG11o).**
     Scope: the `profile` type seeded with the notification preference fields;
-    created in `UserService::create_in`'s transaction; the batched migration
+    created in the account's own transaction; the batched migration
     creating one per existing account; `settings.visibility` per field in
     field access, gathers, search, the API, MCP and the data export;
     `/user/{id}`, `/users/{name}` and `/user/profile` on the profile item;
@@ -1872,8 +2164,8 @@ every kind is an item.
     `profile`, are refused; profiles never appear in search; a `private` field is
     absent for another viewer on the page, in a gather row, in search, in the
     API and in MCP and present for the owner; `digest_frequency` saves from
-    `/user/profile`; a user who registered on one site sees and edits the same
-    profile on a second site; erasure leaves no profile revision. Fails on
+    `/user/profile`; a profile never shows on another site than its
+    account's; erasure leaves no profile revision. Fails on
     `main`.
     Depends on: 1, 3, 5, 6.
 

@@ -235,6 +235,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | content types and fields | POST | `/admin/structure/types/{type}/search` | `admin_content_type::save_search_switches` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/search/add` | `admin_content_type::add_search_config` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/search/reindex` | `admin_content_type::reindex_content_type` | pending |
+| content types and fields | POST | `/admin/structure/types/{type}/search/restore` | `admin_content_type::restore_search_weights_submit` | `search_weights_restore` |
 | content types and fields | POST | `/admin/structure/types/{type}/search/{field}/delete` | `admin_content_type::remove_search_config` | pending |
 | categories, tags, menus, aliases, redirects | POST | `/admin/config/pathauto` | `admin_pathauto::save_pathauto_config` | pending |
 | categories, tags, menus, aliases, redirects | POST | `/admin/config/pathauto/regenerate` | `admin_pathauto::regenerate_aliases` | pending |
@@ -252,6 +253,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | categories, tags, menus, aliases, redirects | POST | `/admin/structure/menus/{menu}/add` | `admin_menu::add_link_submit` | `menu_link_create`, `menu_link_update` |
 | categories, tags, menus, aliases, redirects | POST | `/admin/structure/menus/{menu}/delete` | `admin_menu::delete_menu` | `menu_delete` |
 | categories, tags, menus, aliases, redirects | POST | `/admin/structure/menus/{menu}/edit` | `admin_menu::edit_menu_submit` | `menu_create`, `menu_update` |
+| categories, tags, menus, aliases, redirects | POST | `/admin/structure/menus/{menu}/override` | `admin_menu::override_submit` | `menu_override_set` |
 | categories, tags, menus, aliases, redirects | POST | `/admin/structure/menus/{menu}/{id}/delete` | `admin_menu::delete_link` | `menu_link_delete` |
 | categories, tags, menus, aliases, redirects | POST | `/admin/structure/menus/{menu}/{id}/edit` | `admin_menu::edit_link_submit` | `menu_link_create`, `menu_link_update` |
 | categories, tags, menus, aliases, redirects | POST | `/admin/structure/tags/{id}/delete` | `admin_taxonomy::delete_tag` | pending |
@@ -324,6 +326,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | gather, text formats, languages and translations | POST | `/admin/gather/create` | `gather_admin::create_submit` | pending |
 | gather, text formats, languages and translations | POST | `/admin/gather/{id}/clone` | `gather_admin::clone_query` | pending |
 | gather, text formats, languages and translations | POST | `/admin/gather/{id}/delete` | `gather_admin::delete_query` | pending |
+| gather, text formats, languages and translations | POST | `/admin/gather/{id}/restore` | `gather_admin::restore_submit` | `gather_restore` |
 | gather, text formats, languages and translations | POST | `/admin/gather/{id}/save` | `gather_admin::save_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/appearance` | `admin_appearance::appearance_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/appearance/customise` | `admin_customise::customise_submit` | pending |
@@ -426,6 +429,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | sign in, installer and plumbing | POST | `/user/register/json` | `auth::register_json` | allowlisted: sign up by a visitor: no principal exists yet; the account is made by the registration flow |
 | sign in, installer and plumbing | POST | `/user/webauthn/login/finish` | `webauthn::login_finish` | allowlisted: WebAuthn sign in ceremony: the browser and the authenticator, before a session exists |
 | sign in, installer and plumbing | POST | `/user/webauthn/login/start` | `webauthn::login_start` | allowlisted: WebAuthn sign in ceremony: the browser and the authenticator, before a session exists |
+| sign in, installer and plumbing | POST | `/user/webauthn/proof/start` | `webauthn::proof_start` | allowlisted: WebAuthn ceremony: the challenge for a passkey that proves the account is its owner's, answered by the authenticator; it changes no site data |
 | sign in, installer and plumbing | POST | `/user/webauthn/register/finish` | `webauthn::register_finish` | allowlisted: WebAuthn registration ceremony: a challenge answered by the authenticator |
 | sign in, installer and plumbing | POST | `/user/webauthn/register/start` | `webauthn::register_start` | allowlisted: WebAuthn registration ceremony: a challenge answered by the authenticator |
 

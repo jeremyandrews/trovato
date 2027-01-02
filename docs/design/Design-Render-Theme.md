@@ -350,8 +350,11 @@ viewer may not be served, or an id naming no file, is left out of both.
 
 `routes::comment::render_thread` builds `elements/comments.html`'s context; the
 reply, edit and delete pages (`comment-page.html`) build the same shape for one
-comment through `comment_for_page`. Each comment in `comments` (and the single
-`comment` the other pages carry) is:
+comment. Each comment in `comments` (and the single `comment` the other pages
+carry) is as below. The reply page also has `preview` when the writer asked for
+one: the comment being written, which has no `id` yet, with `author_name`,
+`created`, `subject`, `body_html`, `fields` and `fields_html`, each as in this
+table.
 
 | Key | What it holds |
 |---|---|
@@ -361,6 +364,8 @@ comment through `comment_for_page`. Each comment in `comments` (and the single
 | `comment.author_name` | The name shown for the author: their display name when they set one, else their account name, or absent for one the kernel could not look up. |
 | `comment.subject` | The comment's optional plain text subject, or absent when it has none. It is user input and is never passed through a text format, so it is printed with autoescape on (`{{ comment.subject }}`), never `| safe`. It is the one field here that is printed escaped, where `body_html` is printed with `| safe` for the opposite reason. |
 | `comment.body_html` | The body, already rendered and sanitized by its text format. Printed with `| safe`. |
+| `comment.fields_html` | The fields the comment's type adds, drawn by its display settings, without those this viewer may not see. Printed with `| safe`. Empty when there are none. |
+| `comment.fields` | The same values by field name, for a template that draws them itself. They are what was typed: print them with autoescape on. |
 | `comment.can_edit` / `comment.can_delete` | Whether an Edit/Delete link should be shown; absent on the single-comment pages. |
 | `comment.in_reply_to` | From depth 4, the name of the author of the comment it answers when that comment is on the same page; absent on the single-comment pages. |
 | `comment.in_reply_to_earlier_page` | From depth 4, true when the comment it answers is on an earlier page of the thread. |
@@ -377,7 +382,7 @@ Every config menu reaches templates, by name, as a tree:
 | Variable | What it holds |
 |---|---|
 | `menus_by_name` | Menu name to the menu's links as a tree. Each link is `{title, path, active, children}`, weight ordered, filtered for the viewer, localized. Every menu the stage has is present, empty when the viewer may follow none of its links. |
-| `menus_by_parent` | Parent path to the plugin entries registered under it that this viewer may see, as trees of the same shape. `menus_by_parent["/user"]` are the account entries. |
+| `menus_by_parent` | Parent path to the plugin entries registered under it that this viewer may see, as trees of the same shape. `menus_by_parent["/user"]` are the account entries. A site may have renamed, moved or hidden an entry ([menus.md](menus.md#entries-of-plugins)); each is where the site puts it. |
 | `account_in_tiles` | True when a tile draws the account links, so the template draws none. A page template that never reads it is taken to draw the main, footer and account menus itself ([menus.md](menus.md#who-draws-a-menu)). |
 | `menus_tree` | The plugin root entries as a tree of the same shape. Empty on a hosted network, where they are never a site's navigation. |
 | `main_menu`, `footer_menu`, `main_menu_owned`, `menus` | Also present: the `main` and `footer` menus flat, whether a `main` menu exists, and the plugin root entries flat (none on a hosted network). Where a tile draws the main menu, `main_menu`, `menus` and `menus_tree` are empty and `main_menu_owned` is false, so a header draws none; `menus_by_name.main` has the links. Where a tile draws the footer menu, `footer_menu` is empty. `menus_by_name.user` is another name for the `account` menu. |
@@ -638,21 +643,25 @@ language gets:
 
 - its path prefixed with `/{lang}`, so the click stays in the language; and
 - its title replaced by the translated item's title **when the link's title is the
-  target's default-language title**, the common case of a menu label mirroring a
-  page title. A label somebody wrote by hand is theirs, and is left alone.
+  target's default-language title** and the viewer may see the target, the common
+  case of a menu label mirroring a page title. A label somebody wrote by hand is
+  theirs, and is left alone.
 
-A link whose target has no translation is untouched, address and label both. A
-translated label on an untranslated page is a promise the click breaks, and a
-prefixed address for a page that does not exist in that language is a 404 offered
-as navigation.
+A link that is translated itself shows its own words, which win over the title of its
+target ([Menus](menus.md#languages)).
+
+A link whose target has no translation keeps its address: a prefixed address for a page
+that does not exist in that language is a 404 offered as navigation.
 
 ### The Menu Cache
 
 Menus render on every page, so they are cached. On a miss, one query reads every
-`menu_link` row of the stage, one resolves every link path's alias source, and
-for a non-default language one more reads the translated and default titles. The
+menu link of the stage (an item of kind `menu_link`), with its words in the language,
+and what the site says of the entries of plugins (`menu.settings`), one resolves every
+link path's alias source, and for a non-default language one more reads the translated and
+default titles of the pages and what decides who may see them. The
 result is held in a `moka` cache with a five-minute TTL, keyed by stage and
-language. A warm render runs no `menu_link`, `url_alias` or `item_translation`
+language. A warm render runs no menu link, `url_alias` or `item_translation`
 query; the per-viewer filter and the active flag are computed in memory.
 
 Every in-process write that changes the answer clears it: menu link create,
@@ -660,7 +669,7 @@ update and delete (the model functions, so the admin screens and anything else
 that calls them), URL alias create, update and delete, config storage saves and
 deletes of menu links, aliases, items and item translations, item translation
 save and delete, item update and delete (a label mirrors its target's title),
-and stage publish. `trovato config import` runs as its own process, so a running
+an item put into a group or taken out of one, and stage publish. `trovato config import` runs as its own process, so a running
 server sees an import when the TTL runs out.
 
 
@@ -777,5 +786,5 @@ same macros as the hand written admin forms so the two cannot differ.
 The tap contract also declares `tap_theme` and `tap_preprocess_item`, which
 would let a plugin add template variables. The kernel does not dispatch either
 one. ROADMAP.md records them in its plugin served routes entry, and
-KNOWN-ISSUES.md gives the reason. Today a plugin adds to a page through its
+`crates/wit/kernel.wit` gives the reason. Today a plugin adds to a page through its
 `tap_item_view` output, through tiles, or through a gather.

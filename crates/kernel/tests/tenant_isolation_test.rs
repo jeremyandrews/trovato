@@ -213,7 +213,7 @@ async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
             "DELETE FROM file_managed WHERE tenant_id = $1",
             "DELETE FROM url_alias WHERE tenant_id = $1",
             "DELETE FROM redirect WHERE tenant_id = $1",
-            "DELETE FROM menu_link WHERE tenant_id = $1",
+            "DELETE FROM item WHERE kind = 7 AND tenant_id = $1",
             common::tiles::REMOVE_OF_SITE,
             common::comments::REMOVE_OF_SITE,
             "DELETE FROM item WHERE tenant_id = $1",
@@ -399,6 +399,21 @@ struct SiteB {
     shared_tag: Uuid,
 }
 
+/// Give `site`, and no other, its own copy of the main site's category `id`.
+async fn give_category(app: &TestApp, id: &str, site: Uuid) {
+    let made = sqlx::query(
+        "INSERT INTO category (id, label, hierarchy, weight, tenant_id) \
+         SELECT id, label, hierarchy, weight, $2 FROM category WHERE id = $1 AND tenant_id = $3",
+    )
+    .bind(id)
+    .bind(site)
+    .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+    .execute(&app.db)
+    .await
+    .expect("the site's own category");
+    assert_eq!(made.rows_affected(), 1, "{id}");
+}
+
 /// Callers take [`ensure_item_type`] first, before any site is seeded.
 async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
     let marker = format!("bg4dmark{}", &Uuid::now_v7().simple().to_string()[20..]);
@@ -445,8 +460,8 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
     let suffix = &Uuid::now_v7().simple().to_string()[20..];
     let category = format!("bg4d_b_{suffix}");
     let shared_category = format!("bg4d_shared_{suffix}");
-    // The shared vocabulary is every site's, so its own label carries no
-    // marker; B's vocabulary and every tag do.
+    // Every site has a vocabulary of the shared one's name, so its label carries
+    // no marker; B's vocabulary and every tag do.
     for (id, label) in [
         (&category, format!("{marker} {category}")),
         (&shared_category, format!("shared {shared_category}")),
@@ -493,9 +508,8 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
         tags.push(tag.id);
     }
 
-    // Move all of it onto B. The shared category stays on the default
-    // tenant: it stands for a vocabulary every site uses, B's tag in it is
-    // still B's alone.
+    // Move all of it onto B, whose tag is in B's own category of the shared
+    // name. A caller gives the other site its own (`share_name`).
     // `item_revision` rows are immutable to a normal session (a trigger
     // refuses every update), so the move runs with the triggers off, in one
     // transaction of its own.
@@ -539,18 +553,21 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
         .await
         .expect("second revision current");
     common::triggers::commit_with_triggers(tx, &["item", "item_revision"]).await;
-    sqlx::query("UPDATE category SET tenant_id = $1 WHERE id = $2")
-        .bind(tenant)
-        .bind(&category)
-        .execute(&app.db)
-        .await
-        .expect("move category onto B");
+    for id in [&category, &shared_category] {
+        give_category(app, id, tenant).await;
+    }
     sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = ANY($2) AND kind = 2")
         .bind(tenant)
         .bind(&tags)
         .execute(&app.db)
         .await
         .expect("move tags onto B");
+    sqlx::query("DELETE FROM category WHERE id = $1 AND tenant_id <> $2")
+        .bind(&category)
+        .bind(tenant)
+        .execute(&app.db)
+        .await
+        .expect("B alone has its category");
     // Nothing cached from the seed may answer for the database.
     app.state.items().invalidate(item);
     app.state.categories().invalidate_cache(&category);
@@ -736,6 +753,12 @@ fn read_rows(app: &TestApp, b: &SiteB) -> Vec<Row> {
             "item autocomplete",
             Method::GET,
             format!("/api/v1/items/autocomplete?type={ITEM_TYPE}&q={marker}"),
+            Expect::Absent,
+        ),
+        row(
+            "the pages a menu link may lead to",
+            Method::GET,
+            format!("/admin/structure/menus/main/pages?type=&q={marker}"),
             Expect::Absent,
         ),
         row(
@@ -1186,6 +1209,7 @@ fn a_request_on_site_a_never_reaches_site_b() {
         let (host_a, tenant_a) = seed_site(app, "bg4d-a", admin).await;
         let (host_b, tenant_b) = seed_site(app, "bg4d-b", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
+        give_category(app, &b.shared_category, tenant_a).await;
         // A's own things, whose forms the form rows post to B's paths.
         let own = seed_b(app, tenant_a, admin).await;
         let (_, cookies) = admin_on(app, &host_a).await;
@@ -1316,6 +1340,7 @@ fn a_service_write_scoped_to_site_a_never_touches_site_b() {
         let (_host_a, tenant_a) = seed_site(app, "bg4d-sa", admin).await;
         let (_host_b, tenant_b) = seed_site(app, "bg4d-sb", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
+        give_category(app, &b.shared_category, tenant_a).await;
         let user = admin_context();
         let on_a = Scope {
             tenant: tenant_a,
@@ -1945,6 +1970,7 @@ fn a_site_cannot_change_what_it_only_sees() {
         let (_host_a, tenant_a) = seed_site(app, "bg4d-oa", admin).await;
         let (_host_b, tenant_b) = seed_site(app, "bg4d-ob", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
+        give_category(app, &b.shared_category, tenant_a).await;
         let on_a = Scope {
             tenant: tenant_a,
             network_host: false,
@@ -2017,9 +2043,10 @@ fn a_site_cannot_change_what_it_only_sees() {
         if !matches!(stage_renamed, Ok(None)) {
             failures.push(format!("renaming a stage on A reported {stage_renamed:?}"));
         }
-        if !matches!(vocabulary_renamed, Ok(None)) {
+        // A's own of the name, and nobody else's (below).
+        if !matches!(vocabulary_renamed, Ok(Some(_))) {
             failures.push(format!(
-                "renaming a shared vocabulary on A reported {vocabulary_renamed:?}"
+                "renaming A's vocabulary of a shared name reported {vocabulary_renamed:?}"
             ));
         }
         match expanded {
@@ -2040,14 +2067,16 @@ fn a_site_cannot_change_what_it_only_sees() {
                 "a stage changed from A: {stage_parents} parent(s), label {stage_label}"
             ));
         }
-        let vocabulary: String = sqlx::query_scalar("SELECT label FROM category WHERE id = $1")
-            .bind(&b.shared_category)
-            .fetch_one(&app.db)
-            .await
-            .expect("the shared vocabulary");
-        if !vocabulary.starts_with("shared ") {
+        let renamed: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT tenant_id FROM category WHERE id = $1 AND label NOT LIKE 'shared %'",
+        )
+        .bind(&b.shared_category)
+        .fetch_all(&app.db)
+        .await
+        .expect("the vocabularies of the shared name");
+        if renamed != [tenant_a] {
             failures.push(format!(
-                "the shared vocabulary changed from A: {vocabulary}"
+                "renaming A's vocabulary of a shared name changed it on {renamed:?}"
             ));
         }
         // Outside a request the expansion is what it was.
@@ -2082,6 +2111,7 @@ fn a_refused_parent_leaves_the_hierarchy_as_it_was() {
         let (_host_a, tenant_a) = seed_site(app, "bg4d-pa", admin).await;
         let (_host_b, tenant_b) = seed_site(app, "bg4d-pb", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
+        give_category(app, &b.shared_category, tenant_a).await;
         let on_a = Scope {
             tenant: tenant_a,
             network_host: false,
@@ -2998,10 +3028,11 @@ fn menu_links_and_tiles_render_per_site() {
         let db = app.db.clone();
         defer_cleanup(move || async move {
             for tenant in [tenant_a, tenant_b] {
-                let _ = sqlx::query("DELETE FROM menu_link WHERE tenant_id = $1")
+                sqlx::query("DELETE FROM item WHERE kind = 7 AND tenant_id = $1")
                     .bind(tenant)
                     .execute(&db)
-                    .await;
+                    .await
+                    .expect("remove the links");
                 let _ = sqlx::query(common::tiles::REMOVE_OF_SITE)
                     .bind(tenant)
                     .execute(&db)
@@ -3167,13 +3198,14 @@ fn menu_links_and_tiles_render_per_site() {
         }
 
         // The admin reads: A never lists or loads B's.
-        let b_link: Uuid =
-            sqlx::query_scalar("SELECT id FROM menu_link WHERE tenant_id = $1 AND path = $2")
-                .bind(tenant_b)
-                .bind(&shared_path)
-                .fetch_one(&app.db)
-                .await
-                .expect("B's link");
+        let b_link: Uuid = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT id FROM {links} l WHERE tenant_id = $1 AND path = $2",
+        ))
+        .bind(tenant_b)
+        .bind(&shared_path)
+        .fetch_one(&app.db)
+        .await
+        .expect("B's link");
         let b_tile: Uuid = sqlx::query_scalar("SELECT id FROM tile_placement WHERE tenant_id = $1")
             .bind(tenant_b)
             .fetch_one(&app.db)
@@ -3367,7 +3399,7 @@ fn every_part_three_write_on_site_a_stores_site_a() {
             ),
             (
                 "menu_link",
-                "SELECT tenant_id FROM menu_link WHERE id = $1",
+                "SELECT tenant_id FROM item WHERE kind = 7 AND id = $1",
                 link.id,
             ),
             (
@@ -4045,7 +4077,7 @@ fn an_in_process_cache_warmed_on_one_site_never_serves_another() {
         .await
         .expect("B's item");
 
-        // A network category, so both sites see it, with a tag on B only.
+        // A category each site has of one name, with a tag on B only.
         let category = format!("bg4f_shared_{suffix}");
         app.state
             .categories()
@@ -4058,6 +4090,16 @@ fn an_in_process_cache_warmed_on_one_site_never_serves_another() {
             })
             .await
             .expect("network category");
+        for site in [tenant_a, tenant_b] {
+            sqlx::query(
+                "INSERT INTO category (id, label, hierarchy, tenant_id) VALUES ($1, $1, 1, $2)",
+            )
+            .bind(&category)
+            .bind(site)
+            .execute(&app.db)
+            .await
+            .expect("the site's own of the name");
+        }
         {
             let db = app.db.clone();
             let category = category.clone();
@@ -4344,11 +4386,11 @@ fn job_app() -> &'static TestApp {
                 // copy of this binary on the database: another copy's start
                 // would remove it before this app had read it.
                 let mut turn = pool.acquire().await.expect("a connection for the turn");
-                sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-                    .bind(JOB_TURN_KEY)
-                    .execute(&mut *turn)
-                    .await
-                    .expect("take the job fixture's turn");
+                // Asked for, not waited for in a statement: its holder's start
+                // waits for the migration lock, which another start may hold
+                // while it builds the audit log's index.
+                let key = common::key_of(&mut turn, JOB_TURN_KEY).await;
+                common::wait_for_key(&mut turn, key).await;
                 trovato_kernel::plugin::status::install_plugin(&pool, JOB_PLUGIN, "1.0.0")
                     .await
                     .expect("enable the fixture");
@@ -5033,9 +5075,15 @@ fn listing_gather(
 /// Remove the gather `query_id` when the test ends, wherever it was saved.
 fn delete_gather_later(app: &TestApp, query_id: &str) {
     let gather = app.state.gather().clone();
+    let pool = app.db.clone();
     let query_id = query_id.to_string();
     defer_cleanup(move || async move {
-        let _ = gather.delete_query(&query_id).await;
+        let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
+            .bind(&query_id)
+            .execute(&pool)
+            .await;
+        let _ = trovato_kernel::gather::store::unship(&pool, &query_id).await;
+        let _ = gather.reload_from_db().await;
     });
 }
 
@@ -5070,16 +5118,16 @@ fn a_sites_feeds_sitemap_and_links_name_its_own_address() {
         let (_, cookies_a) = admin_on(app, &host_a).await;
         let (_, cookies_b) = admin_on(app, &host_b).await;
 
-        // A shared gather with a feed, saved while the app runs: every site
+        // A catalogue gather with a feed, added while the app runs: every site
         // serves it, each listing its own items under its own address.
         let query_id = format!("bg4g_shared_{suffix}");
         let rss = format!("/rss/bg4g-shared-{suffix}.xml");
         let atom = trovato_kernel::routes::feed::atom_path(&rss).expect("an Atom path");
         app.state
             .gather()
-            .register_query(listing_gather(&query_id, None, &rss))
+            .ship_query(listing_gather(&query_id, None, &rss))
             .await
-            .expect("register the shared gather");
+            .expect("ship the gather");
         delete_gather_later(app, &query_id);
 
         let network = network_address(app);
@@ -5293,7 +5341,7 @@ fn a_gather_route_and_feed_added_on_a_site_serve_there_at_once_and_nowhere_else(
         .await
         .expect("register A's gather");
         let owner: Option<Uuid> =
-            sqlx::query_scalar("SELECT tenant_id FROM gather_query WHERE query_id = $1")
+            sqlx::query_scalar("SELECT tenant_id FROM site_gather_query WHERE query_id = $1")
                 .bind(&query_a)
                 .fetch_one(&app.db)
                 .await
@@ -5329,8 +5377,8 @@ fn a_gather_route_and_feed_added_on_a_site_serve_there_at_once_and_nowhere_else(
             }
         }
 
-        // B's own feed never appears on A, and A can neither overwrite nor
-        // delete B's gather.
+        // B's own feed never appears on A, and what A saves and deletes under
+        // the id of B's gather is A's own.
         let query_b = format!("bg4g_own_{suffix}_b");
         let rss_b = format!("/rss/bg4g-own-{suffix}-b.xml");
         delete_gather_later(app, &query_b);
@@ -5350,32 +5398,42 @@ fn a_gather_route_and_feed_added_on_a_site_serve_there_at_once_and_nowhere_else(
         if status != StatusCode::NOT_FOUND || body.contains(&mark_b) {
             failures.push(format!("B's feed on A: {status}, expected 404"));
         }
-        let overwrite = tenant_scope::scope(
+        let stolen = format!("/bg4g-stolen-{suffix}");
+        tenant_scope::scope(
             scope_of(tenant_a),
-            app.state.gather().register_query(listing_gather(
-                &query_b,
-                Some(&format!("/bg4g-stolen-{suffix}")),
-                &rss_b,
-            )),
+            app.state
+                .gather()
+                .register_query(listing_gather(&query_b, Some(&stolen), &rss_b)),
         )
-        .await;
-        if overwrite.is_ok() {
-            failures.push("A overwrote B's gather".to_string());
+        .await
+        .expect("A's own gather of the id B's has");
+        for (host, cookies, serves) in [
+            (&host_a, &cookies_a, StatusCode::OK),
+            (&host_b, &cookies_b, StatusCode::NOT_FOUND),
+        ] {
+            let (status, body) = send(app, host, cookies, Method::GET, &stolen, None).await;
+            if status != serves || body.contains(&mark_b) {
+                failures.push(format!("{stolen} on {host}: {status}, expected {serves}"));
+            }
         }
-        let deleted = tenant_scope::scope(
-            scope_of(tenant_a),
-            app.state.gather().delete_query(&query_b),
+        for existed in [true, false] {
+            let deleted = tenant_scope::scope(
+                scope_of(tenant_a),
+                app.state.gather().delete_query(&query_b),
+            )
+            .await;
+            if !matches!(deleted, Ok(d) if d == existed) {
+                failures.push(format!("A deleting its own gather answered {deleted:?}"));
+            }
+        }
+        let display: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT display FROM site_gather_query WHERE query_id = $1 AND tenant_id = $2",
         )
-        .await;
-        if !matches!(deleted, Ok(false)) {
-            failures.push(format!("A deleting B's gather answered {deleted:?}"));
-        }
-        let display: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT display FROM gather_query WHERE query_id = $1")
-                .bind(&query_b)
-                .fetch_optional(&app.db)
-                .await
-                .expect("B's gather row");
+        .bind(&query_b)
+        .bind(tenant_b)
+        .fetch_optional(&app.db)
+        .await
+        .expect("B's gather row");
         if display.is_none_or(|d| d.to_string().contains("bg4g-stolen")) {
             failures.push("B's gather was changed or removed from A".to_string());
         }
@@ -5628,14 +5686,15 @@ fn a_sites_own_feed_is_advertised_on_that_site_only() {
     });
 }
 
-/// A site's own gather that asks for a path a shared gather serves does not
-/// take it over on that site, whichever query id sorts first.
+/// A path the catalogue's gather and a site's own both ask for (the catalogue's
+/// arrived later, with a plugin: no save lets a site's own in) is the site's own
+/// there, whichever query id sorts first, and the catalogue's everywhere else.
 #[test]
-fn a_sites_gather_never_takes_over_a_shared_route() {
+fn a_shipped_gather_never_takes_over_a_sites_own_route() {
     run_test(async {
         let app = site_app();
         ensure_item_type(app).await;
-        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (admin, network_cookies) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_site(app, "bg4g-ta", admin).await;
         let suffix = short_suffix();
         let older = format!("bg4gtake{suffix}older");
@@ -5651,20 +5710,20 @@ fn a_sites_gather_never_takes_over_a_shared_route() {
         let (_, cookies_a) = admin_on(app, &host_a).await;
 
         let route = format!("/bg4g-take-{suffix}");
-        // Shared, newest first, and sorting after the site's.
-        let shared_id = format!("zz_bg4g_take_{suffix}");
+        // The catalogue's, newest first, and sorting before the site's.
+        let shared_id = format!("aa_bg4g_take_{suffix}");
         delete_gather_later(app, &shared_id);
         app.state
             .gather()
-            .register_query(listing_gather(
+            .ship_query(listing_gather(
                 &shared_id,
                 Some(&route),
                 &format!("/rss/bg4g-take-{suffix}-shared.xml"),
             ))
             .await
-            .expect("register the shared gather");
+            .expect("ship the gather");
         // The site's own, oldest first, at the same route.
-        let own_id = format!("aa_bg4g_take_{suffix}");
+        let own_id = format!("zz_bg4g_take_{suffix}");
         delete_gather_later(app, &own_id);
         let mut own = listing_gather(
             &own_id,
@@ -5679,9 +5738,19 @@ fn a_sites_gather_never_takes_over_a_shared_route() {
         let (status, body) = send(app, &host_a, &cookies_a, Method::GET, &route, None).await;
         let (at_newer, at_older) = (body.find(&newer), body.find(&older));
         assert!(
-            status == StatusCode::OK && matches!((at_newer, at_older), (Some(n), Some(o)) if n < o),
-            "{route} on A ({status}) is not the shared gather's newest first listing"
+            status == StatusCode::OK && matches!((at_newer, at_older), (Some(n), Some(o)) if o < n),
+            "{route} on A ({status}) is not A's own oldest first listing"
         );
+        let (status, _) = send(
+            app,
+            NETWORK_HOST,
+            &network_cookies,
+            Method::GET,
+            &route,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the catalogue's on the main site");
     });
 }
 
@@ -7641,6 +7710,15 @@ fn a_site_assigns_only_its_own_roles_and_keeps_the_networks() {
                 .fetch_one(&app.db)
                 .await
                 .expect("A's author role");
+        let types = async || -> std::collections::HashSet<String> {
+            sqlx::query_scalar("SELECT type FROM item_type UNION SELECT type FROM site_item_type")
+                .fetch_all(&app.db)
+                .await
+                .expect("the content types")
+                .into_iter()
+                .collect()
+        };
+        let types_before = types().await;
         let mut author_before = Role::get_permissions(&app.db, author_id)
             .await
             .expect("A's author grants");
@@ -7662,6 +7740,18 @@ fn a_site_assigns_only_its_own_roles_and_keeps_the_networks() {
         let mut author_after = Role::get_permissions(&app.db, author_id)
             .await
             .expect("A's author grants");
+        // Every author role gains and loses the grants of a type that another test, or
+        // the other copy of this target, makes or removes meanwhile: those are not
+        // this import's doing.
+        let types_after = types().await;
+        let of_a_type_that_stayed = |grant: &String| {
+            grant
+                .strip_prefix("create ")
+                .and_then(|rest| rest.strip_suffix(" content"))
+                .is_none_or(|t| types_before.contains(t) && types_after.contains(t))
+        };
+        author_before.retain(of_a_type_that_stayed);
+        author_after.retain(of_a_type_that_stayed);
         // The grants table has no order; the check is that the set is unchanged.
         author_before.sort();
         author_after.sort();
@@ -8753,60 +8843,68 @@ fn a_single_site_sees_only_the_networks_definitions() {
     });
 }
 
-/// A site role never edits a shared gather, and its save of a gather named
-/// like a shared one leaves the shared one as it was.
+/// A site role that edits a catalogue gather edits its own site's copy: the
+/// catalogue's row, and what another site serves, stay as they were, and there is
+/// nothing of the catalogue's a site can delete.
 #[test]
-fn a_site_role_never_edits_a_shared_gather() {
+fn a_site_role_edits_its_own_copy_of_a_shipped_gather() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_site(app, "bg4l-ga", admin).await;
+        let (_, tenant_b) = seed_site(app, "bg4l-gb", admin).await;
         let id = bg4l_name("gshared");
         delete_gather_later(app, &id);
         let shared = listing_gather(&id, None, &format!("/bg4l-{}/feed", short_suffix()));
-        app.state
-            .gather()
-            .register_query(shared.clone())
+        let gathers = app.state.gather();
+        gathers
+            .ship_query(shared.clone())
             .await
-            .expect("shared gather");
+            .expect("a shipped gather");
 
-        let mut mine = shared.clone();
-        mine.label = "Taken over by a site".to_string();
-        let saved =
-            tenant_scope::scope(scope_of(tenant_a), app.state.gather().register_query(mine)).await;
-        assert!(saved.is_err(), "a site overwrote a shared gather");
-        let deleted = tenant_scope::scope(scope_of(tenant_a), app.state.gather().delete_query(&id))
+        let deleted = tenant_scope::scope(scope_of(tenant_a), gathers.delete_query(&id))
             .await
             .expect("delete runs");
-        assert!(!deleted, "a site deleted a shared gather");
+        assert!(!deleted, "a site deleted a shipped gather");
+        let mut mine = shared.clone();
+        mine.label = "Changed by a site".to_string();
+        tenant_scope::scope(scope_of(tenant_a), gathers.register_query(mine.clone()))
+            .await
+            .expect("the site's own copy");
+        for (tenant, label) in [(tenant_a, &mine.label), (tenant_b, &shared.label)] {
+            let served =
+                tenant_scope::scope(scope_of(tenant), async { gathers.get_query(&id) }).await;
+            assert_eq!(served.map(|q| q.label.clone()).as_ref(), Some(label));
+        }
         let stored: String =
             sqlx::query_scalar("SELECT label FROM gather_query WHERE query_id = $1")
                 .bind(&id)
                 .fetch_one(&app.db)
                 .await
-                .expect("the shared gather's row");
+                .expect("the shipped gather's row");
         assert_eq!(stored, shared.label);
 
         let owner = account(app, "gowner").await;
         member_of(app, tenant_a, &owner, &[site_roles::OWNER]).await;
         let cookies = login_as(app, &host_a, &owner.name).await;
-        assert_eq!(
-            raw_get(app, &host_a, &cookies, "/admin/gather").await.0,
-            StatusCode::OK
-        );
-        assert_eq!(
-            raw_get(app, &host_a, &cookies, &format!("/admin/gather/{id}/edit"))
-                .await
-                .0,
-            StatusCode::NOT_FOUND
-        );
+        for path in [
+            "/admin/gather".to_string(),
+            format!("/admin/gather/{id}/edit"),
+        ] {
+            assert_eq!(
+                raw_get(app, &host_a, &cookies, &path).await.0,
+                StatusCode::OK,
+                "{path}"
+            );
+        }
     });
 }
 
 /// A format named like a network permission never makes that permission a site
-/// role's to hold, and a site's search field configuration is never offered.
+/// role's to hold, and a site's owner is offered the search weights of the types
+/// the site has and of no other.
 #[test]
 fn a_site_format_named_like_a_network_permission_grants_nothing() {
     run_test(async {
@@ -8870,23 +8968,29 @@ fn a_site_format_named_like_a_network_permission_grants_nothing() {
             .expect("remove the hand stored format");
         text_format::changed(&app.db).await;
 
-        // Search field configuration is keyed by type name alone: not a site's.
+        // The search weights of a type the site has are its owner's to change
+        // there (BG57 part S11); of one only the main site has they are not.
         let name = bg4l_name("srch");
         own_type(app, tenant_a, &name, "f").await;
+        let others = bg4l_name("srchmain");
+        let main = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+        own_type(app, main, &others, "f").await;
+        let (db, theirs) = (app.db.clone(), others.clone());
+        defer_cleanup(move || async move {
+            common::remove_type(&db, &theirs)
+                .await
+                .expect("remove the main site's type");
+        });
         let owner = account(app, "srchowner").await;
         member_of(app, tenant_a, &owner, &[site_roles::OWNER]).await;
         let cookies = login_as(app, &host_a, &owner.name).await;
-        assert_eq!(
-            raw_get(
-                app,
-                &host_a,
-                &cookies,
-                &format!("/admin/structure/types/{name}/search/f/delete")
-            )
-            .await
-            .0,
-            StatusCode::NOT_FOUND
-        );
+        for (name, expected) in [(&name, StatusCode::OK), (&others, StatusCode::NOT_FOUND)] {
+            for page in ["search", "search/f/delete"] {
+                let path = format!("/admin/structure/types/{name}/{page}");
+                let (status, _) = raw_get(app, &host_a, &cookies, &path).await;
+                assert_eq!(status, expected, "{path}");
+            }
+        }
     });
 }
 
@@ -8937,7 +9041,7 @@ fn a_reindex_of_a_site_type_leaves_another_sites_same_name_items_alone() {
         tenant_scope::scope(scope_of(tenant_a), async {
             app.state
                 .search()
-                .reindex_bundle(&name)
+                .reindex_own_type(&name)
                 .await
                 .expect("reindex on A");
         })
@@ -9237,11 +9341,9 @@ fn plugins_app() -> &'static TestApp {
                 // rows a test holding PLUGIN_TURN_KEY in another process
                 // (the flake gate's other lane) is using: wait for its turn.
                 let mut turn = pool.acquire().await.expect("a connection for the turn");
-                sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-                    .bind(PLUGIN_TURN_KEY)
-                    .execute(&mut *turn)
-                    .await
-                    .expect("take the plugin turn");
+                // Asked for, as the job fixture's turn is.
+                let key = common::key_of(&mut turn, PLUGIN_TURN_KEY).await;
+                common::wait_for_key(&mut turn, key).await;
                 for plugin in [ROUTES_PLUGIN, FORMS_PLUGIN] {
                     trovato_kernel::plugin::status::install_plugin(&pool, plugin, "1.0.0")
                         .await
@@ -10849,6 +10951,8 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/gather/{none}/clone"),
     ("GET", "/admin/gather/{none}/delete"),
     ("GET", "/admin/gather/{none}/edit"),
+    ("GET", "/admin/gather/{none}/restore"),
+    ("POST", "/admin/gather/{none}/restore"),
     ("POST", "/admin/gather/{none}/save"),
     ("GET", "/admin/mail"),
     ("GET", "/admin/content/media"),
@@ -10923,6 +11027,10 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/structure/menus/main/add"),
     ("GET", "/admin/structure/menus/main/delete"),
     ("GET", "/admin/structure/menus/main/edit"),
+    (
+        "GET",
+        "/admin/structure/menus/account/override?path=%2Fuser",
+    ),
     ("GET", "/admin/structure/menus/main/{none}/delete"),
     ("GET", "/admin/structure/menus/main/{none}/edit"),
     ("GET", "/admin/structure/overview"),
@@ -10949,6 +11057,8 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/structure/types/{type}/search"),
     ("POST", "/admin/structure/types/{type}/search/add"),
     ("POST", "/admin/structure/types/{type}/search/reindex"),
+    ("GET", "/admin/structure/types/{type}/search/restore"),
+    ("POST", "/admin/structure/types/{type}/search/restore"),
     ("GET", "/admin/structure/types/{type}/search/body/delete"),
     ("GET", "/admin/system/ai"),
     ("GET", "/admin/system/ai-assistant"),
@@ -11089,6 +11199,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/user/verify/bg4j-missing-token"),
     ("POST", "/user/webauthn/login/finish"),
     ("POST", "/user/webauthn/login/start"),
+    ("POST", "/user/webauthn/proof/start"),
     ("POST", "/user/webauthn/register/finish"),
     ("POST", "/user/webauthn/register/start"),
     ("GET", "/user/{none}"),
@@ -11181,6 +11292,10 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/structure/menus/add"),
     ("POST", "/admin/structure/menus/main/delete"),
     ("POST", "/admin/structure/menus/main/edit"),
+    (
+        "POST",
+        "/admin/structure/menus/account/override?path=%2Fuser",
+    ),
     ("POST", "/admin/structure/menus/main/add"),
     ("POST", "/admin/structure/menus/main/{none}/delete"),
     ("POST", "/admin/structure/menus/main/{none}/edit"),
@@ -11557,18 +11672,31 @@ fn scale_app(host: bool) -> &'static TestApp {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
             handle.block_on(async move {
-                TestApp::with_config(|config| {
-                    // The timing layer keeps each statement's text.
-                    config.runtime.profile_fingerprints = true;
-                    // No other test's generation bump reaches these apps.
-                    config.redis_url = scale_redis_url();
-                    if host {
-                        config.runtime.tenant_resolution = TenantResolution::Host;
-                        config.runtime.network_host = Some(SCALE_NETWORK_HOST.to_string());
-                        config.runtime.base_domain = Some(SCALE_BASE_DOMAIN.to_string());
+                // A start reads which plugins are enabled, then what is known of
+                // those it could not load. A test beside this one (another copy of
+                // this program in the flake gate) that removes its fixture's row
+                // between the two leaves an enabled plugin nothing is known of,
+                // and this app would hide every field from visitors for good: its
+                // item pages would not look for what refers to the item, and the
+                // other app's would. Such a start is made again.
+                for _ in 0..20 {
+                    let app = TestApp::with_config(|config| {
+                        // The timing layer keeps each statement's text.
+                        config.runtime.profile_fingerprints = true;
+                        // No other test's generation bump reaches these apps.
+                        config.redis_url = scale_redis_url();
+                        if host {
+                            config.runtime.tenant_resolution = TenantResolution::Host;
+                            config.runtime.network_host = Some(SCALE_NETWORK_HOST.to_string());
+                            config.runtime.base_domain = Some(SCALE_BASE_DOMAIN.to_string());
+                        }
+                    })
+                    .await;
+                    if !app.state.items().field_guard_missing() {
+                        return app;
                     }
-                })
-                .await
+                }
+                panic!("an enabled plugin that may guard fields is missing at every start");
             })
         })
         .join()
@@ -12633,10 +12761,10 @@ const SITE_TABLE_CHECKSUMS: &[&str] = &[
     "SELECT 'category_tag', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM category_tag_rows t WHERE tenant_id = $1",
     "SELECT 'url_alias', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM url_alias t WHERE tenant_id = $1",
     "SELECT 'menu', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.name), '')) FROM menu t WHERE tenant_id = $1",
-    "SELECT 'menu_link', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM menu_link t WHERE tenant_id = $1",
+    "SELECT 'menu_link', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM item t WHERE kind = 7 AND tenant_id = $1",
     "SELECT 'tile_placement', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM tile_placement t WHERE tenant_id = $1",
     "SELECT 'file_managed', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM file_managed t WHERE tenant_id = $1",
-    "SELECT 'gather_query', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.query_id), '')) FROM gather_query t WHERE tenant_id = $1",
+    "SELECT 'site_gather_query', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.query_id), '')) FROM site_gather_query t WHERE tenant_id = $1",
     "SELECT 'site_item_type', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.type), '')) FROM site_item_type t WHERE tenant_id = $1",
     "SELECT 'site_text_format', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.format), '')) FROM site_text_format t WHERE tenant_id = $1",
     "SELECT 'site_config', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.key), '')) FROM site_config t WHERE tenant_id = $1",
@@ -12742,8 +12870,8 @@ fn site_config(app: &TestApp) -> Vec<ConfigRow> {
                 "definition": definition.definition, "display": definition.display,
                 "plugin": "core"}),
             key: gather.clone(),
-            stored: "SELECT tenant_id FROM gather_query WHERE query_id = $1",
-            remove: &["DELETE FROM gather_query WHERE query_id = $1"],
+            stored: "SELECT tenant_id FROM site_gather_query WHERE query_id = $1",
+            remove: &["DELETE FROM site_gather_query WHERE query_id = $1"],
         },
         ConfigRow {
             file: format!("url_alias.{alias}.yml"),
@@ -12782,8 +12910,8 @@ fn site_config(app: &TestApp) -> Vec<ConfigRow> {
                 "title": "BG43a link", "weight": 0, "hidden": false, "plugin": "core",
                 "stage_id": LIVE_STAGE_ID, "created": at, "changed": at}),
             key: link.to_string(),
-            stored: "SELECT tenant_id FROM menu_link WHERE id::text = $1",
-            remove: &["DELETE FROM menu_link WHERE id::text = $1"],
+            stored: "SELECT tenant_id FROM item WHERE kind = 7 AND id::text = $1",
+            remove: &["DELETE FROM item WHERE kind = 7 AND id::text = $1"],
         },
         ConfigRow {
             file: format!("variable.{variable}.yml"),
@@ -12913,13 +13041,13 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
         delete_gather_later(app, &inherited);
         app.state
             .gather()
-            .register_query(listing_gather(
+            .ship_query(listing_gather(
                 &inherited,
                 None,
                 &format!("/bg43a-{}/feed", short_suffix()),
             ))
             .await
-            .expect("a network gather");
+            .expect("a shipped gather");
 
         let out = tempfile::tempdir().expect("export dir");
         let scope = tenant_scope::of_site(&app.db, &machine_name_of(app, tenant_a).await)
@@ -12955,8 +13083,11 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
             "SELECT 'menu.' || name || '.yml' FROM menu WHERE tenant_id = $1 \
              UNION ALL SELECT 'tile.' || id || '.yml' FROM tile_placement \
              WHERE tenant_id = $1 AND id = md5(tenant_id::text || ':' || machine_name)::uuid \
-             UNION ALL SELECT 'item_type.' || template_id || '.yml' FROM template_origin \
-             WHERE tenant_id = $1 AND kind = 'item_type'",
+             UNION ALL SELECT kind || '.' || template_id || '.yml' FROM template_origin \
+             WHERE tenant_id = $1 AND (kind = 'item_type' \
+                   OR (kind = 'category' AND template_id <> 'stages')) \
+             UNION ALL SELECT 'gather_query.' || template_id || '.yml' FROM template_origin \
+             WHERE tenant_id = $1 AND kind = 'gather'",
         )
         .bind(tenant_a)
         .fetch_all(&app.db)
@@ -13099,34 +13230,32 @@ fn a_site_import_refuses_an_id_another_site_or_the_network_holds() {
         );
         app.state
             .gather()
-            .register_query(shared.clone())
+            .ship_query(shared.clone())
             .await
-            .expect("a network gather");
+            .expect("a shipped gather");
         const HELD: &str = "is stored on another site or the network";
         let mut taken: Vec<(String, serde_json::Value, &str)> = rows_b
             .iter()
             .filter(|r| !r.file.starts_with("item_type.") && !r.file.starts_with("text_format."))
             .filter(|r| !r.file.starts_with("variable."))
             // Keyed by a UUID another site holds: remapped, not refused.
-            .filter(|r| !["item.", "url_alias.", "menu_link."].iter().any(|p| r.file.starts_with(p)))
+            // A category is each site's own of any name (S8).
+            // So is a gather (S7), and a tile's machine name with them.
+            .filter(|r| {
+                !["item.", "url_alias.", "menu_link.", "category.", "gather_query.", "tile."]
+                    .iter()
+                    .any(|p| r.file.starts_with(p))
+            })
             .map(|r| {
                 // A tag's id is remapped, and its category is B's, so A has none.
                 let refusal = match r.file.split('.').next() {
-                    Some("tile") => "tile machine name",
                     Some("tag") => "not found in import set or database",
                     _ => HELD,
                 };
                 (r.file.clone(), r.content.clone(), refusal)
             })
             .collect();
-        taken.push((
-            format!("gather_query.{network_gather}.yml"),
-            json!({"query_id": network_gather, "label": "taken", "description": null,
-                "definition": shared.definition, "display": shared.display, "plugin": "core"}),
-            HELD,
-        ));
-        // New ids, naming a row of B's: a menu link under B's link, and a
-        // tile taking B's tile's machine name.
+        // A new id, naming a row of B's: a menu link under B's link.
         let row_of = |prefix: &str| {
             rows_b
                 .iter()
@@ -13135,7 +13264,7 @@ fn a_site_import_refuses_an_id_another_site_or_the_network_holds() {
                 .content
                 .clone()
         };
-        let (child, tile) = (Uuid::now_v7(), Uuid::now_v7());
+        let child = Uuid::now_v7();
         let mut link = row_of("menu_link.");
         link["parent_id"] = link["id"].clone();
         link["id"] = json!(child);
@@ -13145,9 +13274,24 @@ fn a_site_import_refuses_an_id_another_site_or_the_network_holds() {
             link,
             "its parent menu link",
         ));
+        // Another site's tile machine name and gather id, and a shipped gather's id:
+        // each is A's own, and changes nothing anywhere else.
+        let tile = Uuid::now_v7();
         let mut named = row_of("tile.");
         named["id"] = json!(tile);
-        taken.push((format!("tile.{tile}.yml"), named, "tile machine name"));
+        let mut b_gather = row_of("gather_query.");
+        b_gather["label"] = json!("taken");
+        let b_gather_id = b_gather["query_id"].as_str().expect("an id").to_string();
+        let own = [
+            (format!("tile.{tile}.yml"), named),
+            (format!("gather_query.{b_gather_id}.yml"), b_gather),
+            (
+                format!("gather_query.{network_gather}.yml"),
+                json!({"query_id": network_gather, "label": "taken", "description": null,
+                    "definition": shared.definition, "display": {"items_per_page": 3},
+                    "plugin": "core"}),
+            ),
+        ];
         // An item type's file is none of these: every site has its own of any name
         // (S5, `site_item_types_own_test`).
 
@@ -13167,6 +13311,13 @@ fn a_site_import_refuses_an_id_another_site_or_the_network_holds() {
         }
         if site_checksums(app, tenant_a).await != a_before {
             failures.push("site A changed".to_string());
+        }
+        for (file, content) in own {
+            let dir = tempfile::tempdir().expect("config dir");
+            std::fs::write(dir.path().join(&file), content.to_string()).expect("config file");
+            if let Err(e) = import_into(app, tenant_a, dir.path(), false).await {
+                failures.push(format!("{file}: refused: {e:#}"));
+            }
         }
         if site_checksums(app, tenant_b).await != b_before {
             failures.push("site B changed".to_string());
@@ -13206,8 +13357,9 @@ fn a_site_machine_name_that_names_no_site_is_refused() {
 
 /// Under a site's scope the config storage never updates a row another site
 /// or the network holds, even when no import checked first (two imports at
-/// once): a tile and a gather of B's, a network gather, and a plugin row
-/// whose file is named for a new id but whose body names B's row.
+/// once): a tile of B's, and a plugin row whose file is named for a new id but
+/// whose body names B's row, are refused; a gather of B's id and one of a
+/// shipped gather's are written as A's own.
 #[test]
 fn a_site_write_never_updates_a_row_held_elsewhere() {
     run_test(async {
@@ -13244,9 +13396,9 @@ fn a_site_write_never_updates_a_row_held_elsewhere() {
         );
         app.state
             .gather()
-            .register_query(shared.clone())
+            .ship_query(shared.clone())
             .await
-            .expect("a network gather");
+            .expect("a shipped gather");
         let content = |prefix: &str| {
             rows_b
                 .iter()
@@ -13259,8 +13411,10 @@ fn a_site_write_never_updates_a_row_held_elsewhere() {
         b_gather["label"] = json!("taken");
         let mut b_tile = content("tile.");
         b_tile["label"] = json!("taken");
-        let entities = [
-            ConfigEntity::Tile(serde_json::from_value(b_tile).expect("tile")),
+        let entities = [ConfigEntity::Tile(
+            serde_json::from_value(b_tile).expect("tile"),
+        )];
+        let gathers = [
             ConfigEntity::GatherQuery(serde_json::from_value(b_gather).expect("gather")),
             ConfigEntity::GatherQuery(Box::new(trovato_kernel::gather::GatherQuery {
                 label: "taken".to_string(),
@@ -13323,6 +13477,21 @@ fn a_site_write_never_updates_a_row_held_elsewhere() {
         if site_checksums(app, tenant_a).await != a_before {
             failures.push("site A changed".to_string());
         }
+        for entity in &gathers {
+            tenant_scope::scope(scope_of(tenant_a), storage.save(entity))
+                .await
+                .expect("A's own gather");
+        }
+        let own: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM site_gather_query WHERE tenant_id = $1 AND label = 'taken'",
+        )
+        .bind(tenant_a)
+        .fetch_one(&app.db)
+        .await
+        .expect("A's gathers");
+        if own != 2 {
+            failures.push(format!("{own} of A's own gathers were written, expected 2"));
+        }
         if site_checksums(app, tenant_b).await != b_before {
             failures.push("site B changed".to_string());
         }
@@ -13375,13 +13544,16 @@ fn a_sites_files_of_one_name_reimport_unchanged() {
         .await
         .expect("re-import into A");
         // The two files, and the record, the links and the tile of the main
-        // menu the site was made with, and its copy of every template.
-        let made_with: i64 = sqlx::query_scalar(
+        // menu the site was made with, its copy of every template, and its
+        // categories but the stages', which are the main site's.
+        let made_with: i64 = sqlx::query_scalar(common::menu_links::sql(
             "SELECT (SELECT count(*) FROM menu WHERE tenant_id = $1) \
-                  + (SELECT count(*) FROM menu_link WHERE tenant_id = $1) \
+                  + (SELECT count(*) FROM {links} l WHERE tenant_id = $1) \
                   + (SELECT count(*) FROM tile_placement WHERE tenant_id = $1) \
-                  + (SELECT count(*) FROM site_item_type WHERE tenant_id = $1)",
-        )
+                  + (SELECT count(*) FROM site_item_type WHERE tenant_id = $1) \
+                  + (SELECT count(*) FROM site_gather_query WHERE tenant_id = $1) \
+                  + (SELECT count(*) FROM category WHERE tenant_id = $1 AND id <> 'stages')",
+        ))
         .bind(tenant_a)
         .fetch_one(&app.db)
         .await
@@ -13506,49 +13678,71 @@ fn a_write_on_one_site_leaves_another_sites_cached_item_in_place() {
                 .await
                 .expect("move the item onto its site");
         }
-        // Both sites' items cached, as their own sites' requests do.
+        // A site made for an account that was free clears every site's items (its
+        // own came with it), and tests that hold no turn make such sites. That
+        // says nothing about this write: then it is made again. A write that
+        // cleared the whole kind itself would do it each time, and end at the bound.
         let items = app.state.items();
-        items.clear_local();
-        common::settle_cache_generations().await;
-        for (item, tenant) in [(item_a, site_a), (item_b, site_b)] {
-            tenant_scope::scope(scope_of(tenant), async {
-                assert!(items.load(item).await.unwrap().is_some());
-            })
-            .await;
-        }
-
-        // Both rows change under the cache.
-        for item in [item_a, item_b] {
-            sqlx::query("UPDATE item SET title = 'bg62 changed' WHERE id = $1")
-                .bind(item)
-                .execute(&app.db)
-                .await
-                .unwrap();
-        }
-
-        // A write on site A: its bump drops site A's entries on this server's
-        // poller and every other server's, and no one else's.
-        // Only the bump, as another server's write sends it: the entry on this
-        // server goes only if the poller applies the site's clear, and site B's
-        // only if it does not clear the whole kind.
-        trovato_kernel::cache::generation::bump_tenant(
-            trovato_kernel::cache::generation::CacheKind::Items,
-            site_a,
-        );
-        common::settle_cache_generations().await;
-
+        let whole_kind = || {
+            trovato_kernel::cache::generation::current(
+                app.state.redis(),
+                trovato_kernel::cache::generation::CacheKind::Items,
+            )
+        };
         let title = |item, tenant| async move {
             tenant_scope::scope(scope_of(tenant), async {
                 items.load(item).await.unwrap().unwrap().title
             })
             .await
         };
-        assert_eq!(title(item_a, site_a).await, "bg62 changed", "A is fresh");
-        assert_eq!(
-            title(item_b, site_b).await,
-            "bg62 site b item",
-            "B is still served from its cache"
-        );
+        let retitle = |item, title: &'static str| async move {
+            sqlx::query("UPDATE item SET title = $2 WHERE id = $1")
+                .bind(item)
+                .bind(title)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        };
+        for round in 1.. {
+            retitle(item_a, "bg62 site a item").await;
+            retitle(item_b, "bg62 site b item").await;
+            // Both sites' items cached, as their own sites' requests do.
+            let cleared = whole_kind().await;
+            items.clear_local();
+            common::settle_cache_generations().await;
+            assert_eq!(title(item_a, site_a).await, "bg62 site a item");
+            assert_eq!(title(item_b, site_b).await, "bg62 site b item");
+
+            // Both rows change under the cache.
+            retitle(item_a, "bg62 changed").await;
+            retitle(item_b, "bg62 changed").await;
+
+            // A write on site A: its bump drops site A's entries on this server's
+            // poller and every other server's, and no one else's.
+            // Only the bump, as another server's write sends it: the entry on this
+            // server goes only if the poller applies the site's clear, and site B's
+            // only if it does not clear the whole kind.
+            trovato_kernel::cache::generation::bump_tenant(
+                trovato_kernel::cache::generation::CacheKind::Items,
+                site_a,
+            );
+            common::settle_cache_generations().await;
+
+            let after = (title(item_a, site_a).await, title(item_b, site_b).await);
+            if whole_kind().await != cleared {
+                assert!(
+                    round < 40,
+                    "every write on site A clears every site's items"
+                );
+                continue;
+            }
+            assert_eq!(after.0, "bg62 changed", "A is fresh");
+            assert_eq!(
+                after.1, "bg62 site b item",
+                "B is still served from its cache"
+            );
+            break;
+        }
     });
 }
 
@@ -14855,7 +15049,7 @@ async fn starter_ids(app: &TestApp, tenant: Uuid) -> Vec<(&'static str, Vec<Uuid
         ),
         (
             "menu_link",
-            "SELECT id FROM menu_link WHERE tenant_id = $1 AND title LIKE 'BG43b %'",
+            "SELECT id FROM item WHERE kind = 7 AND tenant_id = $1 AND title LIKE 'BG43b %'",
         ),
         (
             "file_managed",
@@ -14922,9 +15116,9 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
         .await;
         check(format!("alias source {source}"), holder);
     }
-    let paths: Vec<(String, Option<Uuid>)> = sqlx::query_as(
-        "SELECT path, parent_id FROM menu_link WHERE tenant_id = $1 AND title LIKE 'BG43b %'",
-    )
+    let paths: Vec<(String, Option<Uuid>)> = sqlx::query_as(common::menu_links::sql(
+        "SELECT path, parent_id FROM {links} l WHERE tenant_id = $1 AND title LIKE 'BG43b %'",
+    ))
     .bind(tenant)
     .fetch_all(&app.db)
     .await
@@ -14943,7 +15137,7 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
         check(format!("menu link path {path}"), holder);
         if let Some(parent) = parent {
             let holder = held_by(
-                "SELECT tenant_id FROM menu_link WHERE id::text = $1",
+                "SELECT tenant_id FROM item WHERE kind = 7 AND id::text = $1",
                 parent.to_string(),
             )
             .await;
@@ -15142,8 +15336,8 @@ fn editing_or_deleting_one_copy_leaves_the_other_untouched() {
         for sql in [
             "UPDATE item SET title = 'edited on A' WHERE id = $1",
             "DELETE FROM url_alias WHERE tenant_id = $2 AND source = '/item/' || $1::text",
-            "DELETE FROM menu_link WHERE tenant_id = $2 AND parent_id IS NOT NULL",
-            "DELETE FROM menu_link WHERE tenant_id = $2",
+            "DELETE FROM item WHERE kind = 7 AND tenant_id = $2 AND fields ? 'parent'",
+            "DELETE FROM item WHERE kind = 7 AND tenant_id = $2",
             "UPDATE item SET current_revision_id = NULL WHERE id = $1",
             "DELETE FROM item_revision WHERE item_id = $1",
             "DELETE FROM item WHERE id = $1",
@@ -15237,16 +15431,18 @@ fn an_export_of_a_copy_reimports_unchanged_and_loads_into_a_third_site() {
         // B's export holds exactly B's items: the starter set's two and,
         // where the media types are installed, the one media item that owns
         // B's copy of the starter file (BG15 part 2a), each remapped into C.
-        // Its tiles are items too, in files of their own, and a tag is one
-        // since BG11 part 13, exported and remapped as a `tag`.
-        let b_items: std::collections::BTreeSet<Uuid> =
-            sqlx::query_scalar("SELECT id FROM item WHERE tenant_id = $1 AND kind NOT IN (2, 6)")
-                .bind(tenant_b)
-                .fetch_all(&app.db)
-                .await
-                .expect("B's items")
-                .into_iter()
-                .collect();
+        // Its tiles and menu links are items too, in files of their own, and a tag is one
+        // since BG11 part 13, exported and remapped as a `tag`. Its owner's profile goes with the
+        // account, which no export holds.
+        let b_items: std::collections::BTreeSet<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM item WHERE tenant_id = $1 AND kind NOT IN (2, 4, 6, 7)",
+        )
+        .bind(tenant_b)
+        .fetch_all(&app.db)
+        .await
+        .expect("B's items")
+        .into_iter()
+        .collect();
         let b_owners: i64 = sqlx::query_scalar(
             "SELECT COUNT(DISTINCT f.media_id) FROM file_managed f \
              JOIN item i ON i.id = f.media_id WHERE i.tenant_id = $1",
@@ -15312,8 +15508,8 @@ fn an_import_with_no_site_keeps_every_id() {
             drop_items_of_type(&db, &format!("bg43b_type_{suffix}")).await;
             for sql in [
                 "DELETE FROM url_alias WHERE alias LIKE '/bg43b-%' || $1",
-                "DELETE FROM menu_link WHERE title LIKE 'BG43b %' || $1 AND parent_id IS NOT NULL",
-                "DELETE FROM menu_link WHERE title LIKE 'BG43b %' || $1",
+                "DELETE FROM item WHERE kind = 7 AND title LIKE 'BG43b %' || $1 AND fields ? 'parent'",
+                "DELETE FROM item WHERE kind = 7 AND title LIKE 'BG43b %' || $1",
                 "DELETE FROM item WHERE id IN (SELECT media_id FROM file_managed WHERE filename = 'bg43b-' || $1 || '.txt')",
                 "DELETE FROM file_managed WHERE filename = 'bg43b-' || $1 || '.txt'",
                 "DELETE FROM item_type WHERE type = 'bg43b_type_' || $1",
@@ -15360,8 +15556,8 @@ fn a_rerun_into_a_copy_still_finds_its_rows_after_the_other_site_drops_the_origi
         let before = starter_ids(app, tenant_b).await;
         for sql in [
             "DELETE FROM url_alias WHERE tenant_id = $1",
-            "DELETE FROM menu_link WHERE tenant_id = $1 AND parent_id IS NOT NULL",
-            "DELETE FROM menu_link WHERE tenant_id = $1",
+            "DELETE FROM item WHERE kind = 7 AND tenant_id = $1 AND fields ? 'parent'",
+            "DELETE FROM item WHERE kind = 7 AND tenant_id = $1",
             "UPDATE item SET current_revision_id = NULL WHERE tenant_id = $1",
             "DELETE FROM item_revision WHERE tenant_id = $1",
             "DELETE FROM item WHERE tenant_id = $1",

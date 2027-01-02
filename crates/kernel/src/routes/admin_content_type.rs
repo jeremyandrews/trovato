@@ -13,11 +13,16 @@ use axum::{Form, Json, Router};
 use tower_sessions::Session;
 use uuid::Uuid;
 
+use crate::content::comment_fields::COMMENT_TYPE_SETTING;
+use crate::content::comment_kind::COMMENT_TYPE;
+use crate::content::kind::{COMMENT_KIND, PROFILE_TYPE};
+use crate::content::media::is_system_field;
+use crate::content::profile_kind::Visibility;
 use crate::content::submission::PostedForm;
 use crate::content::translation::{self, Part};
-use crate::content::{AddFieldError, CreateContentTypeError, media_field, rich_text};
+use crate::content::{AddFieldError, CreateContentTypeError, media_field, profile_kind, rich_text};
 use crate::form::{FormElement, ValidationError};
-use crate::search::SearchSwitches;
+use crate::search::{SearchSwitches, weights};
 use crate::services::image_style;
 use crate::services::type_admin;
 use crate::state::AppState;
@@ -29,20 +34,6 @@ use super::helpers::{
     MACHINE_NAME_ERROR, html_escape, is_valid_machine_name, render_admin_template, render_error,
     render_not_found, render_server_error, require_permission,
 };
-
-/// Require `administer site`, and refuse every site's host as a missing page:
-/// what is keyed by a type's machine name alone (the search field
-/// configuration and the reindex of a type's items) is the network's, and a
-/// site's own type of the same name would share it.
-async fn require_network_type_admin(
-    state: &AppState,
-    session: &Session,
-) -> Result<crate::models::User, axum::response::Response> {
-    if crate::tenant_scope::site_host_tenant().is_some() {
-        return Err(render_not_found());
-    }
-    require_permission(state, session, "administer site").await
-}
 
 /// Require the permission that administers item types here
 /// ([`type_admin::permission_here`]). A type named in the path that this host
@@ -68,6 +59,9 @@ pub(super) async fn require_type_admin(
 
 /// The form id of the content type add and edit form.
 const CONTENT_TYPE_FORM_ID: &str = "content_type_form";
+
+/// Posted by the add form of a comment type: the kind of the type to make.
+const KIND_FIELD: &str = "kind";
 
 /// The form id of the field edit form.
 const FIELD_EDIT_FORM_ID: &str = "field_edit_form";
@@ -177,6 +171,7 @@ struct ContentTypeFormData {
     sitemap: Option<String>,
     sitemap_exclude_field: Option<String>,
     preview_mode: Option<String>,
+    comment_type: Option<String>,
     comment_mode: Option<String>,
     comment_threading: Option<String>,
     comment_order: Option<String>,
@@ -226,6 +221,7 @@ impl ContentTypeFormData {
             sitemap: get("sitemap"),
             sitemap_exclude_field: get("sitemap_exclude_field"),
             preview_mode: get("preview_mode"),
+            comment_type: get(COMMENT_TYPE_SETTING),
             comment_mode: get("comment_mode"),
             comment_threading: get("comment_threading"),
             comment_order: get("comment_order"),
@@ -295,6 +291,13 @@ impl ContentTypeFormData {
         for (key, value) in self.comment_settings().to_settings() {
             settings.insert(key.to_string(), value);
         }
+        // A form that did not ask leaves what is stored.
+        if self.comment_type.is_some() {
+            settings.insert(
+                COMMENT_TYPE_SETTING.to_string(),
+                serde_json::Value::from(self.comment_type()),
+            );
+        }
         if let Some(menus) = &self.menus {
             settings.insert(
                 crate::services::menu_edit::TYPE_SETTING.to_string(),
@@ -302,6 +305,15 @@ impl ContentTypeFormData {
             );
         }
         serde_json::Value::Object(settings)
+    }
+
+    /// The comment type its items' comments are of, the kernel's own for none.
+    fn comment_type(&self) -> &str {
+        self.comment_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(COMMENT_TYPE)
     }
 
     /// The field that leaves a page out of the sitemap, empty for none.
@@ -365,6 +377,7 @@ impl ContentTypeFormData {
         for (key, value) in self.comment_settings().to_settings() {
             values[key] = value;
         }
+        values[COMMENT_TYPE_SETTING] = self.comment_type().into();
         if let Some(menus) = &self.menus {
             values[crate::services::menu_edit::TYPE_SETTING] = serde_json::json!(menus);
         }
@@ -435,17 +448,14 @@ async fn workflow_errors(state: &AppState, form: &ContentTypeFormData) -> Vec<Va
         .collect()
 }
 
-/// The content type add and edit form, showing `values`. On the edit form
-/// the machine name is read only. `cancel` is the Cancel link beside the
-/// button.
-fn content_type_form(
+/// What a content or comment type form starts with: its name, its machine name,
+/// read only when `editing`, and its description, each with its help.
+fn type_identity_form(
     action: &str,
     editing: bool,
     values: &serde_json::Value,
-    boolean_fields: &[(String, String)],
-    cancel: String,
-    workflows: &[crate::content::moderation::ModerationWorkflow],
-    menus: Vec<(String, String)>,
+    name_help: &str,
+    description_help: &str,
 ) -> crate::form::Form {
     let mut machine_name = FormElement::textfield()
         .title("Machine name")
@@ -462,6 +472,71 @@ fn content_type_form(
     if editing {
         machine_name = machine_name.attribute("readonly", "readonly");
     }
+    crate::form::Form::new(CONTENT_TYPE_FORM_ID)
+        .action(action)
+        .element(
+            "label",
+            FormElement::textfield()
+                .title("Name")
+                .description(name_help)
+                .default_value(value_or(values, "label", ""))
+                .required()
+                .attribute("data-machine-name-source", "machine_name")
+                .weight(0),
+        )
+        .element("machine_name", machine_name)
+        .element(
+            "description",
+            FormElement::textarea(3)
+                .title("Description")
+                .description(description_help)
+                .default_value(value_or(values, "description", ""))
+                .weight(2),
+        )
+}
+
+/// The add and edit form of a comment type, showing `values`: nothing that is
+/// about an item's page, its publishing or its own comments.
+fn comment_type_form(
+    action: &str,
+    editing: bool,
+    values: &serde_json::Value,
+    cancel: String,
+) -> crate::form::Form {
+    type_identity_form(
+        action,
+        editing,
+        values,
+        "The human-readable name of this comment type.",
+        "Describe this comment type. The text will be displayed on the content type \
+         administration page.",
+    )
+    .element(
+        KIND_FIELD,
+        FormElement::hidden().default_value(COMMENT_KIND).weight(3),
+    )
+    .element(
+        "op",
+        FormElement::submit("Save comment type")
+            .suffix(cancel)
+            .weight(12),
+    )
+}
+
+/// The content type add and edit form, showing `values`. On the edit form
+/// the machine name is read only. `cancel` is the Cancel link beside the
+/// button. `comment_types` are those its items' comments can be of.
+#[allow(clippy::too_many_arguments)] // each is one choice list the form shows
+fn content_type_form(
+    action: &str,
+    editing: bool,
+    values: &serde_json::Value,
+    boolean_fields: &[(String, String)],
+    cancel: String,
+    workflows: &[crate::content::moderation::ModerationWorkflow],
+    menus: Vec<(String, String)>,
+    comment_types: Vec<(String, String)>,
+) -> crate::form::Form {
     let switch = |key: &str| {
         values
             .get(key)
@@ -481,264 +556,261 @@ fn content_type_form(
         .get("has_page")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(true);
-    crate::form::Form::new(CONTENT_TYPE_FORM_ID)
-        .action(action)
-        .element(
-            "label",
-            FormElement::textfield()
-                .title("Name")
-                .description("The human-readable name of this content type.")
-                .default_value(value_or(values, "label", ""))
-                .required()
-                .attribute("data-machine-name-source", "machine_name")
-                .weight(0),
-        )
-        .element("machine_name", machine_name)
-        .element(
-            "description",
-            FormElement::textarea(3)
-                .title("Description")
-                .description(
-                    "Describe this content type. The text will be displayed on the content \
-                     type administration page.",
-                )
-                .default_value(value_or(values, "description", ""))
-                .weight(2),
-        )
-        .element(
-            "submission_settings",
-            FormElement::fieldset()
-                .title("Submission form settings")
-                .weight(3)
-                .child(
-                    "title_label",
-                    FormElement::textfield()
-                        .title("Title field label")
-                        .default_value(value_or(values, "title_label", "Title")),
-                ),
-        )
-        .element(
-            "preview_settings",
-            FormElement::fieldset()
-                .title("Preview before submitting")
-                .weight(4)
-                .child(
-                    "preview_mode",
-                    FormElement::select(options(PREVIEW_OPTIONS))
-                        .title("Preview")
-                        .description(
-                            "Whether the item form offers a Preview button, and whether an \
+    type_identity_form(
+        action,
+        editing,
+        values,
+        "The human-readable name of this content type.",
+        "Describe this content type. The text will be displayed on the content \
+         type administration page.",
+    )
+    .element(
+        "submission_settings",
+        FormElement::fieldset()
+            .title("Submission form settings")
+            .weight(3)
+            .child(
+                "title_label",
+                FormElement::textfield()
+                    .title("Title field label")
+                    .default_value(value_or(values, "title_label", "Title")),
+            ),
+    )
+    .element(
+        "preview_settings",
+        FormElement::fieldset()
+            .title("Preview before submitting")
+            .weight(4)
+            .child(
+                "preview_mode",
+                FormElement::select(options(PREVIEW_OPTIONS))
+                    .title("Preview")
+                    .description(
+                        "Whether the item form offers a Preview button, and whether an \
                              item must be previewed before it can be saved.",
-                        )
-                        .default_value(value_or(
-                            values,
-                            crate::content::preview::SETTING,
-                            "optional",
-                        )),
-                ),
-        )
-        .element(
-            "comment_settings",
-            FormElement::fieldset()
-                .title("Comment settings")
-                .weight(5)
-                .child(
-                    "comment_mode",
-                    FormElement::select(options(COMMENT_MODE_OPTIONS))
-                        .title("Comments")
-                        .description(
-                            "Open: readers with permission may comment. Closed: existing \
+                    )
+                    .default_value(value_or(
+                        values,
+                        crate::content::preview::SETTING,
+                        "optional",
+                    )),
+            ),
+    )
+    .element(
+        "comment_settings",
+        FormElement::fieldset()
+            .title("Comment settings")
+            .weight(5)
+            .child(
+                "comment_mode",
+                FormElement::select(options(COMMENT_MODE_OPTIONS))
+                    .title("Comments")
+                    .description(
+                        "Open: readers with permission may comment. Closed: existing \
                              comments are shown and no new ones are taken. Hidden: no comments \
                              are shown and none are taken.",
-                        )
-                        .default_value(value_or(values, "comment_mode", "open"))
-                        .weight(0),
-                )
-                .child(
-                    "comment_threading",
-                    FormElement::select(options(COMMENT_THREADING_OPTIONS))
-                        .title("Display mode")
-                        .default_value(value_or(values, "comment_threading", "threaded"))
-                        .weight(1),
-                )
-                .child(
-                    "comment_order",
-                    FormElement::select(options(COMMENT_ORDER_OPTIONS))
-                        .title("Display order")
-                        .description(
-                            "In threaded mode this orders the threads; replies stay under the \
-                             comment they answer, in the order they were written.",
-                        )
-                        .default_value(value_or(values, "comment_order", "oldest"))
-                        .weight(2),
-                )
-                .child(
-                    "comment_per_page",
-                    FormElement::input("number")
-                        .title("Comments per page")
-                        .default_value(per_page)
-                        .attribute("min", "1")
-                        .attribute("max", "300")
-                        .weight(3),
-                ),
-        )
-        .element(
-            "visibility",
-            FormElement::fieldset().title("Visibility").weight(6).child(
-                "has_page",
-                FormElement::checkbox()
-                    .title("Items of this type have their own page")
+                    )
+                    .default_value(value_or(values, "comment_mode", "open"))
+                    .weight(0),
+            )
+            .child(
+                "comment_threading",
+                FormElement::select(options(COMMENT_THREADING_OPTIONS))
+                    .title("Display mode")
+                    .default_value(value_or(values, "comment_threading", "threaded"))
+                    .weight(1),
+            )
+            .child(
+                "comment_order",
+                FormElement::select(options(COMMENT_ORDER_OPTIONS))
+                    .title("Display order")
                     .description(
-                        "Unchecked, an item of this type answers 404 at its own address \
+                        "In threaded mode this orders the threads; replies stay under the \
+                             comment they answer, in the order they were written.",
+                    )
+                    .default_value(value_or(values, "comment_order", "oldest"))
+                    .weight(2),
+            )
+            .child(
+                "comment_per_page",
+                FormElement::input("number")
+                    .title("Comments per page")
+                    .default_value(per_page)
+                    .attribute("min", "1")
+                    .attribute("max", "300")
+                    .weight(3),
+            )
+            .child(
+                COMMENT_TYPE_SETTING,
+                FormElement::select(comment_types)
+                    .data_options()
+                    .title("Comment type")
+                    .description(
+                        "The fields a comment on these items has. Comments already \
+                             posted keep their own type and fields.",
+                    )
+                    .default_value(value_or(values, COMMENT_TYPE_SETTING, COMMENT_TYPE))
+                    .required()
+                    .weight(4),
+            ),
+    )
+    .element(
+        "visibility",
+        FormElement::fieldset().title("Visibility").weight(6).child(
+            "has_page",
+            FormElement::checkbox()
+                .title("Items of this type have their own page")
+                .description(
+                    "Unchecked, an item of this type answers 404 at its own address \
                              (to an administrator, its page with a warning), is left out of \
                              the sitemap, and is left out of search. It still appears where it \
                              is embedded, referenced or listed.",
-                    )
-                    .default_value(has_page)
+                )
+                .default_value(has_page)
+                .weight(0),
+        ),
+    )
+    .element(
+        "publishing_options",
+        FormElement::fieldset()
+            .title("Publishing options")
+            .weight(7)
+            .child(
+                "published_default",
+                FormElement::checkbox()
+                    .title("Published by default")
+                    .default_value(switch("published_default"))
                     .weight(0),
-            ),
-        )
-        .element(
-            "publishing_options",
-            FormElement::fieldset()
-                .title("Publishing options")
-                .weight(7)
-                .child(
-                    "published_default",
-                    FormElement::checkbox()
-                        .title("Published by default")
-                        .default_value(switch("published_default"))
-                        .weight(0),
-                )
-                .child(
-                    "revision_default",
-                    FormElement::checkbox()
-                        .title("Create new revision by default")
-                        .default_value(switch("revision_default"))
-                        .weight(1),
-                )
-                .child(
-                    "promote_default",
-                    FormElement::checkbox()
-                        .title("Promoted to front page by default")
-                        .default_value(switch("promote_default"))
-                        .weight(2),
-                )
-                .child(
-                    "sticky_default",
-                    FormElement::checkbox()
-                        .title("Sticky at top of lists by default")
-                        .default_value(switch("sticky_default"))
-                        .weight(3),
-                )
-                .child(
-                    "moderation",
-                    FormElement::checkbox()
-                        .title("Moderate content of this type")
-                        .description(
-                            "Items move between the chosen workflow's states by transitions \
+            )
+            .child(
+                "revision_default",
+                FormElement::checkbox()
+                    .title("Create new revision by default")
+                    .default_value(switch("revision_default"))
+                    .weight(1),
+            )
+            .child(
+                "promote_default",
+                FormElement::checkbox()
+                    .title("Promoted to front page by default")
+                    .default_value(switch("promote_default"))
+                    .weight(2),
+            )
+            .child(
+                "sticky_default",
+                FormElement::checkbox()
+                    .title("Sticky at top of lists by default")
+                    .default_value(switch("sticky_default"))
+                    .weight(3),
+            )
+            .child(
+                "moderation",
+                FormElement::checkbox()
+                    .title("Moderate content of this type")
+                    .description(
+                        "Items move between the chosen workflow's states by transitions \
                              each role is granted (use <workflow> transition …). A save into a \
                              state that is not the default revision, over a published item, \
                              waits beside it: visitors keep seeing the published version until \
                              a later transition publishes it.",
-                        )
-                        .default_value(switch("moderation"))
-                        .weight(4),
-                )
-                .child(
-                    "moderation_workflow",
-                    FormElement::select(
-                        workflows
-                            .iter()
-                            .map(|w| (w.id.clone(), w.label.clone()))
-                            .collect(),
                     )
-                    .title("Moderation workflow")
-                    .description(
-                        "Which workflow's states and transitions this type's items move \
+                    .default_value(switch("moderation"))
+                    .weight(4),
+            )
+            .child(
+                "moderation_workflow",
+                FormElement::select(
+                    workflows
+                        .iter()
+                        .map(|w| (w.id.clone(), w.label.clone()))
+                        .collect(),
+                )
+                .title("Moderation workflow")
+                .description(
+                    "Which workflow's states and transitions this type's items move \
                          through. Workflows are defined through config import.",
-                    )
-                    .default_value(value_or(
-                        values,
-                        crate::content::moderation::WORKFLOW_SETTING,
-                        crate::content::moderation::EDITORIAL,
-                    ))
-                    .weight(5),
                 )
-                .child(
-                    "allow_anonymous_release",
-                    FormElement::checkbox()
-                        .title("Allow release as anonymous")
-                        .description(
-                            "When a person deletes their account they may choose to keep their \
+                .default_value(value_or(
+                    values,
+                    crate::content::moderation::WORKFLOW_SETTING,
+                    crate::content::moderation::EDITORIAL,
+                ))
+                .weight(5),
+            )
+            .child(
+                "allow_anonymous_release",
+                FormElement::checkbox()
+                    .title("Allow release as anonymous")
+                    .description(
+                        "When a person deletes their account they may choose to keep their \
                              posts and comments without their name. Untick this to delete \
                              items of this type (and comments on them) with the account \
                              regardless of that choice.",
-                        )
-                        .default_value(allow_release)
-                        .weight(5),
-                ),
-        )
-        .element(
-            "sitemap_settings",
-            FormElement::fieldset()
-                .title("Sitemap")
-                .weight(7)
-                .child(
-                    "sitemap",
-                    FormElement::checkbox()
-                        .title("List this type's pages in the sitemap")
-                        .default_value(
-                            values
-                                .get("sitemap")
-                                .and_then(serde_json::Value::as_bool)
-                                .unwrap_or(true),
-                        )
-                        .weight(0),
-                )
-                .child(
-                    "sitemap_exclude_field",
-                    FormElement::select(sitemap_field_options(boolean_fields))
-                        .title("Leave a page out of the sitemap when this field is checked")
-                        .description(
-                            "One of this type's checkbox fields. Empty lists every page of the \
+                    )
+                    .default_value(allow_release)
+                    .weight(5),
+            ),
+    )
+    .element(
+        "sitemap_settings",
+        FormElement::fieldset()
+            .title("Sitemap")
+            .weight(7)
+            .child(
+                "sitemap",
+                FormElement::checkbox()
+                    .title("List this type's pages in the sitemap")
+                    .default_value(
+                        values
+                            .get("sitemap")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(true),
+                    )
+                    .weight(0),
+            )
+            .child(
+                "sitemap_exclude_field",
+                FormElement::select(sitemap_field_options(boolean_fields))
+                    .title("Leave a page out of the sitemap when this field is checked")
+                    .description(
+                        "One of this type's checkbox fields. Empty lists every page of the \
                              type.",
-                        )
-                        .default_value(value_or(values, "sitemap_exclude_field", ""))
-                        .weight(1),
-                ),
-        )
-        .element(
-            "menu_settings",
-            FormElement::fieldset()
-                .title("Menus")
-                .weight(8)
-                .child(
-                    crate::services::menu_edit::TYPE_SETTING,
-                    FormElement::checkboxes(menus)
-                        .title("Menus an item can be added to")
-                        .description(
-                            "The menus the item form offers under Menu settings. None ticked \
+                    )
+                    .default_value(value_or(values, "sitemap_exclude_field", ""))
+                    .weight(1),
+            ),
+    )
+    .element(
+        "menu_settings",
+        FormElement::fieldset()
+            .title("Menus")
+            .weight(8)
+            .child(
+                crate::services::menu_edit::TYPE_SETTING,
+                FormElement::checkboxes(menus)
+                    .title("Menus an item can be added to")
+                    .description(
+                        "The menus the item form offers under Menu settings. None ticked \
                              leaves the menu settings out of the form. A menu that already has \
                              a link to an item is always offered for that item.",
-                        )
-                        .default_value(serde_json::json!(
-                            crate::services::menu_edit::menus_of_type(Some(values))
-                        ))
-                        .data_options()
-                        .weight(0),
-                )
-                .child(
-                    MENUS_SHOWN,
-                    FormElement::hidden().default_value("1").weight(1),
-                ),
-        )
-        .element(
-            "op",
-            FormElement::submit("Save content type")
-                .suffix(cancel)
-                .weight(12),
-        )
+                    )
+                    .default_value(serde_json::json!(
+                        crate::services::menu_edit::menus_of_type(Some(values))
+                    ))
+                    .data_options()
+                    .weight(0),
+            )
+            .child(
+                MENUS_SHOWN,
+                FormElement::hidden().default_value("1").weight(1),
+            ),
+    )
+    .element(
+        "op",
+        FormElement::submit("Save content type")
+            .suffix(cancel)
+            .weight(12),
+    )
 }
 
 // =============================================================================
@@ -754,14 +826,24 @@ async fn list_content_types(State(state): State<AppState>, session: Session) -> 
     }
 
     let content_types = state.content_types().list_all().await;
+    let comment_types = match state.content_types().comment_types().await {
+        Ok(types) => types,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the comment types");
+            return render_server_error("Failed to load the comment types.");
+        }
+    };
     let changed: Vec<&str> = content_types
         .iter()
+        .chain(&comment_types)
         .map(|t| t.machine_name.as_str())
         .filter(|name| state.content_types().is_changed(name))
         .collect();
 
     let mut context = tera::Context::new();
     context.insert("content_types", &content_types);
+    context.insert("comment_types", &comment_types);
+    context.insert("may_add_comment_type", &may_add_comment_type());
     context.insert("changed", &changed);
     context.insert("path", "/admin/structure/types");
 
@@ -776,7 +858,7 @@ async fn list_content_types(State(state): State<AppState>, session: Session) -> 
 
 /// The content type add or edit page: the form at `action` showing `values`
 /// and `errors`. `editing` is the machine name of the type being edited,
-/// `None` on the add page.
+/// `None` on the add page, where `values` says when it is a comment type.
 async fn render_content_type_form(
     state: &AppState,
     session: &Session,
@@ -789,6 +871,10 @@ async fn render_content_type_form(
     let action = match editing {
         Some(type_name) => format!("/admin/structure/types/{type_name}/edit"),
         None => "/admin/structure/types/add".to_string(),
+    };
+    let of_comments = match editing {
+        Some(type_name) => is_comment_type(state, type_name),
+        None => values.get(KIND_FIELD).and_then(serde_json::Value::as_str) == Some(COMMENT_KIND),
     };
     let boolean_fields = boolean_fields_of(state, editing);
     let cancel = cancel_link(state, user, "/admin/structure/types").await;
@@ -814,16 +900,42 @@ async fn render_content_type_form(
             menus.push((name.clone(), format!("{name} (no such menu here)")));
         }
     }
-    let mut form = content_type_form(
-        &action,
-        editing.is_some(),
-        values,
-        &boolean_fields,
-        cancel,
-        &workflows,
-        menus,
-    );
-    if let (Some(rules), Some(def)) = (rules, editing.and_then(|t| state.content_types().get(t))) {
+    let mut form = if of_comments {
+        comment_type_form(&action, editing.is_some(), values, cancel)
+    } else {
+        content_type_form(
+            &action,
+            editing.is_some(),
+            values,
+            &boolean_fields,
+            cancel,
+            &workflows,
+            menus,
+            match comment_type_options(state, values).await {
+                Ok(options) => options,
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to read the comment types");
+                    return render_server_error("Failed to load the comment types.");
+                }
+            },
+        )
+    };
+    if editing == Some(PROFILE_TYPE) {
+        for fieldset in form.elements.values_mut() {
+            for name in [
+                crate::content::moderation::SETTING,
+                crate::content::moderation::WORKFLOW_SETTING,
+            ] {
+                fieldset.children.remove(name);
+            }
+        }
+    }
+    if let (Some(rules), Some(mut def)) =
+        (rules, editing.and_then(|t| state.content_types().get(t)))
+    {
+        if of_comments {
+            def.fields.retain(|f| !is_system_field(f));
+        }
         let viewer = super::helpers::user_context_for(state, user).await;
         let text = super::admin_nav::AdminText::for_page(state, &viewer, &action).await;
         let title_label = value_or(values, "title_label", "Title");
@@ -841,11 +953,15 @@ async fn render_content_type_form(
         // the keyboard's Tab order; the visible Save at the end is the same.
         form = form.element(
             "default_save",
-            FormElement::submit("Save content type")
-                .attribute("class", "visually-hidden")
-                .attribute("tabindex", "-1")
-                .attribute("aria-hidden", "true")
-                .weight(-100),
+            FormElement::submit(if of_comments {
+                "Save comment type"
+            } else {
+                "Save content type"
+            })
+            .attribute("class", "visually-hidden")
+            .attribute("tabindex", "-1")
+            .attribute("aria-hidden", "true")
+            .weight(-100),
         );
     }
     let form_html = match admin_form::render(state, session, user, form, errors).await {
@@ -856,6 +972,7 @@ async fn render_content_type_form(
     let viewer = super::helpers::user_context_for(state, user).await;
     let mut context = tera::Context::new();
     context.insert("editing", &editing.is_some());
+    context.insert("of_comments", &of_comments);
     context.insert("restore", &restore);
     context.insert("values", values);
     context.insert("form", &form_html);
@@ -863,20 +980,94 @@ async fn render_content_type_form(
     render_admin_template(state, &viewer, "admin/content-type-form.html", context).await
 }
 
-/// Show add content type form.
+/// The choices of the comment type select: every comment type, and the one
+/// `values` names when it is not there, marked, so the form shows what is
+/// stored.
+async fn comment_type_options(
+    state: &AppState,
+    values: &serde_json::Value,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let mut options: Vec<(String, String)> = state
+        .content_types()
+        .comment_types()
+        .await?
+        .into_iter()
+        .map(|t| (t.machine_name, t.label))
+        .collect();
+    let named = value_or(values, COMMENT_TYPE_SETTING, COMMENT_TYPE);
+    if !options.iter().any(|(name, _)| *name == named) {
+        options.push((
+            named.clone(),
+            format!("{named} (no such comment type here)"),
+        ));
+    }
+    Ok(options)
+}
+
+/// Whether this host makes comment types: the main site or a single site. A
+/// site writes content types itself, and changes the comment types it was given.
+fn may_add_comment_type() -> bool {
+    crate::tenant_scope::site_host_tenant().is_none()
+}
+
+/// The refusal of a comment type a submission names that is none of this site.
+fn comment_type_error(state: &AppState, form: &ContentTypeFormData) -> Option<ValidationError> {
+    let named = form.comment_type();
+    let known = named == COMMENT_TYPE || is_comment_type(state, named);
+    (!known).then(|| {
+        let refused = CreateContentTypeError::UnknownCommentType {
+            name: named.to_string(),
+        };
+        ValidationError::field(COMMENT_TYPE_SETTING, refused.to_string())
+    })
+}
+
+/// Whether `type_name` is a comment type.
+fn is_comment_type(state: &AppState, type_name: &str) -> bool {
+    state.content_types().kind_of(type_name) == COMMENT_KIND
+}
+
+/// Whether `field_name` is one every comment has, on a comment type: the kernel's
+/// to define, so no screen edits or removes it.
+fn is_comments_own(state: &AppState, type_name: &str, field_name: &str) -> bool {
+    crate::content::comment_fields::OWN.contains(&field_name) && is_comment_type(state, type_name)
+}
+
+/// Whether the type does not let the field go: one the kernel keeps on every comment, or
+/// in every profile (`profile_kind::refuse_changing_own_fields`).
+fn is_kept(state: &AppState, type_name: &str, field_name: &str) -> bool {
+    is_comments_own(state, type_name, field_name)
+        || (type_name == PROFILE_TYPE && profile_kind::is_the_kernels(field_name))
+}
+
+/// What the add page is asked for.
+#[derive(Debug, serde::Deserialize)]
+struct AddTypeQuery {
+    /// `comment` for a comment type; anything else is a content type.
+    kind: Option<String>,
+}
+
+/// Show add content type form, or with `?kind=comment` the comment type's.
 ///
 /// GET /admin/structure/types/add
-async fn add_content_type_form(State(state): State<AppState>, session: Session) -> Response {
+async fn add_content_type_form(
+    State(state): State<AppState>,
+    session: Session,
+    axum::extract::Query(query): axum::extract::Query<AddTypeQuery>,
+) -> Response {
     let user = match require_type_admin(&state, &session, None).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
+    if query.kind.as_deref() == Some(COMMENT_KIND) && !may_add_comment_type() {
+        return render_not_found();
+    }
     render_content_type_form(
         &state,
         &session,
         &user,
         None,
-        &serde_json::json!({}),
+        &serde_json::json!({ KIND_FIELD: query.kind }),
         None,
         &[],
     )
@@ -904,8 +1095,22 @@ async fn add_content_type_submit(
     if form.label.trim().is_empty() {
         errors.push(ValidationError::field("label", "Name is required."));
     }
-    errors.extend(sitemap_field_error(&state, None, form.exclude_field()));
-    errors.extend(workflow_errors(&state, &form).await);
+    let of_comments = posted.get(KIND_FIELD) == Some(COMMENT_KIND);
+    if of_comments && !may_add_comment_type() {
+        return render_not_found();
+    }
+    let shown_again = || {
+        let mut values = form.values();
+        if of_comments {
+            values[KIND_FIELD] = COMMENT_KIND.into();
+        }
+        values
+    };
+    if !of_comments {
+        errors.extend(sitemap_field_error(&state, None, form.exclude_field()));
+        errors.extend(comment_type_error(&state, &form));
+        errors.extend(workflow_errors(&state, &form).await);
+    }
 
     if form.machine_name.trim().is_empty() {
         errors.push(ValidationError::field(
@@ -945,7 +1150,7 @@ async fn add_content_type_submit(
                 &session,
                 &user,
                 None,
-                &form.values(),
+                &shown_again(),
                 None,
                 &errors,
             )
@@ -954,19 +1159,23 @@ async fn add_content_type_submit(
         Err(Err(response)) => return response,
     };
 
-    // Create the content type
-    let settings = form.settings();
-
-    match state
-        .content_types()
-        .create(
-            &form.machine_name,
-            &form.label,
-            form.description.as_deref(),
-            settings,
-        )
-        .await
-    {
+    // Create the type
+    let types = state.content_types();
+    let created = if of_comments {
+        types
+            .create_comment_type(&form.machine_name, &form.label, form.description.as_deref())
+            .await
+    } else {
+        types
+            .create(
+                &form.machine_name,
+                &form.label,
+                form.description.as_deref(),
+                form.settings(),
+            )
+            .await
+    };
+    match created {
         Ok(()) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(machine_name = %form.machine_name, "content type created");
@@ -978,19 +1187,22 @@ async fn add_content_type_submit(
                 &session,
                 &user,
                 None,
-                &form.values(),
+                &shown_again(),
                 None,
                 &[ValidationError::field("machine_name", e.to_string())],
             )
             .await
         }
-        Err(e @ CreateContentTypeError::InvalidRules { .. }) => {
+        Err(
+            e @ (CreateContentTypeError::InvalidRules { .. }
+            | CreateContentTypeError::UnknownCommentType { .. }),
+        ) => {
             render_content_type_form(
                 &state,
                 &session,
                 &user,
                 None,
-                &form.values(),
+                &shown_again(),
                 None,
                 &[ValidationError::form(e.to_string())],
             )
@@ -1078,6 +1290,8 @@ async fn edit_content_type_form(
     {
         values[key] = value;
     }
+    values[COMMENT_TYPE_SETTING] =
+        crate::content::comment_fields::type_of(db_type.as_ref().map(|it| &it.settings)).into();
     values[crate::content::moderation::WORKFLOW_SETTING] = serde_json::Value::from(
         db_type
             .as_ref()
@@ -1130,10 +1344,18 @@ async fn edit_content_type_submit(
         Err(redirect) => return redirect,
     };
 
-    let Some(content_type) = state.content_types().get(&type_name) else {
+    let Some(mut content_type) = state.content_types().get(&type_name) else {
         return render_not_found();
     };
-    let form = ContentTypeFormData::from_posted(&posted);
+    let of_comments = is_comment_type(&state, &type_name);
+    if of_comments {
+        content_type.fields.retain(|f| !is_system_field(f));
+    }
+    let mut form = ContentTypeFormData::from_posted(&posted);
+    if of_comments {
+        // Its form does not ask what the subject is called.
+        form.title_label = content_type.title_label.clone();
+    }
     let (mut rules, action) = TypeRulesForm::from_posted(&posted);
     // The machine name cannot change: a form shown again shows the type's own.
     let shown_again = || {
@@ -1190,7 +1412,17 @@ async fn edit_content_type_submit(
         Some(&type_name),
         form.exclude_field(),
     ));
-    errors.extend(workflow_errors(&state, &form).await);
+    if !of_comments {
+        errors.extend(comment_type_error(&state, &form));
+        if type_name != PROFILE_TYPE {
+            errors.extend(workflow_errors(&state, &form).await);
+        } else if form.switch(crate::content::moderation::SETTING) {
+            // The form has no such box, so there is no element to say it beside.
+            errors.push(ValidationError::form(
+                crate::content::profile_kind::NOT_MODERATED,
+            ));
+        }
+    }
 
     let form_state = match admin_form::check(
         &state,
@@ -1219,7 +1451,13 @@ async fn edit_content_type_submit(
     };
 
     // Update the content type
-    let mut settings = form.settings();
+    // A comment type has none of the settings an item's page or its own comments
+    // have, and its form asks for none.
+    let mut settings = if of_comments {
+        serde_json::json!({})
+    } else {
+        form.settings()
+    };
     if let (Some((rule_list, title_constraints)), Some(patch)) =
         (rule_settings, settings.as_object_mut())
     {
@@ -1257,7 +1495,8 @@ async fn edit_content_type_submit(
             // and queue it for the Pagefind index (`reindex_own_type` does both),
             // as a search switches save does. Any other edit leaves the index
             // alone.
-            if had_page != form.has_page.is_some()
+            if !of_comments
+                && had_page != form.has_page.is_some()
                 && let Err(e) = state.search().reindex_own_type(&type_name).await
             {
                 tracing::error!(error = %e, content_type = %type_name, "failed to reindex after content type save");
@@ -1290,8 +1529,10 @@ async fn edit_content_type_submit(
             Redirect::to("/admin/structure/types").into_response()
         }
         Err(e) => {
-            if let Some(refused @ CreateContentTypeError::InvalidRules { .. }) =
-                e.downcast_ref::<CreateContentTypeError>()
+            if let Some(
+                refused @ (CreateContentTypeError::InvalidRules { .. }
+                | CreateContentTypeError::UnknownCommentType { .. }),
+            ) = e.downcast_ref::<CreateContentTypeError>()
             {
                 return render_content_type_form(
                     &state,
@@ -1355,6 +1596,7 @@ async fn restore_type_form(
     let viewer = super::helpers::user_context_for(&state, &user).await;
     let mut context = tera::Context::new();
     context.insert("type_name", &type_name);
+    context.insert("of_comments", &is_comment_type(&state, &type_name));
     context.insert("going", &going);
     context.insert("form", &form_html);
     context.insert("path", &path);
@@ -1390,7 +1632,7 @@ async fn restore_type_submit(
         Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
-    let output = match super::web_tool::run(
+    match super::web_tool::run(
         &state,
         user.id,
         content_type_ops::CONTENT_TYPE_RESTORE,
@@ -1398,24 +1640,23 @@ async fn restore_type_submit(
     )
     .await
     {
-        Ok(output) => output,
+        Ok(_) => {}
         Err(error @ crate::tools::ToolError::Internal) => {
             return super::web_tool::failure(&error, "The content type could not be put back.");
         }
         Err(error) => {
             return super::web_tool::refusal(&error, "You cannot put this content type back.");
         }
-    };
-    admin_form::submitted(&state, &user, &form_state, &posted).await;
-    if output.get("reindexed") == Some(&serde_json::Value::Bool(false)) {
-        return render_server_error(
-            "The content type was put back, but the search index could not be rebuilt.",
-        );
     }
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
     super::flash::set(
         &session,
         super::flash::Level::Status,
-        "The content type is as shipped again.",
+        if is_comment_type(&state, &type_name) {
+            "The comment type is as shipped again."
+        } else {
+            "The content type is as shipped again."
+        },
     )
     .await;
     Redirect::to(&format!("/admin/structure/types/{type_name}/edit")).into_response()
@@ -1460,11 +1701,17 @@ fn field_add_form(
     category_options: Vec<(String, String)>,
     plugin_kinds: &crate::content::field_kinds::FieldKinds,
     page_builder_enabled: bool,
+    of_comments: bool,
 ) -> crate::form::Form {
     // The built in kinds, then each kind an enabled plugin declares, as
     // `plugin:<kind>`, labelled with the kind's label and its plugin.
     let mut type_options = options(FIELD_TYPE_OPTIONS);
-    if page_builder_enabled {
+    // Comments hold no files and no page layouts, and a profile no media
+    // (`profile_kind::refuse_changing_own_fields`).
+    if of_comments || type_name == PROFILE_TYPE {
+        type_options.retain(|(kind, _)| kind != "media");
+    }
+    if page_builder_enabled && !of_comments {
         type_options.push(("page_builder".into(), "Page layout (page builder)".into()));
     }
     type_options.extend(plugin_kinds.iter().map(|k| {
@@ -1473,6 +1720,20 @@ fn field_add_form(
             format!("{} ({})", k.kind.label, k.plugin),
         )
     }));
+    let mut machine_name = FormElement::textfield()
+        .title("Machine name")
+        .default_value(values.name.clone())
+        .required()
+        .attribute("pattern", "[a-z][a-z0-9_]*")
+        .attribute("spellcheck", "false")
+        .attribute("autocapitalize", "none")
+        .weight(1);
+    if type_name == PROFILE_TYPE {
+        machine_name = machine_name.description(
+            "If a deleted field had this name, what people entered there comes back with it, \
+             and becomes visible to everybody you show the field to.",
+        );
+    }
     crate::form::Form::new(field_add_form_id(type_name))
         .action(format!("/admin/structure/types/{type_name}/fields/add"))
         .element(
@@ -1486,17 +1747,7 @@ fn field_add_form(
                 .attribute("data-machine-name-max", "32")
                 .weight(0),
         )
-        .element(
-            "name",
-            FormElement::textfield()
-                .title("Machine name")
-                .default_value(values.name.clone())
-                .required()
-                .attribute("pattern", "[a-z][a-z0-9_]*")
-                .attribute("spellcheck", "false")
-                .attribute("autocapitalize", "none")
-                .weight(1),
-        )
+        .element("name", machine_name)
         .element(
             "field_type",
             FormElement::select(type_options)
@@ -1536,9 +1787,14 @@ async fn render_field_list(
     values: &FieldFormData,
     errors: &[ValidationError],
 ) -> Response {
-    let Some(content_type) = state.content_types().get(type_name) else {
+    let Some(mut content_type) = state.content_types().get(type_name) else {
         return render_not_found();
     };
+    let of_comments = is_comment_type(state, type_name);
+    if of_comments {
+        // What the kernel keeps on every comment is no field of the type's.
+        content_type.fields.retain(|f| !is_system_field(f));
+    }
 
     let form_html = match admin_form::render(
         state,
@@ -1550,6 +1806,7 @@ async fn render_field_list(
             category_options(state).await,
             state.field_kinds(),
             state.is_plugin_enabled(crate::plugin::names::PAGE_BUILDER),
+            of_comments,
         ),
         errors,
     )
@@ -1562,6 +1819,14 @@ async fn render_field_list(
     let mut context = tera::Context::new();
     context.insert("content_type", &content_type);
     context.insert("fields", &content_type.fields);
+    context.insert("of_comments", &of_comments);
+    let kept: Vec<&str> = content_type
+        .fields
+        .iter()
+        .map(|f| f.field_name.as_str())
+        .filter(|name| is_kept(state, type_name, name))
+        .collect();
+    context.insert("kept_fields", &kept);
     field_index_context(
         state,
         &content_type.machine_name,
@@ -1569,6 +1834,14 @@ async fn render_field_list(
         &mut context,
     )
     .await;
+    if content_type.machine_name == PROFILE_TYPE {
+        let seen: std::collections::HashMap<&str, &str> = content_type
+            .fields
+            .iter()
+            .map(|f| (f.field_name.as_str(), seen_by(Visibility::of(&f.settings))))
+            .collect();
+        context.insert("visibility", &seen);
+    }
     context.insert("add_field_form", &form_html);
     context.insert(
         "path",
@@ -1708,10 +1981,14 @@ async fn add_field(
             e @ (AddFieldError::DuplicateFieldName { .. }
             | AddFieldError::UnknownFieldType { .. }
             | AddFieldError::CategoryRequired
-            | AddFieldError::UnknownCategory { .. }),
+            | AddFieldError::Refused { .. }
+            | AddFieldError::UnknownCategory { .. }
+            | AddFieldError::NameNotForComments { .. }
+            | AddFieldError::TypeNotForComments { .. }),
         ) => {
             let field = match e {
-                AddFieldError::UnknownFieldType { .. } => "field_type",
+                AddFieldError::UnknownFieldType { .. }
+                | AddFieldError::TypeNotForComments { .. } => "field_type",
                 AddFieldError::CategoryRequired | AddFieldError::UnknownCategory { .. } => {
                     "category"
                 }
@@ -1741,7 +2018,8 @@ async fn add_field(
 /// Each field's index column on the field list (B207): `field_indexes`, by
 /// field name, with whether the field is marked and its index's state and
 /// build progress; and `field_indexes_building`, so the page refreshes
-/// itself while a build runs.
+/// itself while a build runs. An index is every site's: one that only another
+/// site's listing asks for is not told of.
 async fn field_index_context(
     state: &AppState,
     type_name: &str,
@@ -1749,7 +2027,8 @@ async fn field_index_context(
     context: &mut tera::Context,
 ) {
     use crate::gather::field_index;
-    let used = field_index::fields_used_by_gathers(state.gather());
+    let used = field_index::fields_used_by(&state.gather().list_queries());
+    let asked_for = field_index::fields_used_by(&state.gather().every_query());
     let statuses = field_index::statuses(state.db(), type_name)
         .await
         .unwrap_or_default();
@@ -1762,7 +2041,12 @@ async fn field_index_context(
                 field,
                 used.contains(&(type_name.to_string(), field.field_name.clone())),
             );
-        let status = statuses.iter().find(|s| s.field_name == field.field_name);
+        let status = statuses
+            .iter()
+            .find(|s| s.field_name == field.field_name)
+            .filter(|_| {
+                marked || !asked_for.contains(&(type_name.to_string(), field.field_name.clone()))
+            });
         building |= status.is_some_and(|s| s.state == "queued" || s.state == "building");
         by_field.insert(
             field.field_name.clone(),
@@ -1796,16 +2080,22 @@ impl Filterable {
         field: &trovato_sdk::types::FieldDefinition,
     ) -> Self {
         use crate::gather::field_index;
-        let used = field_index::fields_used_by_gathers(state.gather())
-            .contains(&(type_name.to_string(), field.field_name.clone()));
+        let key = (type_name.to_string(), field.field_name.clone());
+        let used = field_index::fields_used_by(&state.gather().list_queries()).contains(&key);
+        let marked = field_index::is_marked(field, used);
         let status = field_index::statuses(state.db(), type_name)
             .await
             .unwrap_or_default()
             .into_iter()
-            .find(|s| s.field_name == field.field_name);
+            .find(|s| s.field_name == field.field_name)
+            // An index that only another site's listing asks for says nothing here.
+            .filter(|_| {
+                marked
+                    || !field_index::fields_used_by(&state.gather().every_query()).contains(&key)
+            });
         Self {
             available: crate::gather::field_sql::FieldKind::of(field).is_some(),
-            marked: field_index::is_marked(field, used),
+            marked,
             own: field_index::has_own_setting(field),
             used_by_gathers: used,
             status,
@@ -1933,8 +2223,12 @@ struct FieldEditValues {
     media: Option<MediaSettings>,
     /// How much of the field is translated.
     translated: Part,
+    /// Whether the choice above is there to make: no comment is translated.
+    translatable: bool,
     /// The translations a refused choice would hide a value of.
     held: Option<HeldValues>,
+    /// Who sees a field of a profile, as chosen; read for no other type.
+    visibility: Option<String>,
 }
 
 /// The translations that hold a value of the field which the choice asked for
@@ -2188,6 +2482,7 @@ impl ConstraintValues {
 }
 
 /// The settings of a Media field as its edit form shows them.
+#[derive(Clone)]
 struct MediaSettings {
     /// The media types it takes, none for every type.
     types: Vec<String>,
@@ -2491,6 +2786,44 @@ fn constraint_fieldset(
     any.then_some(set)
 }
 
+/// Who sees a profile field of `visibility`, as the field screens say it.
+fn seen_by(visibility: Visibility) -> &'static str {
+    match visibility {
+        Visibility::Public => "Everybody who may see the profile",
+        Visibility::Members => "People who are signed in",
+        Visibility::Private => "Only the person and who administers accounts",
+    }
+}
+
+/// The part of the edit form of a profile's field that says who sees it: a choice, or
+/// the fact for a field of the kernel's own.
+fn visibility_element(
+    field_name: &str,
+    held: Option<&str>,
+    text: &super::admin_nav::AdminText,
+) -> FormElement {
+    if !profile_kind::is_told_on_a_page(field_name) {
+        return FormElement::markup(format!(
+            r#"<p class="field-visibility"><strong>{}</strong> {}</p>"#,
+            text.html("Who sees this:", &[]),
+            text.html(seen_by(Visibility::Private), &[]),
+        ));
+    }
+    let options = Visibility::ALL
+        .into_iter()
+        .map(|v| (v.as_str().to_string(), seen_by(v).to_string()))
+        .collect();
+    FormElement::radio(options)
+        .title("Who sees this")
+        .description(
+            "The person and who administers accounts always see it. Everybody else sees it on \
+             the profile, in listings and through the API only when this says so. If you let \
+             more people see it, what people have already entered becomes visible to them too.",
+        )
+        .default_value(held.unwrap_or(Visibility::Private.as_str()))
+        .required()
+}
+
 /// The field edit form of `field` of `type_name`, showing `values`.
 fn field_edit_form(
     type_name: &str,
@@ -2519,6 +2852,13 @@ fn field_edit_form(
             "field_facts",
             FormElement::markup(field_facts_markup(text, field)).weight(1),
         );
+    if type_name == PROFILE_TYPE {
+        let held = values.visibility.as_deref();
+        form = form.element(
+            profile_kind::VISIBILITY,
+            visibility_element(&field.field_name, held, text).weight(2),
+        );
+    }
     if let Some(category) = &values.category {
         form = form.element(
             "category",
@@ -2618,7 +2958,7 @@ fn field_edit_form(
         );
     }
     let parts = part_options(field);
-    if !parts.is_empty() {
+    if values.translatable && !parts.is_empty() {
         form = form.element(
             TRANSLATED,
             FormElement::radio(
@@ -2759,7 +3099,9 @@ async fn render_field_edit(
         constraints: ConstraintValues::of(field),
         media: MediaSettings::of(field),
         translated: Part::of(field),
+        translatable: !is_comment_type(state, type_name),
         held: None,
+        visibility: Some(Visibility::of(&field.settings).as_str().to_string()),
     });
     let media_options = match MediaSettings::of(field) {
         Some(held) => MediaOptions::of(state, &held).await,
@@ -2809,6 +3151,9 @@ async fn edit_field_form(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
+    if is_comments_own(&state, &type_name, &field_name) {
+        return render_not_found();
+    }
     render_field_edit(&state, &session, &user, &type_name, &field_name, None, &[]).await
 }
 
@@ -2826,6 +3171,9 @@ async fn edit_field_submit(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
+    if is_comments_own(&state, &type_name, &field_name) {
+        return render_not_found();
+    }
 
     let Some(content_type) = state.content_types().get(&type_name) else {
         return render_not_found();
@@ -2985,7 +3333,10 @@ async fn edit_field_submit(
     };
 
     // A form that did not offer the choice changes nothing.
-    let translated = match posted.get(TRANSLATED) {
+    let offered = posted
+        .get(TRANSLATED)
+        .filter(|_| !is_comment_type(&state, &type_name));
+    let translated = match offered {
         None => Part::of(field),
         Some(chosen) => {
             let offered = part_options(field);
@@ -3001,6 +3352,35 @@ async fn edit_field_submit(
             }
         }
     };
+    // Who sees a field of a profile. A post that leaves it out changes nothing.
+    let visibility = posted
+        .get(profile_kind::VISIBILITY)
+        .filter(|_| type_name == PROFILE_TYPE)
+        .map(str::to_string);
+    if let Some(chosen) = &visibility
+        && Visibility::parse(chosen).is_none()
+    {
+        errors.push(ValidationError::field(
+            profile_kind::VISIBILITY,
+            "Choose who sees this field.",
+        ));
+    }
+    if type_name == PROFILE_TYPE {
+        let mut next = field.settings.clone();
+        if let Some(constraints) = &constraints {
+            next["constraints"] = constraints.clone();
+        }
+        if let Some(chosen) = &visibility {
+            next[profile_kind::VISIBILITY] = chosen.as_str().into();
+        }
+        if profile_kind::makes_closed_unique(Some(&field.settings), &next) {
+            errors.push(ValidationError::field(
+                profile_kind::VISIBILITY,
+                profile_kind::UNIQUE_AND_CLOSED,
+            ));
+        }
+    }
+
     // What readers would no longer be shown is named first, and hidden only
     // when the person says so.
     let mut held = None;
@@ -3031,38 +3411,43 @@ async fn edit_field_submit(
         }
     }
 
-    let form_state =
-        match admin_form::check(&state, &session, &user, &posted, FIELD_EDIT_FORM_ID, errors).await
-        {
-            Ok(form_state) => form_state,
-            Err(Ok(errors)) => {
-                let values = FieldEditValues {
-                    label,
-                    required,
-                    cardinality,
-                    category,
-                    filterable,
-                    allowed_values: is_list_field.then_some(allowed_values_input),
-                    default_zone: is_datetime_field.then(|| default_zone_input.clone()),
-                    editor,
-                    constraints: constraint_values,
-                    media,
-                    translated,
-                    held,
-                };
-                return render_field_edit(
-                    &state,
-                    &session,
-                    &user,
-                    &type_name,
-                    &field_name,
-                    Some(values),
-                    &errors,
-                )
-                .await;
-            }
-            Err(Err(response)) => return response,
-        };
+    let checked =
+        admin_form::check(&state, &session, &user, &posted, FIELD_EDIT_FORM_ID, errors).await;
+    // What was typed, for the form shown again.
+    let typed = FieldEditValues {
+        label: label.clone(),
+        required,
+        cardinality,
+        category: category.clone(),
+        filterable,
+        allowed_values: is_list_field.then_some(allowed_values_input),
+        default_zone: is_datetime_field.then(|| default_zone_input.clone()),
+        editor: editor.clone(),
+        constraints: constraint_values,
+        media: media.clone(),
+        translated,
+        translatable: !is_comment_type(&state, &type_name),
+        held,
+        visibility: visibility
+            .clone()
+            .or_else(|| Some(Visibility::of(&field.settings).as_str().to_string())),
+    };
+    let form_state = match checked {
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => {
+            return render_field_edit(
+                &state,
+                &session,
+                &user,
+                &type_name,
+                &field_name,
+                Some(typed),
+                &errors,
+            )
+            .await;
+        }
+        Err(Err(response)) => return response,
+    };
 
     // The whole edit is one write: a refused part changes nothing.
     let filterable_setting = [(
@@ -3123,6 +3508,11 @@ async fn edit_field_submit(
                 media.style.into()
             },
         ));
+    }
+    if let Some(chosen) = visibility.as_deref().and_then(Visibility::parse)
+        && chosen != Visibility::of(&field.settings)
+    {
+        settings_changes.push((profile_kind::VISIBILITY, chosen.as_str().into()));
     }
     if translated != Part::of(field) {
         settings_changes.push((translation::SETTING, part_setting(field, translated)));
@@ -3188,6 +3578,20 @@ async fn edit_field_submit(
                 }
             }
             Redirect::to(&format!("/admin/structure/types/{type_name}/fields")).into_response()
+        }
+        // What the type itself refuses, such as a change of one of the kernel's own
+        // fields of a profile.
+        Err(AddFieldError::Refused { problem }) => {
+            render_field_edit(
+                &state,
+                &session,
+                &user,
+                &type_name,
+                &field_name,
+                Some(typed),
+                &[ValidationError::form(problem)],
+            )
+            .await
         }
         Err(e) => {
             tracing::error!(error = %e, "failed to update field");
@@ -3312,6 +3716,9 @@ async fn delete_field_form(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
+    if is_kept(&state, &type_name, &field_name) {
+        return render_not_found();
+    }
     let Some(content_type) = state.content_types().get(&type_name) else {
         return render_not_found();
     };
@@ -3339,6 +3746,10 @@ async fn delete_field_form(
     let mut context = tera::Context::new();
     context.insert("type_name", &type_name);
     context.insert("field", field);
+    let limits = crate::content::field_limits::FieldLimits::from_settings(&field.settings);
+    context.insert("limited", &(limits.view || limits.edit));
+    context.insert("of_comments", &is_comment_type(&state, &type_name));
+    context.insert("of_profiles", &(type_name == PROFILE_TYPE));
     context.insert("form", &form_html);
     context.insert("path", &path);
     render_admin_template(&state, &viewer, "admin/field-delete.html", context).await
@@ -3358,6 +3769,9 @@ async fn delete_field_submit(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
+    if is_kept(&state, &type_name, &field_name) {
+        return render_not_found();
+    }
 
     let form_state = match admin_form::check(
         &state,
@@ -3431,6 +3845,9 @@ const SEARCH_WEIGHT_FORM_ID: &str = "search_weight_form";
 
 /// The form id of the confirmation that removes a field's search weight.
 const SEARCH_WEIGHT_DELETE_FORM_ID: &str = "search_weight_delete_form";
+
+/// The form id of the confirmation that goes back to the shipped weights.
+const SEARCH_WEIGHTS_RESTORE_FORM_ID: &str = "search_weights_restore_form";
 
 /// The form id of the "Reindex content" form.
 const SEARCH_REINDEX_FORM_ID: &str = "search_reindex_form";
@@ -3591,6 +4008,25 @@ impl SearchPageForms {
     }
 }
 
+/// [`require_type_admin`] for a page on how the items of `type_name` are searched, which
+/// a comment type has none of: a comment is found by all it says alike, and as its
+/// item, whose type has the switch and the boost. Nor have the site's profiles: no profile
+/// is searched.
+async fn require_search_admin(
+    state: &AppState,
+    session: &Session,
+    type_name: &str,
+) -> Result<crate::models::User, axum::response::Response> {
+    if type_name == PROFILE_TYPE {
+        return Err(render_not_found());
+    }
+    let user = require_type_admin(state, session, Some(type_name)).await?;
+    if is_comment_type(state, type_name) {
+        return Err(render_not_found());
+    }
+    Ok(user)
+}
+
 /// Manage search field configuration for a content type.
 ///
 /// GET /admin/structure/types/{type}/search
@@ -3599,7 +4035,7 @@ async fn manage_search_config(
     session: Session,
     Path(type_name): Path<String>,
 ) -> Response {
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -3645,6 +4081,15 @@ async fn render_search_config(
         Err(e) => {
             tracing::error!(error = %e, "failed to list search configs");
             vec![]
+        }
+    };
+
+    let site = crate::tenant_scope::write_tenant();
+    let own_weights = match weights::is_own(state.db(), site, type_name).await {
+        Ok(own) => own,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to look for the site's own search weights");
+            false
         }
     };
 
@@ -3707,6 +4152,7 @@ async fn render_search_config(
     context.insert("content_type", &content_type);
     context.insert("fields", &content_type.fields);
     context.insert("search_configs", &config_map);
+    context.insert("own_weights", &own_weights);
     context.insert("text_fields", &text_fields);
     context.insert("switches_form", &switches_form);
     context.insert("weight_form", &weight_form);
@@ -3731,7 +4177,7 @@ async fn save_search_switches(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -3818,12 +4264,12 @@ async fn add_search_config(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_network_type_admin(&state, &session).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
 
-    let Some(_content_type) = state.content_types().get(&type_name) else {
+    let Some(content_type) = state.content_types().get(&type_name) else {
         return render_not_found();
     };
 
@@ -3837,6 +4283,16 @@ async fn add_search_config(
         errors.push(ValidationError::field(
             "weight",
             "Invalid weight. Must be A, B, C, or D.",
+        ));
+    }
+    if !content_type
+        .fields
+        .iter()
+        .any(|f| f.field_name == field_name)
+    {
+        errors.push(ValidationError::field(
+            "field_name",
+            "This content type has no such field.",
         ));
     }
 
@@ -3868,7 +4324,11 @@ async fn add_search_config(
         .configure_field(&type_name, &field_name, weight)
         .await
     {
-        Ok(_) => {
+        Ok(changed) => {
+            if changed {
+                let details = serde_json::json!({ "field": field_name, "weight": weight });
+                record_weights(&state, &user, &type_name, details).await;
+            }
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(
                 content_type = %type_name,
@@ -3893,7 +4353,7 @@ async fn remove_search_config_form(
     session: Session,
     Path((type_name, field_name)): Path<(String, String)>,
 ) -> Response {
-    let user = match require_network_type_admin(&state, &session).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -3929,6 +4389,25 @@ async fn remove_search_config_form(
     render_admin_template(&state, &viewer, "admin/search-weight-delete.html", context).await
 }
 
+/// Record a change of the site's search weights of `type_name` on its audit log.
+async fn record_weights(
+    state: &AppState,
+    user: &crate::models::User,
+    type_name: &str,
+    details: serde_json::Value,
+) {
+    state
+        .audit_trail()
+        .record(
+            "update",
+            weights::AUDIT_ENTITY,
+            type_name,
+            Some(user.id),
+            details,
+        )
+        .await;
+}
+
 /// Remove a search field configuration.
 ///
 /// POST /admin/structure/types/{type}/search/{field}/delete
@@ -3939,7 +4418,7 @@ async fn remove_search_config(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_network_type_admin(&state, &session).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -3968,7 +4447,12 @@ async fn remove_search_config(
         .remove_field_config(&type_name, &field_name)
         .await
     {
-        Ok(_) => {
+        Ok(removed) => {
+            if removed {
+                let details =
+                    serde_json::json!({ "field": field_name, "weight": weights::REMOVED });
+                record_weights(&state, &user, &type_name, details).await;
+            }
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(
                 content_type = %type_name,
@@ -3984,7 +4468,132 @@ async fn remove_search_config(
     }
 }
 
-/// Reindex all content of a specific type.
+/// The address of the page that goes back to the shipped weights of
+/// `type_name`.
+fn weights_restore_path(type_name: &str) -> String {
+    format!("/admin/structure/types/{type_name}/search/restore")
+}
+
+/// Ask before going back to the shipped search weights.
+///
+/// GET /admin/structure/types/{type}/search/restore
+async fn restore_search_weights_form(
+    State(state): State<AppState>,
+    session: Session,
+    Path(type_name): Path<String>,
+) -> Response {
+    let user = match require_search_admin(&state, &session, &type_name).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let Some(content_type) = state.content_types().get(&type_name) else {
+        return render_not_found();
+    };
+    let shipped = match content_type_ops::weights_restored(&state, &type_name).await {
+        Ok(Some(shipped)) => shipped,
+        Ok(None) => return render_not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the shipped search weights");
+            return render_server_error("Failed to load the search weights.");
+        }
+    };
+    let path = weights_restore_path(&type_name);
+    let form = crate::form::Form::new(SEARCH_WEIGHTS_RESTORE_FORM_ID)
+        .action(path.clone())
+        .element(
+            "op",
+            FormElement::submit("Go back to the shipped weights")
+                .attribute("class", "button--danger")
+                .weight(10),
+        );
+    let form_html = match admin_form::render(&state, &session, &user, form, &[]).await {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    let shipped: Vec<serde_json::Value> = shipped
+        .into_iter()
+        .map(|w| {
+            let field = content_type
+                .fields
+                .iter()
+                .find(|f| f.field_name == w.field_name);
+            serde_json::json!({
+                "label": field.map_or(w.field_name.as_str(), |f| f.label.as_str()),
+                "weight": w.weight,
+            })
+        })
+        .collect();
+    let viewer = super::helpers::user_context_for(&state, &user).await;
+    let mut context = tera::Context::new();
+    context.insert("content_type", &content_type);
+    context.insert("shipped", &shipped);
+    context.insert("form", &form_html);
+    context.insert("path", &path);
+    render_admin_template(
+        &state,
+        &viewer,
+        "admin/search-weights-restore.html",
+        context,
+    )
+    .await
+}
+
+/// Go back to the shipped search weights, through the tool
+/// [`SEARCH_WEIGHTS_RESTORE`](content_type_ops::SEARCH_WEIGHTS_RESTORE).
+///
+/// POST /admin/structure/types/{type}/search/restore
+async fn restore_search_weights_submit(
+    State(state): State<AppState>,
+    session: Session,
+    Path(type_name): Path<String>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let user = match require_search_admin(&state, &session, &type_name).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let form_state = match admin_form::check(
+        &state,
+        &session,
+        &user,
+        &posted,
+        SEARCH_WEIGHTS_RESTORE_FORM_ID,
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
+        Err(Err(response)) => return response,
+    };
+    match super::web_tool::run(
+        &state,
+        user.id,
+        content_type_ops::SEARCH_WEIGHTS_RESTORE,
+        serde_json::json!({ "content_type": type_name }),
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(error @ crate::tools::ToolError::Internal) => {
+            return super::web_tool::failure(&error, "The search weights could not be changed.");
+        }
+        Err(error) => {
+            return super::web_tool::refusal(&error, "You cannot change these search weights.");
+        }
+    }
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        "This content type has its shipped search weights again.",
+    )
+    .await;
+    Redirect::to(&format!("/admin/structure/types/{type_name}/search")).into_response()
+}
+
+/// Reindex all content of a specific type on the request's site.
 ///
 /// POST /admin/structure/types/{type}/search/reindex
 async fn reindex_content_type(
@@ -3994,7 +4603,7 @@ async fn reindex_content_type(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_network_type_admin(&state, &session).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -4018,7 +4627,7 @@ async fn reindex_content_type(
         return render_not_found();
     };
 
-    match state.search().reindex_bundle(&type_name).await {
+    match state.search().reindex_own_type(&type_name).await {
         Ok(count) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(
@@ -4137,7 +4746,10 @@ pub(crate) async fn handle_ajax_add_field(
             e @ (AddFieldError::DuplicateFieldName { .. }
             | AddFieldError::UnknownFieldType { .. }
             | AddFieldError::CategoryRequired
-            | AddFieldError::UnknownCategory { .. }),
+            | AddFieldError::Refused { .. }
+            | AddFieldError::UnknownCategory { .. }
+            | AddFieldError::NameNotForComments { .. }
+            | AddFieldError::TypeNotForComments { .. }),
         ) => {
             return Json(AjaxResponse::new().alert(e.to_string())).into_response();
         }
@@ -4181,12 +4793,19 @@ pub(crate) async fn handle_ajax_add_field(
     } else {
         "new".to_string()
     };
+    // A profile's new field is the person's own until somebody opens it.
+    let seen = if type_name == PROFILE_TYPE {
+        let words = tr(seen_by(Visibility::Private), "");
+        format!("<td>{}</td>", html_escape(&words))
+    } else {
+        String::new()
+    };
     let row_html = format!(
         r#"<tr data-field="{name_esc}">
             <th scope="row"><span id="row-{key}">{label_esc}</span></th>
             <td><code>{name_esc}</code></td>
             <td>{type_esc}</td>
-            <td>{no}</td>
+            <td>{no}</td>{seen}
             <td class="field-index" data-field-index="none">{not_indexed}</td>
             <td class="operations">
                 <a id="act-edit-{key}" aria-labelledby="act-edit-{key} row-{key}" href="/admin/structure/types/{ct_esc}/fields/{name_esc}/edit">{edit}</a>
@@ -4254,6 +4873,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/admin/structure/types/{type}/search/{field}/delete",
             get(remove_search_config_form).post(remove_search_config.erased()),
+        )
+        .route(
+            "/admin/structure/types/{type}/search/restore",
+            get(restore_search_weights_form).post(restore_search_weights_submit),
         )
         .route(
             "/admin/structure/types/{type}/search/reindex",
@@ -4329,6 +4952,7 @@ mod page_layout_choice_tests {
                 vec![],
                 &Default::default(),
                 enabled,
+                false,
             );
             let crate::form::ElementType::Select { options, .. } =
                 &form.elements["field_type"].element_type

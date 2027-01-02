@@ -444,14 +444,15 @@ enum SiteAction {
     /// template existed gets it here. A `role` is an ordinary network role,
     /// copied with the permissions a site role may hold and given to nobody
     /// (the site's owner gives it). An `item_type` is an item type the main
-    /// site wrote, copied with all its fields. A site that already has one of
-    /// the name keeps it as it is, unless `--replace`.
+    /// site wrote, copied with all its fields. A `category` is a category of the
+    /// main site, copied without its tags. A site that already has one of the
+    /// name keeps it as it is, unless `--replace`.
     AdoptTemplate {
         /// The site's machine name.
         machine_name: String,
-        /// The template's kind: `role` or `item_type`.
+        /// The template's kind: `role`, `item_type`, `category` or `gather`.
         kind: String,
-        /// The template's id: the role's or the item type's machine name.
+        /// The template's id: its machine name.
         id: String,
         /// Give the site's copy the template's permissions as they are now,
         /// adding what it lacks and taking away what the template does not
@@ -459,7 +460,8 @@ enum SiteAction {
         /// `configure ai`, `view ai usage`) are never copied nor taken away:
         /// only the site's owner gives them. An item type is made as the
         /// template is now, and the fields it gains and loses are printed; the
-        /// site's items keep what they hold.
+        /// site's items keep what they hold. A category takes the template's
+        /// label, description, hierarchy, weight and tag type, and keeps its tags.
         #[arg(long)]
         replace: bool,
     },
@@ -767,7 +769,11 @@ async fn run_files_command(action: FilesAction) -> Result<()> {
 
 #[derive(Subcommand)]
 enum ConfigAction {
-    /// Export all config to YAML files.
+    /// Export the main site's config, or one site's, to YAML files.
+    ///
+    /// Without `--site` it writes the main site's content of every kind and
+    /// what the network has for every site, and names each other site with the
+    /// command that exports it. It is no backup of an install of several sites.
     Export {
         /// Output directory.
         #[arg(default_value = "config")]
@@ -1720,6 +1726,26 @@ async fn prepare_schema_for_cli(pool: &sqlx::PgPool, config: &Config) -> Result<
     check_schema_for_cli(config).await
 }
 
+/// Whether the database is a site's and has kernel migrations of this binary to
+/// run. An empty one is no site's yet.
+async fn is_behind(pool: &sqlx::PgPool, config: &Config) -> Result<bool> {
+    let installed: bool = sqlx::query_scalar("SELECT to_regclass('plugin_status') IS NOT NULL")
+        .fetch_one(pool)
+        .await
+        .context("failed to look for the site's tables")?;
+    if !installed {
+        return Ok(false);
+    }
+    let report = migrate::read_report(
+        &config.database_url,
+        db::migrator(),
+        &config.plugin_path(),
+        &config.disabled_plugins,
+    )
+    .await?;
+    Ok(!report.kernel.pending.is_empty())
+}
+
 /// Read-only commands must never apply pending migrations.
 async fn check_schema_for_cli(config: &Config) -> Result<()> {
     let report = migrate::read_report(
@@ -1761,7 +1787,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // Load configuration from environment
     let config = Config::from_env().context("failed to load configuration")?;
     info!(port = config.port, "Configuration loaded");
-    trovato_kernel::config::warn_unwritable_dirs(&config);
+    trovato_kernel::config::check_written_dirs(&config)?;
 
     // Refuse to start on a file store this server cannot use (see
     // `file::startup_check`: a directory must pass in full; a remote store
@@ -2060,6 +2086,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     routes::sitemap::ensure_reserved_paths_unclaimed(&plugin_menus)?;
 
     state.site_problems().log();
+    warn_second_factor_unasked(&state).await;
     warn_missing_field_indexes(&state).await;
     state.reconcile_field_indexes();
 
@@ -2587,6 +2614,19 @@ async fn run_install_command(args: InstallArgs) -> Result<()> {
 
     prepare_schema_for_cli(&pool, &config).await?;
 
+    // The administrator's role requires a second factor (B676), and an
+    // authenticator app needs the key. This command writes no configuration,
+    // so it says what to set; it never makes or prints a key itself.
+    if config.encryption_key.is_none() {
+        println!(
+            "ENCRYPTION_KEY is not set, so nobody can set up an authenticator app. The \
+             administrator's role requires a second factor: without the key that can only be a \
+             passkey, which works over HTTPS or on localhost, and where neither works it is not \
+             asked for. Set ENCRYPTION_KEY in the server's environment to the output of \
+             `openssl rand -hex 32`, keep a copy of it, and restart the server."
+        );
+    }
+
     if models::SiteConfig::is_installed(&pool).await? {
         println!("The site is already installed; nothing to do.");
         return Ok(());
@@ -2661,6 +2701,22 @@ async fn run_install_command(args: InstallArgs) -> Result<()> {
     Ok(())
 }
 
+/// Warn at startup wherever nobody can set up a second factor, so the one
+/// that administrators and site owners need by default is not asked for
+/// (B676): at `SITE_URL`, and on each hosted site whose own domains have no
+/// passkeys, which its status report and admin pages also say.
+async fn warn_second_factor_unasked(state: &AppState) {
+    match services::second_factor::unasked_anywhere(state).await {
+        Ok(unasked) if unasked.is_empty() => {}
+        Ok(unasked) => tracing::warn!(
+            where_unasked = %unasked.join(", "),
+            "{}",
+            services::second_factor::DEFAULTS_UNASKED
+        ),
+        Err(e) => tracing::warn!(error = %e, "could not read whether a second factor is asked for"),
+    }
+}
+
 /// Run a plugin CLI command with a minimal context (pool only).
 async fn run_plugin_command(action: PluginAction) -> Result<()> {
     // `New` needs no DB connection — handle it before pool setup.
@@ -2680,14 +2736,31 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
         .await
         .context("failed to create database pool")?;
 
+    // Listing with a new release what would not load, before upgrading, must not
+    // be the upgrade: a site behind this binary is listed as it is.
+    if matches!(action, PluginAction::List) && is_behind(&pool, &config).await? {
+        plugin::cli::cmd_plugin_list(&pool, &config.plugin_path(), None).await?;
+        println!();
+        println!(
+            "The database has migrations to run: none were applied, and the plugins' routes \
+             were not checked."
+        );
+        return Ok(());
+    }
+
     // The kernel schema has to be current: plugin_status is a kernel table.
     prepare_schema_for_cli(&pool, &config).await?;
 
     match action {
         PluginAction::New { .. } | PluginAction::Check => unreachable!("handled above"),
         PluginAction::List => {
-            plugin::cli::cmd_plugin_list(&pool, &config.plugin_path()).await?;
-            print_skipped_plugin_routes(&config, &pool).await;
+            // Loaded once, for the listing and for the routes.
+            let state = AppState::for_inspection(&config)
+                .await
+                .context("failed to load the plugins");
+            let loaded = state.as_ref().ok().map(|state| &**state.plugin_runtime());
+            plugin::cli::cmd_plugin_list(&pool, &config.plugin_path(), loaded).await?;
+            print_skipped_plugin_routes(state, &pool).await;
             return Ok(());
         }
         PluginAction::Install { name } => {
@@ -2836,6 +2909,7 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
         .with_files(files)
         .with_plugins(plugins)
         .with_themes(config.themes_dirs.clone())
+        .for_command()
         // Feed paths are compared per site only where sites are served apart.
         .with_host_mode(matches!(
             config.runtime.tenant_resolution,
@@ -3419,40 +3493,69 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                 .await
                 .context("failed to load the text formats")?;
             use services::site_templates::{Adopted, TemplateKind};
-            let is_type = kind == TemplateKind::ItemType.as_str();
-            let (parts, caches): (&str, &[CacheKind]) = if is_type {
-                ("fields", &[CacheKind::ContentTypes, CacheKind::Permissions])
-            } else {
-                ("permissions", &[CacheKind::Permissions])
+            let kind = TemplateKind::parse(&kind)?;
+            let (parts, caches): (&str, &[CacheKind]) = match kind {
+                TemplateKind::ItemType => (
+                    "fields",
+                    &[
+                        CacheKind::ContentTypes,
+                        CacheKind::Permissions,
+                        CacheKind::Lenses,
+                    ],
+                ),
+                TemplateKind::Role => ("permissions", &[CacheKind::Permissions]),
+                TemplateKind::Gather => ("addresses", &[CacheKind::Gather]),
+                TemplateKind::Category => ("definition", &[CacheKind::Categories]),
             };
-            match services::site_templates::adopt(&pool, &machine_name, &kind, &id, replace).await?
+            let kind = (kind, kind.as_str());
+            match services::site_templates::adopt(&pool, &machine_name, kind.1, &id, replace)
+                .await?
             {
                 Adopted::Copied { holds } => {
                     println!(
-                        "{machine_name} now has its own copy of the network's {kind} {id:?}{}",
-                        if is_type {
-                            "."
-                        } else {
-                            ", given to nobody until its owner gives it."
+                        "{machine_name} now has its own copy of the network's {} {id:?}{}",
+                        kind.1,
+                        match kind.0 {
+                            TemplateKind::ItemType | TemplateKind::Gather => ".",
+                            TemplateKind::Role => ", given to nobody until its owner gives it.",
+                            TemplateKind::Category => ", with no tags.",
                         }
                     );
-                    println!("{parts}: {}", listed(&holds));
+                    if kind.0 != TemplateKind::Category {
+                        println!("{parts}: {}", listed(&holds));
+                    }
                     println!("{}", bump_from_cli(&config, caches).await);
+                    if kind.0 == TemplateKind::Gather {
+                        // An address of it may have been another page's.
+                        purge_edge_from_cli(&config).await?;
+                    }
                 }
                 Adopted::Unchanged => {
                     println!(
-                        "{machine_name} already has its own {kind} {id:?}; nothing changed.{}",
+                        "{machine_name} already has its own {} {id:?}; nothing changed.{}",
+                        kind.1,
                         if replace {
                             String::new()
+                        } else if kind.0 == TemplateKind::Category && id == "stages" {
+                            " It holds the workflow stages, which are the main site's: no \
+                             command changes it."
+                                .to_string()
                         } else {
                             format!(" With --replace it is given the template's {parts}.")
                         }
                     );
                 }
                 Adopted::Replaced { added, removed } => {
-                    println!("{machine_name}'s {kind} {id:?} now holds the template's {parts}.");
-                    println!("added: {}", listed(&added));
-                    println!("removed: {}", listed(&removed));
+                    println!(
+                        "{machine_name}'s {} {id:?} now holds the template's {parts}.",
+                        kind.1
+                    );
+                    if kind.0 == TemplateKind::Category {
+                        println!("changed: {}", listed(&added));
+                    } else {
+                        println!("added: {}", listed(&added));
+                        println!("removed: {}", listed(&removed));
+                    }
                     println!("{}", bump_from_cli(&config, caches).await);
                     purge_edge_from_cli(&config).await?;
                 }
@@ -3520,7 +3623,16 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
             }
             println!(
                 "{}",
-                bump_from_cli(&config, &[CacheKind::TenantDomains]).await
+                bump_from_cli(
+                    &config,
+                    // Its copies of the main site's templates come with it.
+                    &[
+                        CacheKind::TenantDomains,
+                        CacheKind::ContentTypes,
+                        CacheKind::Lenses
+                    ]
+                )
+                .await
             );
         }
         SiteAction::Member {
@@ -3928,11 +4040,16 @@ async fn plugin_routes_from_cli(
     let state = AppState::for_inspection(config)
         .await
         .context("failed to load the plugins")?;
-    let kernel = routes::kernel_router(&state).with_state(state.clone());
-    routes::live::LiveRoutes::install(&state, kernel, true)
-        .context("the gather, feed and plugin routes could not be built")?;
-    let skips = state.plugin_route_skips();
+    let skips = plugin_routes_of(&state)?;
     Ok((state, skips))
+}
+
+/// The plugin routes `trovato serve` would skip with the plugins of `state`.
+fn plugin_routes_of(state: &AppState) -> Result<Arc<routes::live::PluginRouteSkips>> {
+    let kernel = routes::kernel_router(state).with_state(state.clone());
+    routes::live::LiveRoutes::install(state, kernel, true)
+        .context("the gather, feed and plugin routes could not be built")?;
+    Ok(state.plugin_route_skips())
 }
 
 /// The part of `trovato plugin list` that needs the plugins loaded: each
@@ -3941,9 +4058,9 @@ async fn plugin_routes_from_cli(
 /// `trovato serve` finds them. Prints nothing when every route is served;
 /// says so on stderr when the plugins could not be loaded or the routes
 /// built, without failing the listing above it.
-async fn print_skipped_plugin_routes(config: &Config, pool: &sqlx::PgPool) {
-    let skips = match plugin_routes_from_cli(config).await {
-        Ok((_, skips)) => skips,
+async fn print_skipped_plugin_routes(state: Result<AppState>, pool: &sqlx::PgPool) {
+    let skips = match state.and_then(|state| plugin_routes_of(&state)) {
+        Ok(skips) => skips,
         Err(e) => {
             eprintln!("Plugin routes not checked: {e:#}");
             return;

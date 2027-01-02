@@ -641,6 +641,28 @@ impl UserService {
         let id = user.id;
         self.inner.cache.insert(id, user.clone());
         bump(CacheKind::Users);
+        // What lists or shows the account's profile follows the account's state;
+        // no other listing does. (The options of a filter that are kept do not:
+        // they hold a profile's values for the person and who administers accounts
+        // alone, who see a blocked one's too. Those a site opened to others are
+        // never kept: `FacetAccess::rows_by`.)
+        if user.status != before.status {
+            crate::edge_cache::purge([crate::edge_cache::tags::PROFILES]);
+            // And what shows it by its id, as a reference to it does.
+            let profile: Result<Option<uuid::Uuid>, _> =
+                sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1 AND kind = 4")
+                    .bind(id)
+                    .fetch_optional(&self.inner.pool)
+                    .await;
+            match profile {
+                Ok(profile) => {
+                    crate::edge_cache::purge(profile.map(crate::edge_cache::tags::item_tag));
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, user_id = %id, "pages that refer to the profile are not refreshed");
+                }
+            }
+        }
         self.dispatch_tap("tap_user_update", id, acting_user).await;
         info!(user_id = %id, "user updated");
         let before_fields = AccountFields {
@@ -899,13 +921,17 @@ impl UserService {
             .await?
             .refuse_losing(&mut tx, id, "deleting this account")
             .await?;
+        super::user_erasure::begin_end_of(&mut tx, id).await?;
         // A service account (`system`, `deleted user`, the anonymous marker) is
         // refused by what it is, read with the lock, never by its id.
-        let found: Option<(Option<String>, Uuid)> =
-            sqlx::query_as("SELECT service_kind, tenant_id FROM users WHERE id=$1 FOR UPDATE")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?;
+        // Not the whole lock yet: a writer of a new item of the account's may hold a
+        // menu and wait for its share of this row, while this waits for the menu.
+        let found: Option<(Option<String>, Uuid)> = sqlx::query_as(
+            "SELECT service_kind, tenant_id FROM users WHERE id=$1 FOR NO KEY UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some((service, site)) = found else {
             return Ok(false);
         };
@@ -937,7 +963,15 @@ impl UserService {
 
         let actor = actor_of(acting_user).filter(|a| *a != id);
         let by = if actor.is_some() { "admin" } else { "self" };
+        // Before the first item row this deletion locks, and not before the plugins
+        // are told: one that changes a link of these menus would wait for this
+        // transaction, which waits for it.
+        // Then the whole lock: no new item of the account's from here.
+        super::user_erasure::hold_whole(&mut tx, id).await?;
         super::user_erasure::plugin_rows(&mut tx, id, &requests).await?;
+        // The person's profile goes whatever becomes of their posts, and before
+        // these are handed on.
+        crate::content::profile_kind::delete_of(&mut tx, id).await?;
         let item_service = self.inner.tap_services.item_service();
         if reassign {
             User::reattribute_content(&mut tx, id).await?;

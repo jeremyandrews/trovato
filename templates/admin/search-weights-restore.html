@@ -1,0 +1,20 @@
+{% extends "page--admin.html" %}
+
+{% block page_title %}{{ t(s="Go back to the shipped weights of {name}", name=content_type.label) }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Check what will happen before going on.") }}</p>{% endblock page_intro %}
+
+{% block content %}
+<div class="admin-card confirm">
+    <p class="confirm__question">{{ t(s="Go back to the search weights this content type came with? Every weight this site set or removed is lost.") }}</p>
+    {% if shipped %}
+    <p>{{ t(s="These fields have a weight then:") }}</p>
+    <ul>
+        {% for weight in shipped %}<li>{{ weight.label }}: {{ weight.weight }}</li>{% endfor %}
+    </ul>
+    {% else %}
+    <p>{{ t(s="No field has a weight of its own then.") }}</p>
+    {% endif %}
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+    <p><a href="/admin/structure/types/{{ content_type.machine_name }}/search">{{ t(s="Cancel") }}</a></p>
+</div>
+{% endblock content %}
