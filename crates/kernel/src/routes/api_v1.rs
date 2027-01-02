@@ -17,7 +17,7 @@ use tower_sessions::Session;
 use uuid::Uuid;
 
 use super::api::{ApiRoutes, doc};
-use crate::file::service::{FileStatus, MediaScope};
+use crate::file::service::{BrowseCursor, BrowseSort, FileStatus, MediaScope};
 use crate::pagination::{Page, PageParams};
 use crate::state::AppState;
 
@@ -81,11 +81,14 @@ pub fn kernel_api_for(upload_body_limit: usize) -> ApiRoutes {
         .get(
             "/media/browse",
             browse_media,
-            doc("Browse the media library")
+            doc("Browse the media library by cursor: each file with its media item's `media_id`, `type`, `alt` and `decorative`, and `next`")
                 .query("type", "`image`, `document` or `all` (default)")
                 .query("q", "Case-insensitive filename search")
                 .query("sort", "`newest` (default), `oldest`, `name` or `size`")
-                .paged(24, 100),
+                .query("after", "The `next` of the page before")
+                .query("page", "Only 1; a higher page answers 400: follow `next` with `after`")
+                .query("per_page", "Entries per page (default 24, max 100)")
+                .query("limit", "Alias of per_page"),
         )
         .get(
             "/page-builder/components",
@@ -446,6 +449,18 @@ struct MediaItem {
     thumbnail_url: Option<String>,
     /// Upload timestamp (Unix epoch).
     created: i64,
+    /// The media item that owns the file, when one does.
+    media_id: Option<Uuid>,
+    /// That media item's type.
+    #[serde(rename = "type")]
+    media_type: Option<String>,
+    /// What the media item says its picture shows: its words, `""` when it
+    /// is marked decorative, `null` when nobody has said or the viewer may
+    /// not read it.
+    alt: Option<String>,
+    /// Whether the media item is marked decorative, for a viewer who may
+    /// read it.
+    decorative: bool,
 }
 
 /// Autocomplete endpoint for CategoryReference fields: the tag picker.
@@ -501,15 +516,25 @@ async fn autocomplete_tags(
         }
     }
 }
-/// Browse the media library with filtering, search, and pagination.
+/// Browse the media library with filtering, search, and a cursor.
 ///
-/// `GET /api/v1/media/browse?page=1&per_page=24&type=image&q=logo&sort=newest`
+/// `GET /api/v1/media/browse?per_page=24&type=image&q=logo&sort=newest&after=<next>`
 ///
 /// Query parameters:
-/// - `page`, `per_page` — the page ([`PageParams`]; default 24, max 100)
+/// - `per_page` — the page's size (default 24, max 100)
+/// - `after` — the `next` of the page before; absent for the first page
+/// - `page` — only `1`; a higher page answers 400, as does an `offset`
+///   above 0: the list is read by cursor (BG15 part 8)
 /// - `type` — MIME type prefix filter: `image`, `document`, or `all` (default)
 /// - `q` — case-insensitive filename search
 /// - `sort` — `newest` (default), `oldest`, `name`, `size`
+///
+/// Each entry is a file, as before (`id` is the file's, `url` its address),
+/// with what the media item that owns it says: `media_id`, `type`, `alt` and
+/// `decorative`, all four only where the viewer may view that media item and
+/// the last two only where they may read those fields.
+/// Beside `data`, `total`, `page` and `per_page`, `next` is the cursor of the
+/// page after, `null` on the last.
 async fn browse_media(
     State(state): State<AppState>,
     session: Session,
@@ -522,10 +547,26 @@ async fn browse_media(
         Ok(user) => user,
         Err(refusal) => return refusal.into_response(),
     };
+    let bad = |message: &str| {
+        crate::error::AppError::with_status(StatusCode::BAD_REQUEST, message).into_response()
+    };
+    if paging.page.is_some_and(|page| page > 1) || paging.offset.is_some_and(|offset| offset > 0) {
+        return bad("The media list is read by cursor: follow `next` with `after`.");
+    }
+    let sort = BrowseSort::of_word(params.get("sort").map(String::as_str).unwrap_or("newest"));
+    let after = match params.get("after").filter(|token| !token.is_empty()) {
+        None => None,
+        Some(token) => match BrowseCursor::parse(sort, token) {
+            Some(cursor) => Some(cursor),
+            None => return bad("`after` names no place in this sort."),
+        },
+    };
 
     // File administrators browse every file, as on the admin file screens;
     // everyone else sees their own uploads and the files an item they may
-    // view references, on the stages the request reads (B437).
+    // view references, on the stages the request reads (B437). A holder of
+    // `access media overview`, `edit any media` or `administer media` sees
+    // every media item's file, published or not (`MediaViewer`).
     let viewer = crate::routes::helpers::user_context_for(&state, &user).await;
     let scope = if crate::file::administers_files(&viewer) {
         MediaScope::All
@@ -539,8 +580,13 @@ async fn browse_media(
         MediaScope::VisibleTo(state.items().media_viewer(&viewer, &stages).await)
     };
 
-    let window = paging.window(24, 100);
-    let sort = params.get("sort").map(String::as_str).unwrap_or("newest");
+    // `page` is 1, so the window's offset is 0.
+    let window = PageParams {
+        page: None,
+        offset: None,
+        ..paging
+    }
+    .window(24, 100);
     let search = params.get("q").map(String::as_str);
 
     // Map the `type` parameter to a MIME prefix
@@ -549,6 +595,14 @@ async fn browse_media(
         Some("document") => Some("application/"),
         _ => None,
     };
+    let failed = |e: anyhow::Error, what: &str| {
+        tracing::error!(error = %format!("{e:#}"), "{what}");
+        crate::error::AppError::with_status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to browse media",
+        )
+        .into_response()
+    };
 
     let total = match state
         .files()
@@ -556,44 +610,95 @@ async fn browse_media(
         .await
     {
         Ok(t) => t,
-        Err(e) => {
-            tracing::error!(error = %e, "failed to count media");
-            return crate::error::AppError::with_status(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to browse media",
-            )
-            .into_response();
-        }
+        Err(e) => return failed(e, "failed to count media"),
     };
 
-    let files = match state
+    let (files, next) = match state
         .files()
-        .list_filtered_media(
+        .browse_media(
             Some(FileStatus::Permanent),
             mime_prefix,
             search,
             &scope,
             sort,
+            after.as_ref(),
             window.per_page,
-            window.offset,
         )
         .await
     {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::error!(error = %e, "failed to list media");
-            return crate::error::AppError::with_status(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to browse media",
-            )
-            .into_response();
-        }
+        Ok(found) => found,
+        Err(e) => return failed(e, "failed to list media"),
     };
+
+    // A file a viewer may browse can belong to a media item they may not
+    // view: a file administrator sees every file, and a file an item uses
+    // is not its media item. Who does not see every media item learns of
+    // the media item only where the media rule lets them view it.
+    let files = if crate::access::media::sees_all_media(&crate::access::ViewerFacts::of(&viewer)) {
+        files
+    } else {
+        let ids: Vec<Uuid> = files.iter().filter_map(|f| f.media_id).collect();
+        let owners = match crate::models::Item::find_by_ids(state.db(), &ids).await {
+            Ok(owners) => owners,
+            Err(e) => return failed(e, "failed to load the media items of browsed files"),
+        };
+        let mut viewable = std::collections::HashSet::new();
+        for owner in &owners {
+            match state.items().check_access(owner, "view", &viewer).await {
+                Ok(true) => {
+                    viewable.insert(owner.id);
+                }
+                Ok(false) => {}
+                Err(e) => return failed(e, "failed to decide a browsed file's media item"),
+            }
+        }
+        files
+            .into_iter()
+            .map(|mut browsed| {
+                if browsed.media_id.is_some_and(|id| !viewable.contains(&id)) {
+                    browsed.media_id = None;
+                    browsed.media_type = None;
+                    browsed.alt = None;
+                    browsed.decorative = false;
+                }
+                browsed
+            })
+            .collect()
+    };
+
+    // What a media item says its picture shows comes from fields its type
+    // may keep from some viewers.
+    let mut names: Vec<String> = crate::content::media::ALT_FIELDS
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    names.push(crate::content::media::DECORATIVE_FIELD.to_string());
+    let asked: Vec<(Uuid, String, Vec<String>)> = files
+        .iter()
+        .filter_map(|f| Some((f.media_id?, f.media_type.clone()?, names.clone())))
+        .collect();
+    let decisions = state
+        .items()
+        .field_access_decisions_page(&viewer, &asked, "view", &Default::default())
+        .await;
+    let readable: HashMap<Uuid, bool> = asked
+        .iter()
+        .zip(&decisions)
+        .map(|((id, _, names), may)| {
+            (
+                *id,
+                names
+                    .iter()
+                    .all(|name| may.get(name).copied().unwrap_or(false)),
+            )
+        })
+        .collect();
 
     let storage = state.files().storage();
     let items: Vec<MediaItem> = files
-        .iter()
-        .map(|f| {
+        .into_iter()
+        .map(|browsed| {
+            let f = &browsed.file;
             let url = storage.public_url(&f.uri);
             // The versioned address: an edit to the style changes it.
             let thumbnail_url = if f.filemime.starts_with("image/") {
@@ -604,6 +709,10 @@ async fn browse_media(
             } else {
                 None
             };
+            let shown = browsed
+                .media_id
+                .and_then(|id| readable.get(&id).copied())
+                .unwrap_or(false);
             MediaItem {
                 id: f.id.to_string(),
                 filename: f.filename.clone(),
@@ -612,11 +721,28 @@ async fn browse_media(
                 url,
                 thumbnail_url,
                 created: f.created,
+                media_id: browsed.media_id,
+                media_type: browsed.media_type.clone(),
+                alt: browsed.alt.clone().filter(|_| shown),
+                decorative: shown && browsed.decorative,
             }
         })
         .collect();
 
-    Json(Page::new(items, u64::try_from(total).unwrap_or(0), window)).into_response()
+    Json(BrowsePage {
+        page: Page::new(items, u64::try_from(total).unwrap_or(0), window),
+        next: next.map(|cursor| cursor.token()),
+    })
+    .into_response()
+}
+
+/// A page of the browse API: [`Page`]'s keys, and the cursor of the next.
+#[derive(Debug, Serialize)]
+struct BrowsePage {
+    #[serde(flatten)]
+    page: Page<MediaItem>,
+    /// The `after` of the page after this one; `null` on the last.
+    next: Option<String>,
 }
 
 // -------------------------------------------------------------------------
