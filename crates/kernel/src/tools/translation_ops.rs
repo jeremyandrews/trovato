@@ -179,6 +179,12 @@ fn item_translation_save() -> Tool {
             (None, None) => String::new(),
         };
         let named = match input.title.trim() {
+            "" if item.kind != crate::content::kind::PROFILE_CODE => {
+                return Err(ToolError::invalid(
+                    "/title",
+                    TranslationRefused::Title.to_string(),
+                ));
+            }
             "" => String::new(),
             title => format!(": \"{title}\""),
         };

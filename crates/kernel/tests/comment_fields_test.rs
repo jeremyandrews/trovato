@@ -650,6 +650,13 @@ fn a_value_of_another_kind_is_refused_however_a_comment_is_written() {
                     assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{what}");
                     let expected = (name.to_string(), "shape".to_string());
                     assert!(codes(&answer.json()).contains(&expected), "{what}");
+                    // A list, or one value, where the other is asked for is told of.
+                    let said = match (name, value.is_array()) {
+                        ("laps", false) => "takes a list of values",
+                        ("rating", true) => "takes one value, not a list",
+                        _ => "a value of this shape is not",
+                    };
+                    assert!(answer.html.contains(said), "{what}");
                 }
             }
         }
@@ -1038,6 +1045,56 @@ async fn commenter_of(site: &common::own_site::OwnSite) -> String {
     let response = app.request(login).await;
     assert_eq!(response.status(), StatusCode::OK, "sign in on the site");
     common::extract_cookies(&response)
+}
+
+/// A filter of a gather of comments offers on each site the values of its own, whichever
+/// site asked first, where the type and the gather are the network's.
+#[test]
+fn a_filter_of_comments_offers_the_values_of_its_own_site() {
+    run_test(async {
+        let app = common::own_site::host_app();
+        let sites = [
+            common::own_site::own_site("p10one").await,
+            common::own_site::own_site("p10two").await,
+        ];
+        let comments = comment_type(app, &[text("place", "Place")]).await;
+        let host_name = host_type(app, Some(&comments)).await;
+        let places = ["Ameland", "Borkum"];
+        for (site, place) in sites.iter().zip(places) {
+            let host = site.within(host_of(app, &host_name, "bg11p10 site")).await;
+            sqlx::query(
+                "INSERT INTO item (id, type, kind, title, fields, status, author_id, created, \
+                                   changed, tenant_id, host_id, thread) \
+                 SELECT gen_random_uuid(), $2, 1, '', $3, 1, author_id, 0, 0, tenant_id, id, '11' \
+                 FROM item WHERE id = $1",
+            )
+            .bind(host)
+            .bind(&comments)
+            .bind(json!({ "place": place }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        }
+        let definition = serde_json::from_value(json!({
+            "base_table": "item", "item_type": comments, "kinds": ["comment"]
+        }))
+        .unwrap();
+        let mut visitor = trovato_kernel::tap::UserContext::anonymous();
+        visitor.permissions = vec!["access content".to_string()];
+        for _ in 0..2 {
+            for (site, place) in sites.iter().zip(places) {
+                let offered = site.within(async {
+                    let gather = app.state.gather();
+                    let live = [trovato_kernel::models::stage::LIVE_STAGE_ID];
+                    let access = gather.facet_access(&definition, &visitor, &live).await?;
+                    gather
+                        .fetch_distinct_values("fields.place", &comments, &access)
+                        .await
+                });
+                assert_eq!(offered.await.unwrap().values, [place]);
+            }
+        }
+    });
 }
 
 /// A page of 50 comments with fields, one of them a link to another item, runs

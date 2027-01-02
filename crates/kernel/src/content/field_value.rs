@@ -1031,13 +1031,20 @@ pub fn check_kinds(
             if stored == Some(value) || is_of_kind(field, value, stored) {
                 return None;
             }
-            Some(crate::content::field_values::FieldValueError::on_field(
-                name,
-                format!(
-                    "{}: a value of this shape is not a {}.",
-                    field.label,
+            let label = &field.label;
+            let message = match (
+                crate::content::field_values::stores_a_list(field),
+                value.is_array(),
+            ) {
+                (true, false) => format!("{label} takes a list of values."),
+                (false, true) => format!("{label} takes one value, not a list."),
+                _ => format!(
+                    "{label}: a value of this shape is not a {}.",
                     type_name(&field.field_type)
                 ),
+            };
+            Some(crate::content::field_values::FieldValueError::on_field(
+                name, message,
             ))
         })
         .collect()

@@ -1163,6 +1163,10 @@ impl GatherService {
     /// Maximum number of distinct values returned by [`Self::fetch_distinct_values`].
     pub const DISTINCT_VALUES_LIMIT: usize = 200;
 
+    /// The most values that are asked for one by one, in order, for a list whose viewer may
+    /// not be shown all of them ([`FacetAccess`]).
+    const CANDIDATES_LIMIT: usize = 1_000;
+
     /// `values`, read one past [`Self::DISTINCT_VALUES_LIMIT`], cut to it.
     fn option_values(mut values: Vec<String>) -> OptionValues {
         let more = values.len() > Self::DISTINCT_VALUES_LIMIT;
@@ -1181,12 +1185,210 @@ impl GatherService {
         access: &FacetAccess,
     ) -> Option<(Option<Uuid>, String)> {
         let (rows, shareable) = access.rows_by([field.strip_prefix("fields.").unwrap_or(field)]);
-        shareable.then(|| {
-            (
-                crate::tenant_scope::tenant(),
-                format!("{what}::{item_type}::{field}::{rows}"),
+        shareable.then(|| Self::cache_key_of(what, item_type, field, &rows))
+    }
+
+    /// The key of a list read by `rows` on the request's site.
+    fn cache_key_of(
+        what: &str,
+        item_type: &str,
+        field: &str,
+        rows: &str,
+    ) -> (Option<Uuid>, String) {
+        (
+            crate::tenant_scope::tenant(),
+            format!("{what}::{item_type}::{field}::{rows}"),
+        )
+    }
+
+    /// Of the values comments hold in `key`, those one comment the viewer is shown holds,
+    /// under `access` and the other active filters (`eq_scope`, `tag_scope`): at most
+    /// `limit` and one more, in order. `tags` reads the elements of a list and not one
+    /// value.
+    ///
+    /// The values are read over the comments of the type and the site, which the viewer
+    /// need not be shown, and kept as a shareable list is when no filter is active. Each
+    /// is then asked for under the whole rule, and the first comment that holds it ends
+    /// the question. What is read first leaves this function in no answer, error or log.
+    #[allow(clippy::too_many_arguments)] // each is a distinct input of one question
+    async fn values_shown(
+        &self,
+        item_type: &str,
+        key: &str,
+        tags: bool,
+        eq_scope: &[(String, String)],
+        tag_scope: &[(String, Vec<String>)],
+        access: &FacetAccess,
+        limit: Option<usize>,
+    ) -> Result<Vec<String>> {
+        let of_type = if item_type.is_empty() {
+            "TRUE".to_string()
+        } else {
+            format!("type = '{item_type}'")
+        };
+        // (`scope` has the site's filter too.)
+        let (scope, binds) = self.facet_scope_sql(item_type, eq_scope, tag_scope);
+        let fields: Vec<&str> = Self::facet_fields(key, eq_scope, tag_scope).collect();
+        let (list, text) = (
+            self.item_reader(item_type, key, FieldKind::List),
+            self.item_reader(item_type, key, FieldKind::Text),
+        );
+        let values_of = |rows: &str| {
+            if tags {
+                Self::tags_sql(&list, &of_type, &format!("{rows}{scope}"))
+            } else {
+                let rows = format!("{rows}{scope}");
+                self.distinct_sql(item_type, key, &rows, Self::CANDIDATES_LIMIT)
+            }
+        };
+
+        let rows = access.candidate_rows(fields.iter().copied());
+        // The filters are the request's: lists under them would fill the cache.
+        let cache_key = (eq_scope.is_empty() && tag_scope.is_empty()).then(|| {
+            let what = if tags { "tags asked" } else { "values asked" };
+            Self::cache_key_of(what, item_type, key, &rows)
+        });
+        let candidates = match self.cached_options(cache_key.as_ref()) {
+            Some(cached) => cached,
+            None => {
+                let values = self.read_options(access, values_of(&rows), &binds);
+                let read = Arc::new(OptionValues {
+                    values: values.await?,
+                    more: false,
+                });
+                if let Some(cache_key) = cache_key {
+                    self.distinct_values_cache.insert(cache_key, read.clone());
+                }
+                read
+            }
+        };
+        // The viewer's own, which nobody else is told of, are kept nowhere.
+        let mut asked = candidates.values.clone();
+        if let Some(own) = access.own_rows(fields.iter().copied()) {
+            let own = self.read_options(access, values_of(&own), &binds).await?;
+            let new = own.into_iter().filter(|v| !candidates.values.contains(v));
+            asked.extend(new.collect::<Vec<_>>());
+        }
+        if asked.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let holds = if tags {
+            format!("{list} ? o.v")
+        } else {
+            format!("{text} = o.v")
+        };
+        let rows = access.option_rows(fields);
+        let n = binds.len() + 1;
+        // The limit is on the values as they come, not in an order, so that it ends the
+        // questions.
+        let limit = limit.map_or(String::new(), |limit| format!(" LIMIT {}", limit + 1));
+        let sql = format!(
+            "SELECT s.v FROM (SELECT o.v FROM unnest(${n}::text[]) AS o(v) \
+             WHERE (SELECT 1 FROM item WHERE {of_type} AND {holds}{rows}{scope} LIMIT 1) \
+               IS NOT NULL{limit}) AS s ORDER BY 1"
+        );
+        let mut tx = self.begin_options(access).await?;
+        let mut query = sqlx::query_scalar(AssertSqlSafe(sql));
+        for value in binds {
+            query = query.bind(value);
+        }
+        query
+            .bind(&asked)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(Self::options_error)
+    }
+
+    /// A transaction whose statements end when the time of `access`'s lists does.
+    async fn begin_options(
+        &self,
+        access: &FacetAccess,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+        let mut tx = self.pool.begin().await.context("failed to begin")?;
+        if let Some(left) = access.time_left() {
+            // Zero is no limit to the database.
+            let left = left.as_millis();
+            anyhow::ensure!(left > 0, "the time for the choices of this page is over");
+            sqlx::query(AssertSqlSafe(format!(
+                "SET LOCAL statement_timeout = '{left}ms'"
+            )))
+            .execute(&mut *tx)
+            .await
+            .context("failed to set the time limit")?;
+        }
+        Ok(tx)
+    }
+
+    /// The values `sql` reads with `binds`, in the time of `access`'s lists.
+    async fn read_options(
+        &self,
+        access: &FacetAccess,
+        sql: String,
+        binds: &[String],
+    ) -> Result<Vec<String>> {
+        let mut tx = self.begin_options(access).await?;
+        let mut query = sqlx::query_scalar(AssertSqlSafe(sql));
+        for value in binds {
+            query = query.bind(value);
+        }
+        query.fetch_all(&mut *tx).await.map_err(Self::options_error)
+    }
+
+    /// What a statement of an option list failed by, in words for the log, which the
+    /// database's own could bring a value into.
+    fn options_error(error: sqlx::Error) -> anyhow::Error {
+        let code = error.as_database_error().and_then(|e| e.code());
+        match code.as_deref() {
+            Some("57014") => anyhow::anyhow!("the time for the choices of this page is over"),
+            Some(code) => anyhow::anyhow!("failed to read the choices ({code})"),
+            None => anyhow::anyhow!("failed to read the choices"),
+        }
+    }
+
+    /// The distinct values of `key` of the items of `item_type` that `rows` admits, in
+    /// order, at most `limit`.
+    fn distinct_sql(&self, item_type: &str, key: &str, rows: &str, limit: usize) -> String {
+        let reader = self.item_reader(item_type, key, FieldKind::Text);
+        if self.field_served(item_type, key, FieldKind::Text) {
+            // A walk down the field's index, one step per distinct value: each
+            // step finds the next value above the last that an item the viewer
+            // may open holds, so a field with 12 values costs 12 index probes,
+            // not a read of every item.
+            format!(
+                "WITH RECURSIVE o(v) AS ( \
+                   (SELECT {reader} FROM item WHERE type = '{item_type}'{rows} \
+                      AND {reader} > '' ORDER BY 1 LIMIT 1) \
+                   UNION ALL \
+                   SELECT (SELECT {reader} FROM item WHERE type = '{item_type}'{rows} \
+                             AND {reader} > o.v ORDER BY 1 LIMIT 1) \
+                   FROM o WHERE o.v IS NOT NULL) \
+                 SELECT v FROM o WHERE v IS NOT NULL LIMIT {limit}"
             )
-        })
+        } else {
+            format!(
+                "SELECT DISTINCT {reader} \
+                 FROM item \
+                 WHERE type = '{item_type}'{rows} \
+                   AND {reader} IS NOT NULL \
+                   AND {reader} <> '' \
+                 ORDER BY 1 \
+                 LIMIT {limit}"
+            )
+        }
+    }
+
+    /// The distinct elements of `list`, a reader of `item`, over the items `of_type`
+    /// that `rows` admits.
+    fn tags_sql(list: &str, of_type: &str, rows: &str) -> String {
+        format!(
+            "SELECT DISTINCT t.value \
+             FROM item \
+             CROSS JOIN LATERAL jsonb_array_elements_text(\
+                CASE WHEN jsonb_typeof({list}) = 'array' THEN {list} ELSE '[]'::jsonb END\
+             ) AS t(value) \
+             WHERE {of_type}{rows}"
+        )
     }
 
     /// The cached options under `key`, when there is a key and an entry.
@@ -1249,37 +1451,16 @@ impl GatherService {
             return Ok(Arc::default());
         }
 
-        let reader = self.item_reader(item_type, jsonb_key, FieldKind::Text);
-        let indexed = self.field_served(item_type, jsonb_key, FieldKind::Text);
+        if access.asks_each() {
+            let limit = Some(Self::DISTINCT_VALUES_LIMIT);
+            let shown = self.values_shown(item_type, jsonb_key, false, &[], &[], access, limit);
+            return Ok(Arc::new(Self::option_values(shown.await?)));
+        }
+
         let rows = access.option_rows([jsonb_key]);
-        let sql = if indexed {
-            // A walk down the field's index, one step per distinct value: each
-            // step finds the next value above the last that an item the viewer
-            // may open holds, so a field with 12 values costs 12 index probes,
-            // not a read of every item.
-            format!(
-                "WITH RECURSIVE o(v) AS ( \
-                   (SELECT {reader} FROM item WHERE type = '{item_type}'{tenant}{rows} \
-                      AND {reader} > '' ORDER BY 1 LIMIT 1) \
-                   UNION ALL \
-                   SELECT (SELECT {reader} FROM item WHERE type = '{item_type}'{tenant}{rows} \
-                             AND {reader} > o.v ORDER BY 1 LIMIT 1) \
-                   FROM o WHERE o.v IS NOT NULL) \
-                 SELECT v FROM o WHERE v IS NOT NULL LIMIT $1"
-            )
-        } else {
-            format!(
-                "SELECT DISTINCT {reader} \
-                 FROM item \
-                 WHERE type = '{item_type}'{tenant}{rows} \
-                   AND {reader} IS NOT NULL \
-                   AND {reader} <> '' \
-                 ORDER BY 1 \
-                 LIMIT $1"
-            )
-        };
+        let limit = Self::DISTINCT_VALUES_LIMIT + 1;
+        let sql = self.distinct_sql(item_type, jsonb_key, &format!("{tenant}{rows}"), limit);
         let values: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sql))
-            .bind(Self::DISTINCT_VALUES_LIMIT as i64 + 1)
             .fetch_all(&self.pool)
             .await
             .context("failed to fetch distinct field values")?;
@@ -1385,6 +1566,14 @@ impl GatherService {
         };
         if !is_valid_field_name(jsonb_key) {
             return Ok(Arc::default());
+        }
+
+        if access.asks_each() {
+            let limit = Some(Self::DISTINCT_VALUES_LIMIT);
+            let shown = self.values_shown(
+                item_type, jsonb_key, false, &eq_scope, &tag_scope, access, limit,
+            );
+            return Ok(Arc::new(Self::option_values(shown.await?)));
         }
 
         // Every key is validated by is_valid_field_name and the type by
@@ -1556,6 +1745,13 @@ impl GatherService {
             .build_facet_scope(all_exposed, exclude_field, active)
             .await?;
 
+        if access.asks_each() {
+            let shown = self.values_shown(
+                item_type, jsonb_key, true, &eq_scope, &tag_scope, access, None,
+            );
+            return Ok(parse(&shown.await?));
+        }
+
         let cache_key = (eq_scope.is_empty() && tag_scope.is_empty())
             .then(|| Self::options_cache_key("tags", item_type, jsonb_key, access))
             .flatten();
@@ -1573,14 +1769,7 @@ impl GatherService {
         };
         // key validated by is_valid_field_name above
         let list = self.item_reader(item_type, jsonb_key, FieldKind::List);
-        let sql = format!(
-            "SELECT DISTINCT t.value \
-             FROM item \
-             CROSS JOIN LATERAL jsonb_array_elements_text(\
-                CASE WHEN jsonb_typeof({list}) = 'array' THEN {list} ELSE '[]'::jsonb END\
-             ) AS t(value) \
-             WHERE {of_type}{rows}{scope}"
-        );
+        let sql = Self::tags_sql(&list, &of_type, &format!("{rows}{scope}"));
 
         let mut q = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql));
         for value in binds {

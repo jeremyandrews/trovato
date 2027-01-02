@@ -386,7 +386,9 @@ does not add is a 400. A value that breaks a field's constraints is a 422 whose
 for an item, and a field the caller may not write is refused.
 
 A value of another kind than its field's is a 422 with the code `shape`: a whole
-number is a JSON number, `4`, not `"4"` or `3.7`. A value the comment holds already
+number is a JSON number, `4`, not `"4"` or `3.7`. A field that takes several values
+takes a list, also of one, `[4]`, and a field that takes one value no list. `null`
+empties a field. A value the comment holds already
 and an edit sends again is not judged.
 
 **Response (200):** Comment object.

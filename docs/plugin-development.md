@@ -633,7 +633,9 @@ as well. A request whose `If-None-Match` (or, without one, `If-Modified-Since`)
 still matches gets `304 Not Modified` before terms are loaded or anything is
 rendered. A feed of profiles, comments or any other kind than content sends no
 `Last-Modified`, as nothing records when a field was closed to somebody: without an
-`If-None-Match` it is always answered in full. The query itself still runs, as the viewer, because that is what
+`If-None-Match` it is always answered in full. A feed of content asked by
+`If-Modified-Since` alone still answers `304` after a field was closed to its reader,
+until an entry or the gather changes; the `ETag` tells of it at once. The query itself still runs, as the viewer, because that is what
 decides what the viewer may see. An anonymous response is
 `Cache-Control: public, max-age=300`; a response to a signed-in session is
 `private, no-cache`, since it ran with that viewer's access.
