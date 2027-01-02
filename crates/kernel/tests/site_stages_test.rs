@@ -26,6 +26,7 @@ use menu_sites::{
     seed_site, suffix,
 };
 use serde_json::{Value, json};
+use trovato_kernel::cache::generation::{self, CacheKind};
 use trovato_kernel::config_storage::{DirectConfigStorage, yaml as config_yaml};
 use trovato_kernel::import::import;
 use trovato_kernel::models::role::well_known::AUTHENTICATED_ROLE_ID;
@@ -277,7 +278,10 @@ struct Work {
 }
 
 async fn item(place: &Place, stage: Uuid, title: &str, body: &str) -> Uuid {
-    let id = Uuid::now_v7();
+    item_as(Uuid::now_v7(), place, stage, title, body).await
+}
+
+async fn item_as(id: Uuid, place: &Place, stage: Uuid, title: &str, body: &str) -> Uuid {
     sqlx::query(
         "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, stage_id, \
                            language, item_group_id, tenant_id) \
@@ -323,7 +327,10 @@ async fn version(place: &Place, item: Uuid, stage: Option<Uuid>, title: &str, bo
 }
 
 async fn alias(place: &Place, stage: Uuid, source: &str, address: &str) -> Uuid {
-    let id = Uuid::now_v7();
+    alias_as(Uuid::now_v7(), place, stage, source, address).await
+}
+
+async fn alias_as(id: Uuid, place: &Place, stage: Uuid, source: &str, address: &str) -> Uuid {
     sqlx::query(
         "INSERT INTO url_alias (id, source, alias, language, stage_id, created, tenant_id) \
          VALUES ($1, $2, $3, 'en', $4, 1000, $5)",
@@ -340,13 +347,17 @@ async fn alias(place: &Place, stage: Uuid, source: &str, address: &str) -> Uuid 
 }
 
 async fn link(place: &Place, stage: Uuid, path: &str, title: &str) -> Uuid {
+    link_as(Uuid::now_v7(), place, stage, path, title).await
+}
+
+async fn link_as(id: Uuid, place: &Place, stage: Uuid, path: &str, title: &str) -> Uuid {
     let link = common::menu_links::Link {
+        id,
         stage_id: stage,
         created: 1000,
         changed: 1000,
         ..common::menu_links::Link::new(place.tenant, "main", path, title)
     };
-    let id = link.id;
     common::menu_links::put(&app().db, &[link]).await;
     id
 }
@@ -935,6 +946,383 @@ fn publishing_on_one_site_touches_no_other() {
     });
 }
 
+/// Until somebody waits for what `pid` holds.
+async fn until_waited_for(pid: i32) {
+    for _ in 0..600 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+             WHERE datname = current_database() AND $1 = ANY (pg_blocking_pids(pid)))",
+        )
+        .bind(pid)
+        .fetch_one(&app().db)
+        .await
+        .unwrap();
+        if waiting {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("nobody waits for what {pid} holds");
+}
+
+/// A transaction with its server process, to hold something others wait for.
+async fn holder() -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
+    let mut tx = app().db.begin().await.unwrap();
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    (tx, pid)
+}
+
+/// Long enough for any answer that waits for nobody.
+const AT_ONCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[test]
+fn a_publish_waits_for_no_other_sites_publish() {
+    run_test(async {
+        // It holds the lock the main site's publishes take.
+        let _beside = BESIDE.write().await;
+        let (a, b, main) = (
+            Place::of(&seed_site("wait-a").await).await,
+            Place::of(&seed_site("wait-b").await).await,
+            Place::main().await,
+        );
+        let (on_a, on_b) = (a.make("incoming", &[]).await, b.make("incoming", &[]).await);
+        let on_main = main.make(&format!("wait_{}", suffix()), &[]).await;
+        let held = item(&a, on_a, "Of site A", "plain").await;
+        item(&b, on_b, "Of site B", "plain").await;
+        item(&main, on_main, "Of the main site", "plain").await;
+
+        // A's publish waits for a row of A's own.
+        let (mut hold, pid) = holder().await;
+        sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE")
+            .bind(held)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let (_, others) = tokio::join!(a.publish(on_a), async {
+            until_waited_for(pid).await;
+            let others = tokio::time::timeout(AT_ONCE, async {
+                b.publish(on_b).await;
+                main.publish(on_main).await;
+            })
+            .await;
+            hold.rollback().await.unwrap();
+            others
+        });
+        others.expect("the other sites publish while site A's publish waits");
+
+        // The release before takes this lock for the main site's publishes, the only
+        // ones it runs.
+        let again = item(&main, on_main, "Of the main site, again", "plain").await;
+        item(&a, on_a, "Of site A, again", "plain").await;
+        let (mut hold, pid) = holder().await;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('stage_publish'))")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let (_, others) = tokio::join!(main.publish(on_main), async {
+            until_waited_for(pid).await;
+            let others = tokio::time::timeout(AT_ONCE, a.publish(on_a)).await;
+            hold.rollback().await.unwrap();
+            others
+        });
+        others.expect("a site publishes beside the release before");
+        let stage: Uuid = sqlx::query_scalar("SELECT stage_id FROM item WHERE id = $1")
+            .bind(again)
+            .fetch_one(&app().db)
+            .await
+            .unwrap();
+        assert_eq!(stage, LIVE_STAGE_ID);
+    });
+}
+
+#[test]
+fn a_discard_waits_for_no_other_sites_rows() {
+    run_test(async {
+        let _beside = BESIDE.read().await;
+        let (a, b) = (
+            Place::of(&seed_site("discard-a").await).await,
+            Place::of(&seed_site("discard-b").await).await,
+        );
+        let on_a = a.make("incoming", &[]).await;
+        let of_b = item(&b, LIVE_STAGE_ID, "Of site B", "plain").await;
+        link(
+            &b,
+            LIVE_STAGE_ID,
+            &format!("/item/{of_b}"),
+            "To a page of B",
+        )
+        .await;
+        let (mut hold, _) = holder().await;
+        for lock in [
+            "SELECT 1 FROM item WHERE id = $1 FOR UPDATE",
+            "SELECT 1 FROM menu m JOIN item i ON i.id = $1 AND m.tenant_id = i.tenant_id \
+             FOR UPDATE OF m",
+        ] {
+            let held = sqlx::query(lock)
+                .bind(of_b)
+                .execute(&mut *hold)
+                .await
+                .unwrap();
+            assert!(held.rows_affected() > 0, "premise: {lock}");
+        }
+        for what in ["revision", "item", "menu_link", "deletion:item"] {
+            let ask = async |id: Uuid| {
+                let (status, body) = tokio::time::timeout(
+                    AT_ONCE / 4,
+                    a.json(
+                        "POST",
+                        &format!("/api/v1/stages/{on_a}/discard"),
+                        Some(json!({ "entity": format!("{what}:{id}") })),
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{what}: a discard waits for another site's rows"));
+                (status, said(&body, id))
+            };
+            let nobodys = ask(Uuid::now_v7()).await;
+            assert_eq!(nobodys.0, StatusCode::NOT_FOUND, "{what}");
+            assert_eq!(ask(of_b).await, nobodys, "{what}");
+        }
+        hold.rollback().await.unwrap();
+    });
+}
+
+/// The counters that empty a kind of cache for every site, once what this process sent is in.
+async fn emptied_for_all() -> Vec<(CacheKind, Option<i64>)> {
+    common::settle_cache_generations().await;
+    let redis = app().state.redis();
+    let mut now = Vec::new();
+    for kind in [CacheKind::Items, CacheKind::Categories, CacheKind::Menus] {
+        now.push((kind, generation::current(redis, kind).await));
+    }
+    now
+}
+
+/// Which of those kinds `work` empties for every site. Other test processes count in the
+/// same Redis, so it runs again until each kind was seen untouched once: one that `work`
+/// empties itself never is.
+async fn empties_for_all(mut work: impl AsyncFnMut()) -> Vec<&'static str> {
+    let mut left = vec![CacheKind::Items, CacheKind::Categories, CacheKind::Menus];
+    for _ in 0..20 {
+        let before = emptied_for_all().await;
+        work().await;
+        let after = emptied_for_all().await;
+        left.retain(|kind| {
+            before
+                .iter()
+                .zip(&after)
+                .any(|(b, a)| b.0 == *kind && b.1 != a.1)
+        });
+        if left.is_empty() {
+            break;
+        }
+    }
+    left.iter().map(|kind| kind.as_str()).collect()
+}
+
+#[test]
+fn work_in_a_sites_stage_empties_no_other_sites_caches() {
+    run_test(async {
+        // It counts what this process empties for every site.
+        let _beside = BESIDE.write().await;
+        let a = Place::of(&seed_site("caches").await).await;
+        let made = empties_for_all(async || {
+            let stage = a.make("incoming", &[]).await;
+            a.edit(
+                stage,
+                &[
+                    ("machine_name", "incoming"),
+                    ("label", "Arriving"),
+                    ("description", ""),
+                    ("visibility", "internal"),
+                    ("weight", "0"),
+                ],
+            )
+            .await;
+            saved(
+                &a.browser
+                    .submit(&format!("{STAGES}/{stage}/delete"), DELETE_FORM, &[])
+                    .await,
+            );
+        })
+        .await;
+        assert!(
+            made.is_empty(),
+            "a stage made, changed and deleted: {made:?}"
+        );
+
+        let stage = a.make("incoming", &[]).await;
+        let discard = async |entity: String| {
+            let (status, body) = a
+                .json(
+                    "POST",
+                    &format!("/api/v1/stages/{stage}/discard"),
+                    Some(json!({ "entity": entity })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        };
+        let live = item(&a, LIVE_STAGE_ID, "On Live", "plain").await;
+        let discarded = empties_for_all(async || {
+            let page = item(&a, stage, "Staged", "plain").await;
+            let pending = version(&a, live, Some(stage), "On Live", "changed").await;
+            sqlx::query(
+                "INSERT INTO stage_item_revision (stage_id, item_id, revision_id, staged_at) \
+                 VALUES ($1, $2, $3, 1000)",
+            )
+            .bind(stage)
+            .bind(live)
+            .bind(pending)
+            .execute(&app().db)
+            .await
+            .unwrap();
+            discard(format!("item:{page}")).await;
+            discard(format!("revision:{live}")).await;
+        })
+        .await;
+        assert!(
+            discarded.is_empty(),
+            "an item and a change discarded: {discarded:?}"
+        );
+
+        // What a menu may show still empties the menus, which know no site.
+        let links = empties_for_all(async || {
+            let shown = link(&a, stage, "/somewhere", "Staged link").await;
+            discard(format!("menu_link:{shown}")).await;
+        })
+        .await;
+        assert_eq!(links, ["menus"], "a menu link discarded");
+    });
+}
+
+/// The main site's `workflow.editorial` names stages by machine name. On a site it goes on
+/// for the stages the upgrade copied from the network, and not for one the site made.
+#[test]
+fn the_main_sites_workflow_moves_nothing_through_a_stage_a_site_made() {
+    run_test(async {
+        // The workflow is one setting of the install.
+        let _beside = BESIDE.write().await;
+        let site = seed_site("flow").await;
+        let a = Place::of(&site).await;
+        let main = Place::main().await;
+        let network = format!("flow_{}", suffix());
+        let on_main = main.make(&network, &[]).await;
+        let own = a.make("incoming", &[]).await;
+        let copied = a.make(&network, &[]).await;
+        sqlx::query("UPDATE site_stage SET copied_from = $2 WHERE tag_id = $1")
+            .bind(copied)
+            .bind(on_main)
+            .execute(&app().db)
+            .await
+            .unwrap();
+        let (member, _) = site
+            .member(
+                "editor",
+                &["use stages", "edit any content", "access content"],
+            )
+            .await;
+        trovato_kernel::models::SiteConfig::set(
+            &app().db,
+            "workflow.editorial",
+            json!({ "transitions": [
+                { "from": "incoming", "to": "live", "permission": "edit any content", "label": "Go" },
+                { "from": "live", "to": "incoming", "permission": "edit any content", "label": "Back" },
+                { "from": network, "to": "live", "permission": "edit any content", "label": "Go" },
+                { "from": "incoming", "to": network, "permission": "edit any content", "label": "On" },
+            ]}),
+        )
+        .await
+        .unwrap();
+        let mut moved = Vec::new();
+        for (from, to) in [
+            (own, LIVE_STAGE_ID),
+            (LIVE_STAGE_ID, own),
+            (own, copied),
+            (copied, LIVE_STAGE_ID),
+        ] {
+            let id = item(&a, from, "Going on", "plain").await;
+            let answer = call(
+                a.tenant,
+                member,
+                "item_update",
+                json!({ "id": id, "stage_id": to }),
+            )
+            .await;
+            let on: Uuid = sqlx::query_scalar("SELECT stage_id FROM item WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app().db)
+                .await
+                .unwrap();
+            assert_eq!(answer.is_ok(), on == to, "{answer:?}");
+            moved.push(on == to);
+        }
+        sqlx::query("DELETE FROM site_config WHERE key = 'workflow.editorial'")
+            .execute(&app().db)
+            .await
+            .unwrap();
+        assert_eq!(moved, [false, false, false, true]);
+    });
+}
+
+/// A deletion waits on a site's stage for a row that is gone, and another site has a row
+/// of that id since: loaded with its ids, say.
+#[test]
+fn a_publish_deletes_nothing_of_another_site() {
+    run_test(async {
+        let _beside = BESIDE.read().await;
+        let (a, b) = (
+            Place::of(&seed_site("id-a").await).await,
+            Place::of(&seed_site("id-b").await).await,
+        );
+        let on_a = a.make("incoming", &[]).await;
+        let (page, second, entry) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        deletion(on_a, "item", page).await;
+        deletion(on_a, "url_alias", second).await;
+        deletion(on_a, "menu_link", entry).await;
+        item_as(page, &b, LIVE_STAGE_ID, "Title of site B", "plain").await;
+        let own_address = format!("/id-{}", suffix());
+        let address = alias(&b, LIVE_STAGE_ID, &format!("/item/{page}"), &own_address).await;
+        let alone = item(&b, LIVE_STAGE_ID, "Another title of B", "plain").await;
+        let of_it = format!("/id-{}", suffix());
+        alias_as(second, &b, LIVE_STAGE_ID, &format!("/item/{alone}"), &of_it).await;
+        link_as(entry, &b, LIVE_STAGE_ID, "/somewhere", "Link of site B").await;
+        let (_, review) = a
+            .json("GET", &format!("/api/v1/stages/{on_a}/review"), None)
+            .await;
+        for theirs in [
+            "Title of site B",
+            "Link of site B",
+            own_address.as_str(),
+            of_it.as_str(),
+        ] {
+            assert!(
+                !review.to_string().contains(theirs),
+                "{theirs} in the review"
+            );
+        }
+        a.publish(on_a).await;
+        let left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM item WHERE id = ANY($1)) \
+                  + (SELECT count(*) FROM url_alias WHERE id = ANY($1))",
+        )
+        .bind(vec![page, alone, entry, address, second])
+        .fetch_one(&app().db)
+        .await
+        .unwrap();
+        assert_eq!(left, 5, "site B keeps what it has");
+        let waiting: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM stage_deletion WHERE stage_id = $1")
+                .bind(on_a)
+                .fetch_one(&app().db)
+                .await
+                .unwrap();
+        assert_eq!(waiting, 0, "and the records are done with");
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Another site's stage is no stage
 // ---------------------------------------------------------------------------
@@ -1155,6 +1543,19 @@ fn the_database_refuses_a_row_that_names_another_sites_stage() {
             .expect("store a version of a setting");
             id
         };
+        // A record outlives its stage.
+        let record = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO stage_publish (id, stage_id, stage_label, started, finished, \
+                 fingerprint, resolution, plan, counts, items, groups, tenant_id) \
+             VALUES ($1, $2, 'gone', 1, 1, 'f', '{}', '{}', '{}', '[]', '[]', $3)",
+        )
+        .bind(record)
+        .bind(Uuid::now_v7())
+        .bind(a.tenant)
+        .execute(&app().db)
+        .await
+        .expect("a record of a stage that is gone");
         for (table, sql, id) in [
             (
                 "item",
@@ -1210,6 +1611,21 @@ fn the_database_refuses_a_row_that_names_another_sites_stage() {
                 "config_stage_association",
                 "INSERT INTO config_stage_association (stage_id, entity_type, entity_id, target_revision_id) VALUES ($1, 'variable', 'bg57s9', $2)",
                 config,
+            ),
+            (
+                "stage_publish",
+                "INSERT INTO stage_publish (id, stage_id, stage_label, started, finished, fingerprint, resolution, plan, counts, items, groups, tenant_id) SELECT gen_random_uuid(), $1, 'x', 1, 1, 'f', '{}', '{}', '{}', '[]', '[]', tenant_id FROM item WHERE id = $2",
+                page,
+            ),
+            (
+                "stage_publish changed",
+                "UPDATE stage_publish SET stage_id = $1 WHERE id = $2",
+                record,
+            ),
+            (
+                "stage_publish undone in",
+                "UPDATE stage_publish SET undo_stage_id = $1 WHERE id = $2",
+                record,
             ),
             (
                 "file_managed",

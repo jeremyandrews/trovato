@@ -11,6 +11,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::cache::generation::{CacheKind, bump};
+use crate::gather::category_service::bump_site;
 use crate::models::tenant::DEFAULT_TENANT_ID;
 use crate::routes::helpers::is_valid_machine_name;
 use crate::tenant_scope::write_tenant;
@@ -116,6 +117,11 @@ pub struct Stage {
     /// Whether new content of the site in scope lands here when nothing names a stage.
     pub is_default: bool,
 
+    /// Whether the upgrade that gave each site its own stages copied this one from a stage
+    /// every site had.
+    #[serde(skip)]
+    pub copied: bool,
+
     /// Sort weight (category_tag.weight).
     pub weight: i16,
 
@@ -137,6 +143,7 @@ struct StageRow {
     machine_name: String,
     visibility: String,
     is_default: bool,
+    copied: bool,
     weight: i16,
     created: i64,
     changed: i64,
@@ -151,6 +158,7 @@ impl From<StageRow> for Stage {
             machine_name: row.machine_name,
             visibility: StageVisibility::from(row.visibility.as_str()),
             is_default: row.is_default,
+            copied: row.copied,
             weight: row.weight,
             created: row.created,
             changed: row.changed,
@@ -256,7 +264,7 @@ macro_rules! stage_of_site {
         concat!(
             "SELECT ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed, \
              COALESCE(s.local_name, sc.machine_name)::text AS machine_name, sc.visibility, \
-             ct.id = default_stage_of($1) AS is_default \
+             ct.id = default_stage_of($1) AS is_default, s.copied_from IS NOT NULL AS copied \
              FROM category_tag ct JOIN stage_config sc ON sc.tag_id = ct.id \
              LEFT JOIN site_stage s ON s.tag_id = ct.id \
              WHERE ct.category_id = 'stages' \
@@ -425,8 +433,8 @@ impl Stage {
         }
 
         tx.commit().await.context("failed to commit transaction")?;
-        // A stage is a tag in the `stages` category.
-        bump(CacheKind::Categories);
+        // A stage is a tag in the site's `stages` category.
+        bump_site();
         crate::gather::term_taps::inserted_id(pool, id).await;
 
         Self::find_by_id(pool, id)
@@ -476,6 +484,7 @@ impl Stage {
              ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed, \
              COALESCE(s.local_name, sc.machine_name)::text AS machine_name, sc.visibility, \
              ct.id = default_stage_of(here.site) AS is_default, \
+             s.copied_from IS NOT NULL AS copied, \
              stage_is_open_to(ct.id, here.site) AS own \
              FROM here JOIN category_tag ct ON ct.id = here.stage \
              JOIN stage_config sc ON sc.tag_id = ct.id \
@@ -617,7 +626,7 @@ impl Stage {
                     .await
                     .context("failed to reach the database")?;
                 clear_default(&mut conn, site).await?;
-                bump(CacheKind::Categories);
+                bump_site();
             }
             return Self::find_by_id(pool, id).await;
         }
@@ -669,7 +678,12 @@ impl Stage {
         }
 
         tx.commit().await.context("failed to commit transaction")?;
-        bump(CacheKind::Categories);
+        if id == LIVE_STAGE_ID {
+            // Every site's.
+            bump(CacheKind::Categories);
+        } else {
+            bump_site();
+        }
         crate::gather::term_taps::updated_id(pool, id).await;
 
         Self::find_by_id(pool, id).await
@@ -746,7 +760,7 @@ impl Stage {
         .execute(pool)
         .await
         .context("failed to delete stage")?;
-        bump(CacheKind::Categories);
+        bump_site();
         if result.rows_affected() > 0 {
             crate::gather::term_taps::deleted(id).await;
         }

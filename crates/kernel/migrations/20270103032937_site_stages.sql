@@ -262,6 +262,24 @@ $$;
 CREATE TRIGGER stage_publish_names_its_site BEFORE INSERT ON stage_publish
     FOR EACH ROW EXECUTE FUNCTION stage_publish_names_its_site();
 
+-- Its stage, and the one its undo is prepared in, are of that site, or gone. A
+-- record from before this file says no site until the third one: it is the main
+-- site's. Runs after the trigger above, which its name sorts behind.
+CREATE FUNCTION stage_publish_stage_of_its_own_site() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    site CONSTANT UUID := COALESCE(NEW.tenant_id, '0193a5a0-0001-7000-8000-000000000001');
+BEGIN
+    IF NOT stage_is_open_to(NEW.stage_id, site)
+       OR NOT stage_is_open_to(NEW.undo_stage_id, site) THEN
+        PERFORM refuse_stage_of_another_site(TG_TABLE_NAME);
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER stage_publish_stage_of_its_own_site
+    BEFORE INSERT OR UPDATE OF stage_id, undo_stage_id, tenant_id ON stage_publish
+    FOR EACH ROW EXECUTE FUNCTION stage_publish_stage_of_its_own_site();
+
 -- The site of one entry of a publish record: what the record kept says it, else
 -- the row the entry names. NULL when neither is there any more.
 CREATE FUNCTION stage_publish_entry_site(p_key TEXT, p_before JSONB) RETURNS UUID

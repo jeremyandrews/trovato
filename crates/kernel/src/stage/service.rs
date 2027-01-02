@@ -181,15 +181,23 @@ impl StageService {
             .begin()
             .await
             .context("failed to start transaction")?;
-        // One publish at a time, whatever the stage, taken before any row
-        // lock. Two publishes can lock the same Live item (both stages have
-        // a pending revision of it, or one stage published twice at once),
+        // One publish of a site at a time, whatever the stage, taken before
+        // any row lock. Two publishes can lock the same Live item (both stages
+        // have a pending revision of it, or one stage published twice at once),
         // and each would hold a share lock on it while waiting to write it:
-        // a deadlock. Serialized, the second waits here holding nothing.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('stage_publish'))")
-            .execute(&mut *tx)
-            .await
-            .context("failed to wait for other publishes")?;
+        // a deadlock. Serialized, the second waits here holding nothing. Two
+        // sites' stages have no item in common, so neither waits for the other.
+        // The main site's key is the one the release before takes.
+        let site = crate::tenant_scope::write_tenant();
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(CASE WHEN $1 THEN hashtext('stage_publish')::bigint \
+                 ELSE hashtextextended('stage_publish ' || $2::text, 0) END)",
+        )
+        .bind(site == crate::models::tenant::DEFAULT_TENANT_ID)
+        .bind(site)
+        .execute(&mut *tx)
+        .await
+        .context("failed to wait for other publishes")?;
         // A generated undo stage (B432) is published only by its undo, and
         // only while it holds what was built for it.
         let pending_undo = undo::is_pending_undo_stage(&mut tx, stage_id).await?;
@@ -500,6 +508,11 @@ impl StageService {
                  nothing on it is discarded on its own. Nothing was discarded.",
             ));
         }
+        // Nothing is locked for an entry the stage does not hold: its id may be
+        // another site's, and the answer must not wait for that site's writes.
+        if !holds(&mut tx, stage_id, &target).await? {
+            return Err(holds_no(entity_key));
+        }
         // The menus of the links that go with a staged item, before the item.
         if let DiscardTarget::Item(id) = &target {
             hold_menus_of_links_to(&mut tx, &[*id], &[], &[]).await?;
@@ -534,8 +547,9 @@ impl StageService {
             return Err(DiscardChanged { now: removed }.into());
         }
 
+        let site = crate::tenant_scope::write_tenant();
         for id in &removed.menu_links {
-            crate::models::MenuLink::delete_any_site_in(&mut tx, *id).await?;
+            crate::models::MenuLink::delete_of_site_in(&mut tx, *id, site).await?;
         }
         sqlx::query("DELETE FROM url_alias WHERE id = ANY($1) AND stage_id = $2")
             .bind(&removed.aliases)
@@ -639,8 +653,24 @@ impl StageService {
         tx.commit().await.context("failed to commit the discard")?;
 
         self.cache.invalidate_stage(stage_id).await;
-        crate::menu::invalidate_config_menus();
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+        // On a site, what is the site's, and the menus, which no cache holds by
+        // site, only when one may show something else: as after a publish.
+        use crate::cache::generation::{CacheKind, bump, bump_tenant};
+        match crate::tenant_scope::site_host_tenant() {
+            Some(site) => {
+                if !(removed.menu_links.is_empty()
+                    && removed.aliases.is_empty()
+                    && removed.deletions.is_empty())
+                {
+                    crate::menu::invalidate_config_menus();
+                }
+                bump_tenant(CacheKind::Items, site);
+            }
+            None => {
+                crate::menu::invalidate_config_menus();
+                bump(CacheKind::Items);
+            }
+        }
         self.audit
             .record(
                 "discard",
@@ -722,6 +752,37 @@ async fn delete_deletion_records(
     Ok(())
 }
 
+/// What a discard of an entry the stage does not hold is refused with.
+fn holds_no(key: &str) -> anyhow::Error {
+    StageRequestError::NotFound(format!("the stage holds no '{key}'")).into()
+}
+
+/// Whether the stage holds the item or the pending revision `target` names, read without
+/// a lock. Every other target is locked on the stage itself ([`discard_set`]).
+async fn holds(
+    tx: &mut Transaction<'_, Postgres>,
+    stage_id: Uuid,
+    target: &DiscardTarget,
+) -> Result<bool> {
+    let (sql, id) = match target {
+        DiscardTarget::Item(id) => (
+            "SELECT EXISTS (SELECT 1 FROM item WHERE stage_id = $1 AND id = $2)",
+            id,
+        ),
+        DiscardTarget::Revision(id) => (
+            "SELECT EXISTS (SELECT 1 FROM stage_item_revision WHERE stage_id = $1 AND item_id = $2)",
+            id,
+        ),
+        _ => return Ok(true),
+    };
+    sqlx::query_scalar(sql)
+        .bind(stage_id)
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await
+        .context("failed to look for the entry on the stage")
+}
+
 /// What discarding `target` from `stage_id` removes, every row on the stage
 /// (locked with `lock`). A target the stage does not hold is NotFound.
 async fn discard_set(
@@ -732,9 +793,7 @@ async fn discard_set(
     lock: bool,
 ) -> Result<DiscardPreview> {
     let lock_clause = if lock { " FOR UPDATE" } else { "" };
-    let not_found = || -> anyhow::Error {
-        StageRequestError::NotFound(format!("the stage holds no '{key}'")).into()
-    };
+    let not_found = || holds_no(key);
     let mut preview = DiscardPreview::default();
     let stage_ids = |sql: String, values: Vec<String>| {
         // The only text spliced is the constant lock clause.

@@ -16,9 +16,9 @@ sql = "insert into form_state_cache (form_build_id, form_id, state, created, upd
 count = 3
 sql = "select prefs from admin_preference where user_id = $?"
 
-["admin_content.admin.warm".statements."select:category_tag:57fab8e0"]
+["admin_content.admin.warm".statements."select:category_tag:320313c7"]
 count = 2
-sql = "select ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed, coalesce(s.local_name, sc.machine_name)::text as machine_name, sc.visibility, ct.id = default_stage_of($?) as is_default from category_tag ct join stage_config sc on sc.tag_id = ct.id left join site_stage s on s.tag_id = ct.id where ct.category_id = ? and (ct.tenant_id = $? or ct.id = ?) order by ct.weight asc, ct.label asc"
+sql = "select ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed, coalesce(s.local_name, sc.machine_name)::text as machine_name, sc.visibility, ct.id = default_stage_of($?) as is_default, s.copied_from is not null as copied from category_tag ct join stage_config sc on sc.tag_id = ct.id left join site_stage s on s.tag_id = ct.id where ct.category_id = ? and (ct.tenant_id = $? or ct.id = ?) order by ct.weight asc, ct.label asc"
 
 ["admin_content.admin.warm".statements."select:item:7b0b6160"]
 count = 1

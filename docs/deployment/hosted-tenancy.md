@@ -1060,8 +1060,10 @@ reaches another site, and another site's stage is not found there.
 - **Names are the site's.** Two sites may each have a stage `curated`. `live` is taken.
 - **From the command line**, `trovato stage --site jibnotes list`, and every other
   `trovato stage` command, works on that site's stages.
-- **The editorial workflow** (`workflow.editorial`) is one setting of the main site. Its
-  transitions apply on each site to the stages that have the names it uses.
+- **The editorial workflow** (`workflow.editorial`) is one setting of the main site. On a
+  site its transitions apply only between Live and the stages that site got from the
+  network when it was upgraded. A stage the site made itself follows none of them, also
+  under a name the workflow uses: who may publish there is who holds `publish stages`.
 - **Deleting a site** deletes its stages and what is in them.
 
 ## A site's own text formats and group types

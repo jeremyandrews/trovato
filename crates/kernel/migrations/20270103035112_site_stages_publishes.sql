@@ -156,6 +156,15 @@ BEGIN
             r.undo_stage_digest := stage_undo_digest(r.undo_stage_id);
         END IF;
         r.tenant_id := part.site;
+        -- The release before, publishing while the upgrade ran, can leave a part whose
+        -- site has no copy of the stage: to that site the stage is one that is gone.
+        IF NOT stage_is_open_to(r.stage_id, part.site) THEN
+            r.stage_id := gen_random_uuid();
+        END IF;
+        IF NOT stage_is_open_to(r.undo_stage_id, part.site) THEN
+            r.undo_stage_id := NULL;
+            r.undo_stage_digest := NULL;
+        END IF;
 
         IF part.id = part.publish_id THEN
             DELETE FROM stage_publish WHERE id = part.id;

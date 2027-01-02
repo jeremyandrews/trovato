@@ -847,6 +847,7 @@ mod tests {
             machine_name: String::new(),
             visibility,
             is_default: false,
+            copied: false,
             weight: 0,
             created: 0,
             changed: 0,

@@ -572,3 +572,73 @@ fn a_publish_made_before_is_undone_by_each_site_for_itself() {
         assert_eq!(strays(&pool).await, 0);
     });
 }
+
+/// The release before goes on publishing while the upgrade runs, a site's new stage
+/// included: each part of its records still names a stage of its own site, or none there is.
+#[test]
+fn a_publish_made_during_the_upgrade_names_no_other_sites_stage() {
+    run_test(async {
+        let db = scratch_db_migrated_before("s9_during", "site_stages_publishes").await;
+        let pool = db.pool().clone();
+        site(&pool, "main").await;
+        let a = site(&pool, "a").await;
+        let network = stage(&pool, "late", "internal", 0).await;
+        let own = Uuid::now_v7();
+        for sql in [
+            "INSERT INTO category (tenant_id, id, label) SELECT $2, 'stages', 'Stages' \
+             WHERE $1::uuid IS NOT NULL ON CONFLICT DO NOTHING",
+            "INSERT INTO category_tag (id, category_id, label, weight, created, changed, tenant_id) \
+             VALUES ($1, 'stages', 'Curated', 0, 5, 6, $2)",
+            "INSERT INTO stage_config (tag_id, machine_name, visibility) \
+             SELECT $1, 's_during', 'internal' WHERE $2::uuid IS NOT NULL",
+            "INSERT INTO site_stage (tag_id, tenant_id, local_name) VALUES ($1, $2, 'curated')",
+        ] {
+            sqlx::query(sql)
+                .bind(own)
+                .bind(a.tenant)
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let (kept, _) = item(&pool, &a, LIVE, "Of site A").await;
+        // Of an item that is gone nothing says whose it was: it is the main site's.
+        for (stage, label, items) in [
+            (own, "of the site", vec![kept, Uuid::now_v7()]),
+            (network, "of the network", vec![kept]),
+        ] {
+            let items: Vec<Value> = items
+                .iter()
+                .map(|id| json!({ "item_id": id, "title": "x", "change": "new" }))
+                .collect();
+            sqlx::query(
+                "INSERT INTO stage_publish (id, stage_id, stage_label, started, finished, \
+                     fingerprint, resolution, plan, counts, items, groups, undo) \
+                 VALUES (gen_random_uuid(), $1, $2, 9, 10, 'f', '{\"per_entity\": {}}', \
+                     '{\"steps\": [], \"conflicts\": []}', '{\"skipped\": 0}', $3, '[]', '[]')",
+            )
+            .bind(stage)
+            .bind(label)
+            .bind(Value::Array(items))
+            .execute(&pool)
+            .await
+            .expect("record a publish");
+        }
+        upgrade(&pool).await;
+        let parts: Vec<(String, bool, Option<Uuid>)> = sqlx::query_as(
+            "SELECT p.stage_label, p.tenant_id = $1, t.tenant_id FROM stage_publish p \
+             LEFT JOIN category_tag t ON t.id = p.stage_id ORDER BY 1 DESC, 2",
+        )
+        .bind(a.tenant)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            parts,
+            [
+                ("of the site".to_string(), false, None),
+                ("of the site".to_string(), true, Some(a.tenant)),
+                ("of the network".to_string(), true, None),
+            ]
+        );
+    });
+}

@@ -10967,7 +10967,11 @@ impl ItemService {
     pub async fn stage_view(&self) -> Result<Arc<StageView>> {
         let stages = Stage::list_all(&self.inner.pool).await?;
         let value = SiteConfig::get(&self.inner.pool, WORKFLOW_KEY).await?;
-        let workflow = Workflow::resolve(value.as_ref(), &stages);
+        let workflow = if crate::tenant_scope::site_host_tenant().is_some() {
+            Workflow::resolve_on_site(value.as_ref(), &stages)
+        } else {
+            Workflow::resolve(value.as_ref(), &stages)
+        };
         Ok(Arc::new(StageView { stages, workflow }))
     }
 
@@ -12004,6 +12008,7 @@ mod tests {
             machine_name: name.to_string(),
             visibility: StageVisibility::Internal,
             is_default: false,
+            copied: false,
             weight,
             created: 0,
             changed: 0,

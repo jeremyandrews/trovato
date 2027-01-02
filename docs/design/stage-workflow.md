@@ -28,6 +28,10 @@ stays `workflow.editorial` because that is what the tutorial ships and what a
 site that followed it already has stored; renaming it would silently disable
 every such site's workflow.
 
+On a hosted site it applies only between Live and the stages the site got from
+the network's when it was upgraded, never to a stage the site made itself
+([hosted tenancy](hosted-tenancy.md)).
+
 The kernel parses it into a typed `Workflow` (`models/workflow.rs`, beside the
 stage model): a list of `Transition { from, to, permission, label }`, each
 stage resolved to its id. It is loaded through `ItemService` together with the
