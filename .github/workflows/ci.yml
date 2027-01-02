@@ -247,14 +247,15 @@ jobs:
     if: github.event_name != 'schedule'
     name: Scripts under macOS bash 3.2
     runs-on: macos-latest
-    # BUDGET: expected time plus half, to catch a hang. Expected 2.3 minutes:
-    # 97 to 168 s over forty runs of B575ca, and 139 to 249 s on the days before
-    # it, when half of ci-scripts-test.sh ran one case after another. Of it, about
-    # 25 s are the checkout and the parse check, 10 the pinned toolchain, and the
-    # rest the test scripts, side by side on three cores (ci-bash32-tests.sh).
-    # If the test scripts are not done after 200 s, a warning annotation names
-    # the slowest groups of cases: find what was added to them before raising this.
-    timeout-minutes: 4
+    # Catches a hang only. A healthy job took 97 to 236 s, in the median 163, over
+    # the CI runs of 2027-01-01 and 02. The limit was 4 minutes until B575cx, and
+    # cancelled one on a slow runner with every check so far passing (run
+    # 53281423512). About 25 s are the checkout and the parse check, 10 the pinned
+    # toolchain, and the rest the test scripts, side by side on three cores
+    # (ci-bash32-tests.sh). What says the job got slow is a warning annotation: if
+    # the test scripts are not done after 200 s, it names the slowest groups of
+    # cases. Find what was added to them; a higher limit does not help.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - name: Every shell script parses and works under /bin/bash

@@ -104,7 +104,12 @@ their values in `fields`, as for an item: `"fields":{"rating":4}`.
 
 The alias serves the
 article at `/news/moving-the-archive`, and the redirect sends the old site's
-`/node/101` there with a 301. Redirects need the `trovato_redirects` plugin.
+`/node/101` there with a 301. Redirects are stored on any site, but served only
+while the `trovato_redirects` plugin is enabled; an import on a site without it
+says so. A redirect record may name `target_item_id` (with an empty
+`destination`) to send to an item at its current alias, and may carry
+`match_kind`, `weight` and `origin`; left out, they are an exact redirect made by
+a person.
 
 ### A tile
 

@@ -66,9 +66,10 @@ the seconds each group took. If the tests are not done after 200 s, the job prin
 a warning then, while they go on, that names the three slowest groups, with those
 still running by their time so far, and before one that ended after as many seconds.
 It fails nothing. Nothing is printed if installing the toolchain, which comes first
-and alone, is what hangs. Find what was added to those groups before raising the
-limit. Most of what these cases take is
-starting processes, so a case that starts a hundred is what to look for.
+and alone, is what hangs. Find what was added to those groups. Most of what these
+cases take is starting processes, so a case that starts a hundred is what to look
+for. The job's limit, 15 minutes, only catches a hang: a job on a slow runner
+finishes, with the warning.
 
 **Test time budgets**, one small job after the Test shards: the weights
 drift and suite gates, which need every shard's timings, and a job summary
@@ -1710,6 +1711,7 @@ What a job may take:
 | Job | Budget | Where |
 | --- | --- | --- |
 | A Test shard | 109 minutes: 79 to wait for Build tests (its own step cancel: Build tests' 60 and 19 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
+| Scripts under macOS bash 3.2 | 15 minutes, to catch a hang only. Expected under 3, and up to 4 on a slow runner; over 200 s of tests is a warning, never a failure | `timeout-minutes` on the `macos-bash` job |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
 | Build tests | 60 minutes, to catch a hang only: the slowest slot claim seen (14) and the slowest cold job seen (24) fit with room to spare. Expected 8, 14 with a cold cache, 11 to 14 on the self hosted runner when it shares its machine | `timeout-minutes` on the Build tests job |
 | The claim of a build slot | 5 minutes, expected under half a minute: over it a warning, never a failure | `WARN_OVER_SECONDS` in Build tests' *Claim a cache slot* step |
