@@ -474,9 +474,10 @@ fn a_kept_feed_is_not_good_once_a_field_is_hidden() {
                     .header(header::IF_NONE_MATCH, tag)
                     .body(axum::body::Body::empty())
                     .unwrap();
-                let feed = trovato_kernel::routes::feed::build_feed_router(&[query.clone()])
-                    .with_state(app.state.clone())
-                    .layer(sessions.clone());
+                let feed =
+                    trovato_kernel::routes::feed::build_feed_router(std::slice::from_ref(&query))
+                        .with_state(app.state.clone())
+                        .layer(sessions.clone());
                 let answer = feed.oneshot(request).await.unwrap();
                 let tag = answer.headers()[header::ETAG].to_str().unwrap().to_string();
                 (answer.status(), tag)
