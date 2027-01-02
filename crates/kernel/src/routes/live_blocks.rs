@@ -194,14 +194,21 @@ async fn ask_plugins(
     let mut settled = Vec::with_capacity(waiting.len());
     // Each plugin's blocks, in page order, each with its number on the page.
     let mut plugins: Vec<(String, Vec<(usize, Waiting)>)> = Vec::new();
-    let mut asked = 0;
+    // A page's blocks count together. A preview's sources are each shown alone:
+    // the canvas sends every version of a block its editor typed, at once.
+    let mut asked: HashMap<usize, usize> = HashMap::new();
     for (n, block) in waiting.into_iter().enumerate() {
         if !state.is_plugin_enabled(&block.call.plugin) {
             settled.push((block, LiveOutcome::Absent));
             continue;
         }
-        asked += 1;
-        if asked > MAX_LIVE_BLOCKS {
+        let on_page = match mode {
+            LiveMode::Page(_) => asked.entry(0),
+            LiveMode::Preview => asked.entry(block.source),
+        }
+        .or_default();
+        *on_page += 1;
+        if *on_page > MAX_LIVE_BLOCKS {
             settled.push((block, LiveOutcome::OverLimit));
             continue;
         }
@@ -415,9 +422,9 @@ fn holds_widget(elements: &std::collections::BTreeMap<String, FormElement>) -> b
     })
 }
 
-/// A rendered form that cannot be sent, for a preview: its controls disabled,
-/// its hidden token and build id gone, and no `<form>` around it, since the
-/// editor's canvas sits in one.
+/// A rendered form that cannot be sent, for a preview: every control disabled,
+/// its hidden token and build id gone, and its `<form>`, which the site's
+/// stylesheets may name, left naming nowhere to go.
 fn switched_off(html: &str) -> anyhow::Result<String> {
     rewrite(
         html,
@@ -442,7 +449,6 @@ fn switched_off(html: &str) -> anyhow::Result<String> {
                 for name in ["action", "method", "data-form-pipeline"] {
                     el.remove_attribute(name);
                 }
-                el.set_tag_name("div")?;
                 Ok(())
             }),
         ],
@@ -618,12 +624,8 @@ mod tests {
             r#"<form id="f" action="/x" method="post" data-form-pipeline><input type="hidden" name="_token" value="t"><input name="a"><select name="b"><option>1</option></select><textarea name="c">x</textarea><button>Go</button></form>"#,
         )
         .unwrap();
-        assert!(!html.contains("form "), "{html}");
+        assert!(html.starts_with(r#"<form id="f">"#), "{html}");
         assert!(!html.contains("_token"), "{html}");
-        assert!(
-            html.starts_with("<div") && html.ends_with("</div>"),
-            "{html}"
-        );
         assert_eq!(html.matches("disabled").count(), 4, "{html}");
     }
 }

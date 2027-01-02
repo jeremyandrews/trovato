@@ -802,11 +802,35 @@ fn the_canvas_shows_the_real_block_and_changes_nothing() {
             assert_eq!(all, off, "{control} is switched off: {answer}");
         }
         assert!(
-            html(2).contains(&format!("3 blocks, path")) && html(2).contains(&editor.to_string()),
+            html(2).contains("3 blocks, path") && html(2).contains(&editor.to_string()),
             "one call, as the editor: {answer}"
         );
         assert!(html(3).contains("Plain."), "{answer}");
         assert_eq!(states().await, before, "a preview saves no form");
+
+        // Typing in a field sends each version of the block: more of them than
+        // a page may hold, each shown alone, and still one call.
+        let typed: Vec<Value> = (0..30)
+            .map(|n| probe("echo", &format!("typed {n}")))
+            .collect();
+        let response = app
+            .request_with_cookies(
+                Request::post("/api/v1/page-builder/preview")
+                    .header(header::HOST, HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "components": typed }).to_string()))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let answer: Value = serde_json::from_str(&body_of(response).await).unwrap();
+        for n in 0..30 {
+            let html = answer["results"][n]["html"].as_str().unwrap();
+            assert!(
+                html.contains(&format!("typed {n}: 30 blocks")),
+                "{n}: {html}"
+            );
+        }
     });
 }
 
