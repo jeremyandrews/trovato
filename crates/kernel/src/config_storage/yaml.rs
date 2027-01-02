@@ -5465,9 +5465,14 @@ impl ParsedFile {
 fn deserialize_plugin_row(table: &str, id: &str, content: &str) -> Result<ParsedFile> {
     let value: serde_json::Value =
         serde_yml::from_str(content).with_context(|| format!("invalid {table} YAML"))?;
-    let serde_json::Value::Object(row) = value else {
+    let serde_json::Value::Object(mut row) = value else {
         anyhow::bail!("a {table} file must be a map of column to value");
     };
+    // The kernel's own table (BG15w): stored as its other writers store it.
+    if table == "redirect" {
+        crate::services::redirect::complete_config_row(&mut row)
+            .with_context(|| format!("invalid {table} file {id}"))?;
+    }
     Ok(ParsedFile::plain(ConfigEntity::PluginRow(PluginRow {
         table: table.to_string(),
         id: id.to_string(),
@@ -6216,6 +6221,53 @@ mod tests {
         assert_eq!(parse_config_filename("redirect.x.yml", &[]), None);
     }
 
+    /// A redirect row of a set exported before sources lost their trailing
+    /// slash, and before the table had its later columns, is read as the
+    /// kernel stores a redirect now: the source without its slash, and each
+    /// missing column at its default, so it replaces a stored row's values.
+    #[test]
+    fn an_old_redirect_row_is_read_in_the_stored_form() {
+        let parsed = deserialize_plugin_row(
+            "redirect",
+            "0193a5b0-7000-7000-8000-000000000001",
+            "id: 0193a5b0-7000-7000-8000-000000000001\nsource: /old/?b=2&a=1\n\
+             destination: /new\nstatus_code: 301\nlanguage: ''\ncreated: 0\n",
+        )
+        .expect("parse the row");
+        let ConfigEntity::PluginRow(row) = parsed.entity else {
+            panic!("a plugin row");
+        };
+        assert_eq!(row.row["source"], json!("/old?a=1&b=2"));
+        assert_eq!(row.row["match_kind"], json!(0));
+        assert_eq!(row.row["weight"], json!(0));
+        assert_eq!(row.row["target_item_id"], serde_json::Value::Null);
+        assert_eq!(row.row["origin"], json!(0));
+
+        let kept = deserialize_plugin_row(
+            "redirect",
+            "0193a5b0-7000-7000-8000-000000000002",
+            "source: /p\ndestination: ''\nweight: 4\nmatch_kind: 1\n\
+             target_item_id: 0193a5b0-7000-7000-8000-0000000000ff\n",
+        )
+        .expect("parse the row");
+        let ConfigEntity::PluginRow(row) = kept.entity else {
+            panic!("a plugin row");
+        };
+        assert_eq!(
+            (&row.row["weight"], &row.row["match_kind"]),
+            (&json!(4), &json!(1)),
+            "a value the file names is kept"
+        );
+        assert_eq!(
+            row.row["target_item_id"],
+            json!("0193a5b0-7000-7000-8000-0000000000ff")
+        );
+        assert!(
+            deserialize_plugin_row("redirect", "x", "source: /old#top\n").is_err(),
+            "a fragment is refused, as every writer refuses it"
+        );
+    }
+
     #[tokio::test]
     async fn runtime_state_variables_are_ignored_on_import() {
         let dir = TestDir::new("runtime_state");
@@ -6944,7 +6996,7 @@ parents:
     #[tokio::test]
     async fn unchanged_plugin_rows_are_found_in_one_read_of_their_table() {
         let row = |id: usize, target: &str| PluginRow {
-            table: "redirect".to_string(),
+            table: "shortlink".to_string(),
             id: id.to_string(),
             row: serde_json::Map::from_iter([
                 ("id".to_string(), json!(id.to_string())),
@@ -6952,8 +7004,8 @@ parents:
             ]),
         };
         let info = crate::plugin::PluginInfo::parse_str(
-            "name = \"redirects\"\ndescription = \"t\"\nversion = \"0.1.0\"\n\
-             [config]\ntables = [\"redirect\"]\n",
+            "name = \"shortlinks\"\ndescription = \"t\"\nversion = \"0.1.0\"\n\
+             [config]\ntables = [\"shortlink\"]\n",
             Path::new("t.toml"),
         )
         .expect("the manifest parses");
@@ -6969,7 +7021,7 @@ parents:
             .map(|id| row(id, "/stored"))
             .chain([row(49, "/changed"), row(50, "/new")])
             .map(|row| ParsedEntity {
-                filename: format!("redirect.{}.yml", row.id),
+                filename: format!("shortlink.{}.yml", row.id),
                 entity: ConfigEntity::PluginRow(row),
                 tag_parents: Vec::new(),
                 tag_fields: None,
@@ -6977,7 +7029,7 @@ parents:
                 role_permissions: None,
             })
             .collect();
-        let mut parsed = BTreeMap::from([("redirect".to_string(), set)]);
+        let mut parsed = BTreeMap::from([("shortlink".to_string(), set)]);
         let mut result = ConfigOpResult::default();
         // Never connected to: only a tag's parents are read through it.
         let pool = PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").expect("lazy pool");
@@ -6986,7 +7038,10 @@ parents:
             .await
             .expect("compare the set");
 
-        let kept: Vec<String> = parsed["redirect"].iter().map(|pe| pe.entity.id()).collect();
+        let kept: Vec<String> = parsed["shortlink"]
+            .iter()
+            .map(|pe| pe.entity.id())
+            .collect();
         assert_eq!(
             (result.unchanged, kept),
             (49, vec!["49".into(), "50".into()])

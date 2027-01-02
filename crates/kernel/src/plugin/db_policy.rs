@@ -310,6 +310,12 @@ pub(crate) const EXCEPTIONS: &[(&str, &str, TableAccess)] = &[
     // plugin alone; the kernel only ranks by them.
     (names::SEMANTIC, "item_embeddings", TableAccess::Write),
     (names::SEMANTIC, "item_embed_status", TableAccess::Write),
+    // The redirects plugin's table, the kernel's since BG15w. The plugin keeps
+    // it under `[config] tables`, so `config export` and `config import`
+    // carry its rows (every column, new ones included) on the plugin's word
+    // as before. The plugin itself makes no `db` call: it holds no host
+    // interface.
+    (names::REDIRECTS, "redirect", TableAccess::Write),
     // The plugin's own table, on the floor above for its signing secrets: it
     // reads its endpoint rows to sign a delivery. Structured calls only.
     (names::WEBHOOKS, "webhook", TableAccess::Write),

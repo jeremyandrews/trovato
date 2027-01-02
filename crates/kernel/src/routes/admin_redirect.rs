@@ -131,9 +131,11 @@ async fn list_redirects(
     let redirects_display: Vec<RedirectDisplay> = redirects
         .into_iter()
         .map(|r| RedirectDisplay {
+            // A redirect to an item (BG15w) has no destination of its own;
+            // the list names the item's own address.
+            destination: r.shown_destination(),
             id: r.id,
             source: r.source,
-            destination: r.destination,
             status_code: r.status_code,
             language: r.language,
             created: r.created,
@@ -470,8 +472,10 @@ async fn edit_redirect_form(
         Err(response) => return response,
     };
     let values = RedirectValues {
+        // The item's address for a redirect to an item, which the save
+        // reads back as "keep the item".
+        destination: redirect.shown_destination(),
         source: redirect.source,
-        destination: redirect.destination,
         status_code: redirect.status_code.to_string(),
         language: redirect.language,
     };
@@ -666,9 +670,9 @@ struct RedirectResponse {
 impl From<RedirectModel> for RedirectResponse {
     fn from(r: RedirectModel) -> Self {
         Self {
+            destination: r.shown_destination(),
             id: r.id,
             source: r.source,
-            destination: r.destination,
             status_code: r.status_code,
             language: r.language,
         }

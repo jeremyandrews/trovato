@@ -17,7 +17,10 @@ use super::{
 };
 use crate::models::UrlAlias;
 use crate::models::stage::LIVE_STAGE_ID;
-use crate::services::redirect::{canonicalize_source, validate_redirect_destination};
+use crate::services::redirect::{
+    EXACT, ORIGIN_ALIAS_CHANGE, ORIGIN_PERSON, PATTERN, PREFIX, canonicalize_source,
+    validate_redirect_destination,
+};
 use crate::services::url_alias::normalize_path;
 
 /// A stored alias, as a record would describe it.
@@ -153,19 +156,18 @@ struct StoredRedirect {
     status_code: i16,
     language: String,
     created: i64,
+    match_kind: i16,
+    weight: i32,
+    target_item_id: Option<Uuid>,
+    origin: i16,
 }
 
-/// Import one `redirect` record. The table is the `trovato_redirects`
-/// plugin's; a site without it refuses the record by name.
+/// Import one `redirect` record. The table is the kernel's (BG15w), so a site
+/// without the `trovato_redirects` plugin stores it too; the run then ends
+/// with one warning that nothing it stored is served
+/// ([`unserved_redirects_warning`]).
 pub(crate) async fn import_redirect(run: &mut Run<'_>, r: RedirectRecord) -> Result<Outcome> {
     require_id(r.id, "id")?;
-    let table: Option<String> = sqlx::query_scalar("SELECT to_regclass('redirect')::text")
-        .fetch_one(&mut *run.tx)
-        .await
-        .context("failed to look for the redirect table")?;
-    if table.is_none() {
-        anyhow::bail!("redirects need the trovato_redirects plugin, which is not installed");
-    }
     let source = canonicalize_source(&r.source)?;
     // Any source an operator likes, but never a page the kernel serves under
     // `/user` (B426): a stored row there is never served anyway.
@@ -173,13 +175,45 @@ pub(crate) async fn import_redirect(run: &mut Run<'_>, r: RedirectRecord) -> Res
     if crate::services::reserved_path::is_account_route(&mut *run.tx, source_path).await? {
         anyhow::bail!("{source_path} is a kernel path and cannot be redirected away from");
     }
-    if !validate_redirect_destination(&r.destination) {
+    // A redirect to an item has no destination of its own: it sends to the
+    // item's address at the time of the request.
+    if let Some(item) = r.target_item_id {
+        if !r.destination.is_empty() {
+            anyhow::bail!("a redirect to an item (target_item_id) has an empty destination");
+        }
+        // The item is one of the site imported into. The foreign key names
+        // the item alone, so it is checked here, and an item of another site
+        // is refused in the words of one that does not exist.
+        let ours: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM item WHERE id = $1 AND tenant_id = $2)",
+        )
+        .bind(item)
+        .bind(crate::tenant_scope::write_tenant())
+        .fetch_one(&mut *run.tx)
+        .await
+        .context("failed to look for the redirect's target item")?;
+        if !ours {
+            anyhow::bail!("target_item_id {item} names no item of this site");
+        }
+    } else if !validate_redirect_destination(&r.destination) {
         anyhow::bail!("invalid redirect destination: must be a relative path or http(s) URL");
     }
     let status_code = r.status_code.unwrap_or(301);
     if !matches!(status_code, 301 | 302 | 303 | 307 | 308) {
         anyhow::bail!(
             "invalid redirect status code {status_code}: must be 301, 302, 303, 307, or 308"
+        );
+    }
+    if !matches!(r.match_kind, EXACT | PREFIX | PATTERN) {
+        anyhow::bail!(
+            "invalid match_kind {}: must be 0 (exact), 1 (prefix) or 2 (pattern)",
+            r.match_kind
+        );
+    }
+    if !matches!(r.origin, ORIGIN_PERSON | ORIGIN_ALIAS_CHANGE) {
+        anyhow::bail!(
+            "invalid origin {}: must be 0 (a person or an import) or 1 (an alias change)",
+            r.origin
         );
     }
     // As on the redirect form: no language is every language (`""`).
@@ -194,10 +228,14 @@ pub(crate) async fn import_redirect(run: &mut Run<'_>, r: RedirectRecord) -> Res
         status_code,
         language,
         created: r.created,
+        match_kind: r.match_kind,
+        weight: r.weight,
+        target_item_id: r.target_item_id,
+        origin: r.origin,
     };
     let stored: Option<StoredRedirect> = sqlx::query_as(
-        "SELECT source, destination, status_code, language, created FROM redirect \
-         WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+        "SELECT source, destination, status_code, language, created, match_kind, weight, \
+         target_item_id, origin FROM redirect WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(r.id)
     .bind(crate::tenant_scope::write_tenant())
@@ -210,7 +248,8 @@ pub(crate) async fn import_redirect(run: &mut Run<'_>, r: RedirectRecord) -> Res
     if stored.is_some() {
         sqlx::query(
             "UPDATE redirect SET source = $2, destination = $3, status_code = $4, \
-             language = $5, created = $6 WHERE id = $1",
+             language = $5, created = $6, match_kind = $7, weight = $8, target_item_id = $9, \
+             origin = $10 WHERE id = $1",
         )
         .bind(r.id)
         .bind(&wanted.source)
@@ -218,14 +257,19 @@ pub(crate) async fn import_redirect(run: &mut Run<'_>, r: RedirectRecord) -> Res
         .bind(wanted.status_code)
         .bind(&wanted.language)
         .bind(wanted.created)
+        .bind(wanted.match_kind)
+        .bind(wanted.weight)
+        .bind(wanted.target_item_id)
+        .bind(wanted.origin)
         .execute(&mut *run.tx)
         .await
         .context("failed to update the redirect")?;
         return Ok(Outcome::Updated);
     }
     sqlx::query(
-        "INSERT INTO redirect (id, source, destination, status_code, language, created, tenant_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO redirect (id, source, destination, status_code, language, created, \
+         tenant_id, match_kind, weight, target_item_id, origin) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(r.id)
     .bind(&wanted.source)
@@ -234,8 +278,53 @@ pub(crate) async fn import_redirect(run: &mut Run<'_>, r: RedirectRecord) -> Res
     .bind(&wanted.language)
     .bind(wanted.created)
     .bind(crate::tenant_scope::write_tenant())
+    .bind(wanted.match_kind)
+    .bind(wanted.weight)
+    .bind(wanted.target_item_id)
+    .bind(wanted.origin)
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the redirect")?;
     Ok(Outcome::Created)
+}
+
+/// The one warning of a run that stored `stored` redirects on a site where
+/// `trovato_redirects` is not enabled: they are kept, and none is served
+/// until it is. A `dry_run` stores nothing, and says what it would store.
+/// `None` when there is nothing to say.
+pub(crate) fn unserved_redirects_warning(
+    stored: usize,
+    plugin_enabled: bool,
+    dry_run: bool,
+) -> Option<String> {
+    if stored == 0 || plugin_enabled {
+        return None;
+    }
+    let noun = if stored == 1 { "redirect" } else { "redirects" };
+    let verb = if dry_run { "would be stored" } else { "stored" };
+    Some(format!(
+        "{stored} {noun} {verb}, but not served: the trovato_redirects plugin is not enabled \
+         on this site. Enable it with `trovato plugin enable trovato_redirects` (on a site of \
+         a host install, `trovato site plugin enable <site> trovato_redirects`)."
+    ))
+}
+
+#[cfg(test)]
+// Tests are allowed to use unwrap/expect freely.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_warning_counts_what_is_not_served() {
+        assert_eq!(unserved_redirects_warning(0, false, false), None);
+        assert_eq!(unserved_redirects_warning(3, true, false), None);
+        let one = unserved_redirects_warning(1, false, false).unwrap();
+        assert!(one.starts_with("1 redirect stored"), "{one}");
+        let three = unserved_redirects_warning(3, false, false).unwrap();
+        assert!(three.starts_with("3 redirects stored"), "{three}");
+        assert!(three.contains("trovato plugin enable trovato_redirects"));
+        let dry = unserved_redirects_warning(2, false, true).unwrap();
+        assert!(dry.starts_with("2 redirects would be stored,"), "{dry}");
+    }
 }
