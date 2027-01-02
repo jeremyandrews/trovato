@@ -1128,11 +1128,13 @@ fn scoping_for(
     }
     match shape.and_then(|shape| shape.tenant()) {
         // A `NULL` site is the network's, read by every site, only on the
-        // kernel's tables that say so (group types, gathers); a plugin's
+        // kernel's tables that say so (the job queue, settings); a plugin's
         // table whose `tenant_id` may be `NULL` keeps those rows from a site.
         Some(tenant) => Ok(Scoping::Site {
             site,
-            shared: tenant.nullable && crate::tenant_scope::is_refused_on_site_host(table),
+            shared: tenant.nullable
+                && (crate::tenant_scope::is_per_site_table(table)
+                    || crate::tenant_scope::reads_the_networks_rows(table)),
         }),
         None => Err(refused("it holds site rows but has no tenant_id")),
     }
@@ -3552,7 +3554,7 @@ mod tests {
     fn notes_policy() -> DbPolicy {
         DbPolicy::from_parts(
             "notes",
-            ["bg54_note", "group_type", "comment"].map(String::from),
+            ["bg54_note", "group_type", "config_revision", "comment"].map(String::from),
             false,
         )
         .opening("group_type", TableAccess::Write)
@@ -3590,14 +3592,14 @@ mod tests {
     fn a_select_of_a_shared_table_also_reads_the_networks_rows() {
         let stmt = select_stmt(
             &notes_policy(),
-            r#"{"table":"group_type","columns":["machine_name"]}"#,
+            r#"{"table":"config_revision","columns":["id"]}"#,
             &on_site_ctx(true),
         )
         .unwrap();
         assert_eq!(
             stmt.sql,
             format!(
-                "SELECT machine_name FROM group_type \
+                "SELECT id FROM config_revision \
                  WHERE (tenant_id = '{SITE}'::uuid OR tenant_id IS NULL)"
             )
         );
@@ -3898,6 +3900,7 @@ mod tests {
             "probe",
             [
                 "item",
+                "config_revision",
                 "group_type",
                 "group_membership_role",
                 "item_unique",
@@ -3908,13 +3911,19 @@ mod tests {
             false,
         )
         .opening("item", TableAccess::Write)
+        .opening("config_revision", TableAccess::Write)
         .opening("group_type", TableAccess::Write)
         .opening("group_membership_role", TableAccess::Write);
         let site = on_site();
         let answers = crate::tenant_scope::scope(site, async {
             (
                 scoping_for(&policy, "item", TableAccess::Write, Some(&notes)),
-                scoping_for(&policy, "group_type", TableAccess::Write, Some(&shared)),
+                scoping_for(
+                    &policy,
+                    "config_revision",
+                    TableAccess::Write,
+                    Some(&shared),
+                ),
                 scoping_for(
                     &policy,
                     "group_membership_role",

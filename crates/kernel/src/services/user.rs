@@ -984,8 +984,9 @@ impl UserService {
         } else {
             Default::default()
         };
-        let affected_types: Vec<String> =
-            sqlx::query_scalar("SELECT machine_name FROM group_type g WHERE EXISTS (SELECT 1 FROM item i WHERE i.type=g.machine_name AND i.author_id=$1)")
+        // Each group type an item of the account's is of, with its site.
+        let affected_types: Vec<(Uuid, String)> =
+            sqlx::query_as("SELECT a.tenant_id, a.type FROM (SELECT DISTINCT tenant_id, type::text FROM item WHERE author_id = $1) a WHERE EXISTS (SELECT 1 FROM group_type_of(a.tenant_id, a.type))")
                 .bind(id)
                 .fetch_all(&mut *tx)
                 .await?;

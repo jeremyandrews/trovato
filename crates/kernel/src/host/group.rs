@@ -698,41 +698,32 @@ pub fn register_group_functions(linker: &mut Linker<PluginState>) -> Result<()> 
     register_group_info(linker)
 }
 
-/// The network permission that reads and saves the network's group types,
-/// on the network host and on a single site.
+/// The permission that administers the main site's group types, on the network
+/// host and on a single site.
 pub const ADMINISTER_GROUP_TYPES: &str = crate::models::role::ADMINISTER_GROUP_TYPES;
 
-/// The permission that reads and saves group types in the current scope:
-/// on a site's own host `administer site group types`, which opens that
-/// site's own types only (BG65); anywhere else [`ADMINISTER_GROUP_TYPES`].
+/// The permission that administers group types in the current scope: on a
+/// site's own host `administer site group types`, anywhere else
+/// [`ADMINISTER_GROUP_TYPES`]. Each opens that site's types alone.
 fn may_administer_types(user: &UserContext) -> bool {
     crate::models::role::holds_here(user, ADMINISTER_GROUP_TYPES)
 }
 
-/// `group-types`: the group types the user administers here, a JSON array,
-/// for a user holding `administer group types` (on a site's own host
-/// `administer site group types`). On a site's own host only the site's own
-/// types: a network type is not the site's to edit, and the service checks a
-/// saved type against the ones it nests with whether or not they are listed.
-/// Anywhere else every type the scope sees, as before.
+/// `group-types`: the site's group types, a JSON array, for a user who may
+/// administer them here.
 pub async fn list_types(services: &RequestServices, user: &UserContext) -> Result<String, i32> {
     if !may_administer_types(user) {
         return Err(host_errors::ERR_GROUP_DENIED);
     }
-    let groups = service(services)?;
-    let mut types = if crate::group::rules::scope_site().is_some() {
-        groups.list_own_types().await
-    } else {
-        groups.list_types().await
-    }
-    .map_err(|e| code_of(&e))?;
-    types.sort_by(|a, b| a.machine_name.cmp(&b.machine_name));
+    let types = service(services)?
+        .list_types()
+        .await
+        .map_err(|e| code_of(&e))?;
     serde_json::to_string(&types).map_err(|_| host_errors::ERR_SERIALIZE_FAILED)
 }
 
-/// `save-group-type`: save one group type's config, for a user who may
-/// administer group types here. The group service
-/// validates it, and on a site's own host stores it as the site's own.
+/// `save-group-type`: save one of the site's group types, for a user who may
+/// administer them here. The group service validates it.
 pub async fn save_type(
     services: &RequestServices,
     user: &UserContext,
@@ -747,7 +738,27 @@ pub async fn save_type(
     groups.save_type(&t).await.map_err(|e| code_of(&e))
 }
 
-/// Register the two group type calls.
+/// `delete-group-type`: delete the site's group type `name`, for a user who may
+/// administer group types here. Refused with `ERR_GROUP_CONFLICT` while the
+/// site has an item of the type, and `ERR_GROUP_NOT_FOUND` when it has no such
+/// group type.
+pub async fn delete_type(
+    services: &RequestServices,
+    user: &UserContext,
+    name: &str,
+) -> Result<(), i32> {
+    if !may_administer_types(user) {
+        return Err(host_errors::ERR_GROUP_DENIED);
+    }
+    let groups = service(services)?;
+    match groups.delete_unused_type(name).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(host_errors::ERR_GROUP_NOT_FOUND),
+        Err(e) => Err(code_of(&e)),
+    }
+}
+
+/// Register the group type calls.
 pub fn register_group_type_functions(linker: &mut Linker<PluginState>) -> Result<()> {
     linker
         .func_wrap_async_traced(
@@ -784,6 +795,28 @@ pub fn register_group_type_functions(linker: &mut Linker<PluginState>) -> Result
                     };
                     let user = caller.data().request.user.clone();
                     match save_type(&services, &user, &json).await {
+                        Ok(()) => 0,
+                        Err(code) => code,
+                    }
+                })
+            },
+        )
+        .into_anyhow()?;
+    linker
+        .func_wrap_async_traced(
+            "trovato:kernel/group-api",
+            "delete-group-type",
+            |mut caller: wasmtime::Caller<'_, PluginState>, (n_ptr, n_len): (i32, i32)| {
+                Box::new(async move {
+                    let memory = memory_or_bail!(caller);
+                    let Ok(name) = read_string_from_memory(&memory, &caller, n_ptr, n_len) else {
+                        return host_errors::ERR_PARAM1_READ;
+                    };
+                    let Some(services) = caller.data().request.services().cloned() else {
+                        return host_errors::ERR_NO_SERVICES;
+                    };
+                    let user = caller.data().request.user.clone();
+                    match delete_type(&services, &user, &name).await {
                         Ok(()) => 0,
                         Err(code) => code,
                     }

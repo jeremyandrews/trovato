@@ -147,6 +147,18 @@ pub fn tap_menu() -> Vec<MenuRoute> {
             "roles_save",
             "Save group roles",
         ),
+        admin(
+            "GET",
+            "/admin/structure/group-types/:type/delete",
+            "type_delete",
+            "Delete a group type",
+        ),
+        admin(
+            "POST",
+            "/admin/structure/group-types/:type/delete",
+            "type_delete_confirmed",
+            "Delete a group type",
+        ),
     ]
 }
 
@@ -169,6 +181,8 @@ pub fn tap_page(request: ApiRequest) -> ApiResponse {
         "type_save" => type_save(&request),
         "roles" => roles(&request),
         "roles_save" => roles_save(&request),
+        "type_delete" => type_delete(&request),
+        "type_delete_confirmed" => type_delete_confirmed(&request),
         other => ApiResponse::error(404, &format!("no such callback: {other}")),
     }
 }
@@ -234,6 +248,11 @@ fn refused(code: i32, back: &str) -> ApiResponse {
         host_errors::ERR_GROUP_INVALID => (400, "That request is not valid."),
         _ => (500, "Something went wrong."),
     };
+    not_done(status, message, back)
+}
+
+/// A page of its own saying why nothing was done.
+fn not_done(status: u16, message: &str, back: &str) -> ApiResponse {
     ApiResponse::themed_with_status(
         status,
         "Not done",
@@ -1124,7 +1143,8 @@ fn types(_request: &ApiRequest) -> ApiResponse {
             body.push_str(&format!(
                 "<tr><td>{label} ({name})</td><td>{vis}</td><td>{policy}</td><td>{max}</td>\
                  <td>{days} days</td><td><a href=\"/admin/structure/group-types/{name}\">Settings</a> \
-                 <a href=\"/admin/structure/group-types/{name}/roles\">Roles</a></td></tr>",
+                 <a href=\"/admin/structure/group-types/{name}/roles\">Roles</a> \
+                 <a href=\"/admin/structure/group-types/{name}/delete\">Delete</a></td></tr>",
                 label = esc(&text(t, "label")),
                 vis = esc(&text(t, "visibility")),
                 policy = esc(&text(t, "join_policy")),
@@ -1155,10 +1175,7 @@ fn type_add(request: &ApiRequest) -> ApiResponse {
     // Adding never replaces: a type that exists keeps its roles and settings.
     match load_types() {
         Ok(all) if all.iter().any(|t| text(t, "machine_name") == name.trim()) => {
-            return refused(
-                host_errors::ERR_GROUP_CONFLICT,
-                "/admin/structure/group-types",
-            );
+            return name_taken();
         }
         Ok(_) => {}
         Err(code) => return refused(code, "/admin/structure/group-types"),
@@ -1171,7 +1188,62 @@ fn type_add(request: &ApiRequest) -> ApiResponse {
     });
     match host::save_group_type(&new.to_string()) {
         Ok(()) => redirect(&format!("/admin/structure/group-types/{}", name.trim())),
+        Err(host_errors::ERR_GROUP_CONFLICT) => name_taken(),
         Err(code) => refused(code, "/admin/structure/group-types"),
+    }
+}
+
+fn name_taken() -> ApiResponse {
+    not_done(
+        409,
+        "This site already has a group type or a content type with that machine name.",
+        "/admin/structure/group-types",
+    )
+}
+
+/// The question before a group type is deleted.
+fn type_delete(request: &ApiRequest) -> ApiResponse {
+    let t = match type_named(request) {
+        Ok(t) => t,
+        Err(response) => return response,
+    };
+    let name = text(&t, "machine_name");
+    data_page(
+        &format!("Delete group type {}", text(&t, "label")),
+        "<p>Its settings and roles are deleted for good. Its content type and the content \
+         types its groups may hold stay.</p>\
+         <p>A type that still has groups is not deleted: delete its groups first.</p>\
+         <p><a href=\"/admin/structure/group-types\">Cancel</a></p>"
+            .to_string(),
+    )
+    .with_form(json!({
+        "form_id": "trovato_groups_type_delete",
+        "action": format!("/admin/structure/group-types/{name}/delete"),
+        "title": "Delete this group type",
+        "elements": {
+            "delete": {"type": "submit", "value": "Delete", "weight": 10}
+        }
+    }))
+}
+
+fn type_delete_confirmed(request: &ApiRequest) -> ApiResponse {
+    let t = match type_named(request) {
+        Ok(t) => t,
+        Err(response) => return response,
+    };
+    // No values: the form was not sent, or not by this page.
+    if values(request).is_none() {
+        return type_delete(request);
+    }
+    let list = "/admin/structure/group-types";
+    match host::delete_group_type(&text(&t, "machine_name")) {
+        Ok(()) => redirect(list),
+        Err(host_errors::ERR_GROUP_CONFLICT) => not_done(
+            409,
+            "This site still has groups of that type. Delete them first.",
+            list,
+        ),
+        Err(code) => refused(code, list),
     }
 }
 

@@ -322,12 +322,21 @@ fn a_site_that_loses_its_role_meanwhile_stops_no_group_type() {
         assert_eq!(gone.rows_affected(), 1);
         let pool = db.pool().clone();
         let run = tokio::spawn(async move {
-            trovato_kernel::services::site_templates::give_item_types(&pool, &["club".to_string()])
-                .await
+            trovato_kernel::services::site_templates::adopt(
+                &pool,
+                "second",
+                "item_type",
+                "club",
+                false,
+            )
+            .await
         });
         assert!(waits_for(db.pool(), &run, holder, "role_permissions").await);
         removal.commit().await.unwrap();
-        assert_eq!(run.await.unwrap().expect("the sites' types"), 1);
+        assert!(matches!(
+            run.await.unwrap().expect("the site's type"),
+            trovato_kernel::services::site_templates::Adopted::Copied { .. }
+        ));
     });
 }
 

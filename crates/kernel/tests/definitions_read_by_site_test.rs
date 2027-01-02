@@ -271,6 +271,14 @@ const KINDS: &[Kind] = &[
             ),
         ],
     },
+    Kind {
+        tables: &["group_type"],
+        instead: "A site uses its own group types alone. In SQL use `group_type_of(tenant, name)` or \
+                  `group_types_of(tenant)`; in Rust use the group service (`groups()`) or the \
+                  rules (`GroupRules`).",
+        since: "20270103020917",
+        allowed: &[],
+    },
 ];
 
 /// `text` as the scan reads it: a Rust string continued on the next line is one

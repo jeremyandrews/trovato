@@ -32,14 +32,12 @@ pub async fn export_groups(pool: &PgPool) -> Result<Vec<Value>> {
         .execute(&mut *tx)
         .await
         .context("failed to start the export snapshot")?;
-    let rows: Vec<(String, String, Value)> = sqlx::query_as(
-        "SELECT machine_name, label, config FROM group_type \
-             WHERE tenant_id IS NOT DISTINCT FROM $1",
-    )
-    .bind((tenant != crate::models::tenant::DEFAULT_TENANT_ID).then_some(tenant))
-    .fetch_all(&mut *tx)
-    .await
-    .context("failed to read the group types")?;
+    let rows: Vec<(String, String, Value)> =
+        sqlx::query_as("SELECT machine_name, label, config FROM group_types_of($1)")
+            .bind(tenant)
+            .fetch_all(&mut *tx)
+            .await
+            .context("failed to read the group types")?;
     let mut types = rows
         .into_iter()
         .map(|(machine_name, label, config)| parse_type(machine_name, label, config))
@@ -56,7 +54,7 @@ pub async fn export_groups(pool: &PgPool) -> Result<Vec<Value>> {
     let groups: Vec<ItemRow> = sqlx::query_as(
         "SELECT i.id, i.type, i.title, i.author_id, i.created, i.changed, i.status, i.promote, \
          i.sticky, i.language, i.fields, i.current_revision_id, i.comment_mode \
-         FROM item i JOIN group_type gt ON gt.machine_name = i.type \
+         FROM item i JOIN group_types_of($1) gt ON gt.machine_name = i.type \
          WHERE i.tenant_id = $1 AND i.stage_id = $2 ORDER BY i.type, i.created, i.id",
     )
     .bind(tenant)

@@ -6,7 +6,7 @@
 //! pages) open for `administer site group types`, which the seeded `owner`
 //! role holds. They list, add and edit the site's own types only: each new
 //! type is stored for the site and gets the site's own item type. Another
-//! site's type and a network type answer as missing ones; a name a network
+//! site's type and the main site's answer as missing ones; a name a shipped
 //! item type already uses is refused. `administer group types` stays network
 //! only: granted to a site role it opens nothing there. A single site and the
 //! network host behave as before.
@@ -437,7 +437,7 @@ async fn site_with_owner(label: &str) -> Site {
     }
 }
 
-/// A network group type `name` (and so its network item type), removed when
+/// A group type `name` of the main site (and so its item type), removed when
 /// the test ends.
 async fn network_group_type(app: &'static TestApp, name: &str) {
     let gt = name.to_string();
@@ -752,12 +752,12 @@ fn administer_group_types_on_a_site_role_opens_nothing() {
     });
 }
 
-/// (e) A network group type is not the site's: its owner's list does not
-/// show it, its pages answer as missing ones, a post to them changes
-/// nothing, and adding one of its name is refused. On the network host the
-/// network's administration still lists it.
+/// (e) A group type of the main site's is not the site's: its owner's list does
+/// not show it, its pages answer as missing ones, and a post to them changes
+/// nothing. The owner adds one of its name, which is the site's own and changes
+/// nothing of the main site's, which the network host still lists.
 #[test]
-fn a_network_group_type_cannot_be_edited_from_a_sites_host() {
+fn a_group_type_of_the_main_site_cannot_be_edited_from_a_sites_host() {
     run_test(async {
         let app = host_app();
         let a = site_with_owner("network").await;
@@ -770,14 +770,14 @@ fn a_network_group_type_cannot_be_edited_from_a_sites_host() {
         assert_eq!(status, StatusCode::OK, "the owner opens the list");
         assert!(
             !html.contains(&net),
-            "the site's list names a network type: {html}"
+            "the site's list names the main site's type: {html}"
         );
         for path in [format!("{LIST}/{net}"), format!("{LIST}/{net}/roles")] {
             let (status, _) = get(app, host, &a.owner, &path).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "GET {path}");
         }
         // The settings form the owner renders for the site's own type,
-        // posted to the network type's path.
+        // posted to the path of the main site's.
         let own = type_name("own");
         let (status, _) = add_type(app, host, &a.owner, &own, "Own").await;
         assert!(status.is_redirection(), "the owner adds a type: {status}");
@@ -792,15 +792,28 @@ fn a_network_group_type_cannot_be_edited_from_a_sites_host() {
              &invite_expiry_days=1&save=Save+settings",
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "POST to the network type");
-        let (status, location) = add_type(app, host, &a.owner, &net, "Taken").await;
-        assert!(
-            !status.is_redirection() && !status.is_success(),
-            "adding the network type's name is refused: {status} {location:?}"
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "POST to the main site's type"
         );
         assert_eq!(
             type_rows(app, &net).await,
             vec![(None, "Network clubs".to_string())]
+        );
+        let (status, location) = add_type(app, host, &a.owner, &net, "Ours").await;
+        assert!(
+            status.is_redirection(),
+            "adding a type of the name: {status} {location:?}"
+        );
+        let mut rows = type_rows(app, &net).await;
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                (None, "Network clubs".to_string()),
+                (Some(a.id), "Ours".to_string())
+            ]
         );
         assert_eq!(type_config(app, &net, None).await, before);
 
@@ -812,7 +825,7 @@ fn a_network_group_type_cannot_be_edited_from_a_sites_host() {
         assert_eq!(status, StatusCode::OK, "the network host's list: {html}");
         assert!(
             html.contains(&net),
-            "the network type is listed there: {html}"
+            "the main site's type is listed there: {html}"
         );
     });
 }

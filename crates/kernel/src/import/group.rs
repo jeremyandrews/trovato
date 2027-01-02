@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use super::record::{GroupTypeRecord, InvitationRecord, MembershipRecord, RelationshipRecord};
 use super::{Outcome, Run, require_id, require_user};
-use crate::group::rules::parse_type;
+use crate::group::rules::{owner_of, parse_type};
 use crate::group::{GroupType, GroupVisibility, RoleScope};
 
 /// What a relationship row says, as a record wants it.
@@ -63,11 +63,10 @@ fn type_keys() -> BTreeSet<String> {
 
 /// Import one `grouptype` record: create the type or change it to what the
 /// record says. Its item type must exist already (a `trovato config import`
-/// of the site's content types, or the admin screen, creates it): imported
-/// into a site, one of the site's own content types or one of the
-/// network's; with no site, one of the network's.
+/// of the site's content types, or the admin screen, creates it), as one the
+/// site reads. No other site's type of the name is read or written.
 pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> Result<Outcome> {
-    let owner = owner_of(run);
+    let owner = owner_of(run.tenant);
     let allowed = type_keys();
     if let Some(key) = r.0.keys().find(|k| !allowed.contains(*k)) {
         anyhow::bail!(
@@ -79,41 +78,16 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
         serde_json::from_value(serde_json::Value::Object(r.0)).context("not a group type")?;
     let name = wanted.machine_name.clone();
 
-    // A type is the network's or one site's, and a name belongs to one owner.
-    let clash: Option<Option<Uuid>> = sqlx::query_scalar(
-        "SELECT tenant_id FROM group_type WHERE machine_name = $1 \
-         AND tenant_id IS DISTINCT FROM $2 LIMIT 1",
-    )
-    .bind(&name)
-    .bind(owner)
-    .fetch_optional(&mut *run.tx)
-    .await
-    .context("failed to check the type's name")?;
-    if let Some(holder) = clash {
-        anyhow::bail!(
-            "group type '{name}' is {} type of that name",
-            if holder.is_none() {
-                "a network"
-            } else {
-                "a site's"
-            }
-        );
-    }
-    // A site's type is checked against what the site sees; a network type
-    // against every type.
-    let others: Vec<String> = sqlx::query_scalar(
-        "SELECT machine_name FROM group_type WHERE machine_name <> $1 \
-         AND ($2::uuid IS NULL OR tenant_id IS NULL OR tenant_id = $2)",
-    )
-    .bind(&name)
-    .bind(owner)
-    .fetch_all(&mut *run.tx)
-    .await
-    .context("failed to list the group types")?;
+    let others: Vec<String> =
+        sqlx::query_scalar("SELECT machine_name FROM group_types_of($2) WHERE machine_name <> $1")
+            .bind(&name)
+            .bind(owner)
+            .fetch_all(&mut *run.tx)
+            .await
+            .context("failed to list the group types")?;
     wanted
         .validate(&others.iter().cloned().collect())
         .map_err(|e| anyhow::anyhow!("group type '{name}': {e}"))?;
-    // A type the site reads; with no site, one the main site does.
     let has_item_type: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type_of($2, $1))")
             .bind(&name)
@@ -128,10 +102,10 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
         );
     }
     let lists: Option<String> = sqlx::query_scalar(
-        "SELECT machine_name FROM group_type g WHERE machine_name <> $2 \
-         AND ($3::uuid IS NULL OR tenant_id IS NULL OR tenant_id = $3) AND EXISTS (\n         SELECT 1 FROM jsonb_array_elements(COALESCE(g.config->'content_types', '[]'::jsonb)) c \n         WHERE c->>'item_type' = $1) LIMIT 1",
+        "SELECT machine_name FROM group_types_of($2) g WHERE machine_name <> $1 AND EXISTS ( \
+         SELECT 1 FROM jsonb_array_elements(COALESCE(g.config->'content_types', '[]'::jsonb)) c \
+         WHERE c->>'item_type' = $1) LIMIT 1",
     )
-    .bind(&name)
     .bind(&name)
     .bind(owner)
     .fetch_optional(&mut *run.tx)
@@ -168,20 +142,10 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
             .map(|c| c.item_type.clone())
             .collect();
         if !dropped.is_empty() {
-            let in_use: Option<String> = sqlx::query_scalar(
-                "SELECT i.type FROM group_relationship gc \
-                 JOIN item g ON g.id = gc.group_id JOIN item i ON i.id = gc.target_id \
-                 WHERE gc.kind = 'content' AND gc.target_type = 'item' \
-                   AND g.type = $1 AND i.type = ANY($2) \
-                   AND ($3::uuid IS NULL OR g.tenant_id = $3) LIMIT 1",
-            )
-            .bind(&name)
-            .bind(&dropped)
-            .bind(owner)
-            .fetch_optional(&mut *run.tx)
-            .await
-            .context("failed to check the content types in use")?;
-            if let Some(t) = in_use {
+            if let Some(t) =
+                crate::group::service::content_in_groups(&mut run.tx, run.tenant, &name, &dropped)
+                    .await?
+            {
                 anyhow::bail!(
                     "items of type '{t}' are still in groups of type '{name}'; the record drops \
                      that content type"
@@ -197,12 +161,12 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
             let over: Option<Uuid> = sqlx::query_scalar(
                 "SELECT r.group_id FROM group_relationship r JOIN item g ON g.id = r.group_id \
                  WHERE g.type = $1 AND r.kind = 'member' AND r.state = 'active' \
-                  AND ($3::uuid IS NULL OR g.tenant_id = $3) \
+                   AND g.tenant_id = $3 \
                  GROUP BY r.group_id HAVING COUNT(*) > $2 LIMIT 1",
             )
             .bind(&name)
             .bind(i64::from(max))
-            .bind(owner)
+            .bind(run.tenant)
             .fetch_optional(&mut *run.tx)
             .await
             .context("failed to check the member counts")?;
@@ -218,13 +182,13 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
                 "SELECT gc.target_id FROM group_relationship gc \
                  JOIN item g ON g.id = gc.group_id JOIN item i ON i.id = gc.target_id \
                  WHERE gc.kind = 'content' AND gc.target_type = 'item' AND g.type = $1 \
-                   AND i.type = $2 AND ($4::uuid IS NULL OR g.tenant_id = $4) \
+                   AND i.type = $2 AND g.tenant_id = $4 \
                    GROUP BY gc.target_id HAVING COUNT(*) > $3 LIMIT 1",
             )
             .bind(&name)
             .bind(&c.item_type)
             .bind(i64::from(c.cardinality))
-            .bind(owner)
+            .bind(run.tenant)
             .fetch_optional(&mut *run.tx)
             .await
             .context("failed to check the cardinality")?;
@@ -265,16 +229,16 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
     .await
     .context("failed to write the group type")?;
     if old.is_none() {
-        crate::aggregate::media_uses::close_type(&mut run.tx, &name, owner).await?;
+        crate::aggregate::media_uses::close_type(&mut run.tx, &name, run.tenant).await?;
     }
     // Items of this type already stored are groups from now on.
     sqlx::query(
         "INSERT INTO group_stats (group_id, member_count, content_count, last_activity) \
-         SELECT id, 0, 0, created FROM item WHERE type = $1 \
-           AND ($2::uuid IS NULL OR tenant_id = $2) ON CONFLICT DO NOTHING",
+         SELECT id, 0, 0, created FROM item WHERE type = $1 AND tenant_id = $2 \
+         ON CONFLICT DO NOTHING",
     )
     .bind(&name)
-    .bind(owner)
+    .bind(run.tenant)
     .execute(&mut *run.tx)
     .await
     .context("failed to start the groups' counts")?;
@@ -283,12 +247,6 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
     } else {
         Outcome::Created
     })
-}
-
-/// The site a run is scoped to, `None` for the network's own site: the owner of
-/// the group types it writes.
-fn owner_of(run: &Run<'_>) -> Option<Uuid> {
-    (run.tenant != crate::models::tenant::DEFAULT_TENANT_ID).then_some(run.tenant)
 }
 
 /// The type of the stored group `group_id`.
@@ -306,16 +264,17 @@ async fn group_type_of(run: &mut Run<'_>, group_id: Uuid) -> Result<GroupType> {
     let item_type = item_type.ok_or_else(|| {
         anyhow::anyhow!("group {group_id} is not an item (stored, or on an earlier line)")
     })?;
-    let stored: Option<(Option<Uuid>, String, String, serde_json::Value)> = sqlx::query_as(
-        "SELECT tenant_id, machine_name, label, config FROM group_type \
-         WHERE machine_name = $1 AND (tenant_id IS NULL OR tenant_id = $2) FOR SHARE",
+    let owner = owner_of(run.tenant);
+    let stored: Option<(String, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT machine_name, label, config FROM group_type \
+         WHERE machine_name = $1 AND tenant_id IS NOT DISTINCT FROM $2 FOR SHARE",
     )
     .bind(&item_type)
-    .bind(owner_of(run))
+    .bind(owner)
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the group type")?;
-    let (owner, machine_name, label, config) =
+    let (machine_name, label, config) =
         stored.ok_or_else(|| anyhow::anyhow!("item {group_id} is a '{item_type}', not a group"))?;
     run.group_types.insert((machine_name.clone(), owner));
     parse_type(machine_name, label, config)
@@ -435,12 +394,12 @@ pub(crate) async fn import_relationship(
     if profile {
         anyhow::bail!("{}", crate::group::GroupError::Profile);
     }
-    let nested: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM group_type WHERE machine_name = $1)")
-            .bind(&item_type)
-            .fetch_one(&mut *run.tx)
-            .await
-            .context("failed to check for a nested group")?;
+    let nested: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM group_type_of($1, $2))")
+        .bind(run.tenant)
+        .bind(&item_type)
+        .fetch_one(&mut *run.tx)
+        .await
+        .context("failed to check for a nested group")?;
     if nested {
         anyhow::bail!("a group cannot hold another group");
     }
@@ -573,10 +532,11 @@ async fn write_relationship(run: &mut Run<'_>, t: &GroupType, w: Wanted) -> Resu
         let in_type: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM group_relationship gc JOIN item g ON g.id = gc.group_id \
              WHERE gc.kind = 'content' AND gc.target_type = 'item' AND gc.target_id = $1 \
-               AND g.type = $2",
+               AND g.type = $2 AND g.tenant_id = $3",
         )
         .bind(w.target_id)
         .bind(&t.machine_name)
+        .bind(run.tenant)
         .fetch_one(&mut *run.tx)
         .await
         .context("failed to count the item's groups")?;

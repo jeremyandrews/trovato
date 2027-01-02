@@ -196,14 +196,25 @@ fn an_update_from_and_a_delete_using_scope_every_table() {
 fn a_site_tagged_table_reads_the_networks_rows_too_and_writes_only_its_own() {
     let l = lit();
     assert_eq!(
-        rw("SELECT * FROM group_type"),
+        rw("SELECT * FROM config_revision"),
         format!(
-            "SELECT * FROM group_type WHERE (group_type.tenant_id = {l} OR group_type.tenant_id IS NULL)"
+            "SELECT * FROM config_revision WHERE (config_revision.tenant_id = {l} OR config_revision.tenant_id IS NULL)"
         )
     );
     assert_eq!(
         rw("DELETE FROM group_type WHERE machine_name = $1"),
         format!("DELETE FROM group_type WHERE group_type.tenant_id = {l} AND (machine_name = $1)")
+    );
+}
+
+/// The group types with no site are the main site's own (hosted tenancy part
+/// S10): a site reads its own alone.
+#[test]
+fn a_site_reads_no_group_type_of_the_main_sites() {
+    let l = lit();
+    assert_eq!(
+        rw("SELECT * FROM group_type"),
+        format!("SELECT * FROM group_type WHERE group_type.tenant_id = {l}")
     );
 }
 

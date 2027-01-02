@@ -19,6 +19,10 @@
 //! the site's own type. The types the kernel and the plugins ship are no
 //! templates: every site has them.
 //!
+//! [`TemplateKind::GroupType`] is every group type of the main site. The copy is its
+//! label, settings, roles and content types, with each item type of the main
+//! site's it is made of that the site lacks.
+//!
 //! [`TemplateKind::Gather`] is a gather of the main site's own marked "Copy to new
 //! sites" (`site_gather_query.template`), which one it writes is unless it says
 //! otherwise. The copy is the whole definition, its addresses and feeds too. One
@@ -50,6 +54,8 @@ use uuid::Uuid;
 
 use crate::display::store;
 use crate::gather::{AddressTaken, GatherQuery, store as gathers};
+use crate::group::rules::parse_type;
+use crate::group::{GroupError, GroupType};
 use crate::models::role::{SITE_CHOSEN_PERMISSIONS, permission_diff, site_role_may_hold};
 use crate::models::tenant::DEFAULT_TENANT_ID;
 use crate::models::{CategoryRefused, ItemType};
@@ -65,6 +71,8 @@ pub enum TemplateKind {
     Role,
     /// An item type the main site wrote.
     ItemType,
+    /// A group type of the main site.
+    GroupType,
     /// A gather of the main site marked "Copy to new sites".
     Gather,
     /// A category of the main site, without its tags.
@@ -76,13 +84,20 @@ pub const NEW_SITE_CATEGORIES: &[&str] = &["tags", "topics", "stages"];
 
 impl TemplateKind {
     /// Every kind, as `trovato site adopt-template` lists them.
-    pub const ALL: [TemplateKind; 4] = [Self::Role, Self::ItemType, Self::Category, Self::Gather];
+    pub const ALL: [TemplateKind; 5] = [
+        Self::Role,
+        Self::ItemType,
+        Self::GroupType,
+        Self::Category,
+        Self::Gather,
+    ];
 
     /// The kind's name, on the command line and in `template_origin.kind`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Role => "role",
             Self::ItemType => "item_type",
+            Self::GroupType => "group_type",
             Self::Gather => "gather",
             Self::Category => "category",
         }
@@ -440,7 +455,7 @@ async fn copy_comment_type_in(
 
 /// Copy every template into the new site `tenant`, on its creation's own
 /// transaction, after the roles every site has were seeded: each item type the
-/// main site wrote, each gather it marks for new sites, each ordinary network role
+/// main site wrote, each of its group types, each gather it marks for new sites, each ordinary network role
 /// holding a permission a site role may hold, and the categories of
 /// [`NEW_SITE_CATEGORIES`] without their tags, under a name the site does not have
 /// yet. Returns the names copied. Nobody is given a copied role, and the
@@ -457,6 +472,7 @@ pub async fn copy_into_new_site_in(
     // The types first: a role's grants are over the fields the site has.
     for kind in [
         TemplateKind::ItemType,
+        TemplateKind::GroupType,
         TemplateKind::Gather,
         TemplateKind::Role,
         TemplateKind::Category,
@@ -489,6 +505,12 @@ pub async fn copy_into_new_site_in(
                     }
                 }
             }
+            TemplateKind::GroupType => {
+                for template in GroupTypeTemplate::read_in(conn, None).await? {
+                    template.copy_in(conn, tenant).await?;
+                    copied.push(template.machine_name);
+                }
+            }
             TemplateKind::Gather => {
                 for template in gathers::templates_in(conn, None).await? {
                     if copy_gather_in(conn, tenant, &template, false).await? {
@@ -515,13 +537,14 @@ pub async fn copy_into_new_site_in(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Adopted {
     /// The site had no copy and has one now, holding these permissions (a role),
-    /// fields (an item type), addresses (a gather) or nothing (a category).
+    /// fields (an item type), content types (a group type), addresses (a gather)
+    /// or nothing (a category).
     Copied { holds: Vec<String> },
     /// The site's own definition of the name is as it was.
     Unchanged,
-    /// The site's copy is now as the template: these permissions, fields or
-    /// addresses were added and these taken away. Of a category, `added` names
-    /// what of it was changed.
+    /// The site's copy is now as the template: these permissions, fields,
+    /// content types or addresses were added and these taken away. Of a category,
+    /// `added` names what of it was changed.
     Replaced {
         added: Vec<String>,
         removed: Vec<String>,
@@ -533,7 +556,8 @@ pub enum Adopted {
 /// it as it is, unless `replace`: then it is given the template's
 /// permissions, those it lacks added and those the template lacks taken
 /// away, the gather's whole definition, the item type's with its search weights
-/// and lenses (its items keep what they hold), or the category's label,
+/// and lenses (its items keep what they hold), the group type's label and
+/// settings (its groups stay), or the category's label,
 /// description, hierarchy, weight and tag type (its tags stay).
 /// The copy records its origin. A role adopted or replaced writes the
 /// events every change of a site's role writes, and every server drops what
@@ -545,7 +569,8 @@ pub enum Adopted {
 /// or administrator role, a name every site has its own of, an item type or a
 /// gather every site has, or a category an owner has), a replacement of `stages`,
 /// one holding no permission a site role may hold, a gather at an address another
-/// gather of the site has, or a failed statement. Nothing is
+/// gather of the site has, a group type that does not fit the site's content or its
+/// other group types, or a failed statement. Nothing is
 /// changed then.
 pub async fn adopt(
     pool: &PgPool,
@@ -559,6 +584,7 @@ pub async fn adopt(
     match kind {
         TemplateKind::Role => adopt_role(pool, tenant, id, replace).await,
         TemplateKind::ItemType => adopt_item_type(pool, tenant, id, replace).await,
+        TemplateKind::GroupType => adopt_group_type(pool, tenant, id, replace).await,
         TemplateKind::Gather => adopt_gather(pool, tenant, id, replace).await,
         TemplateKind::Category => adopt_category(pool, tenant, id, replace).await,
     }
@@ -968,99 +994,228 @@ async fn adopt_gather(pool: &PgPool, tenant: Uuid, id: &str, replace: bool) -> R
     Ok(done)
 }
 
-/// Whether a site wrote a type named `name` itself: one that is no copy of the
-/// main site's template.
-///
-/// # Errors
-///
-/// When the statement fails.
-pub async fn written_by_a_site(pool: &PgPool, name: &str) -> Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM site_item_type s \
-                        WHERE s.type = $1 AND s.tenant_id <> $2 \
-                          AND NOT EXISTS (SELECT 1 FROM item_type c \
-                                          WHERE c.type = s.type AND NOT c.template) \
-                          AND NOT EXISTS (SELECT 1 FROM template_origin o \
-                                          WHERE o.tenant_id = s.tenant_id \
-                                            AND o.kind = 'item_type' AND o.template_id = s.type))",
-    )
-    .bind(name)
-    .bind(DEFAULT_TENANT_ID)
-    .fetch_one(pool)
-    .await
-    .context("failed to look for a site's own item type")
+/// A group type of the main site as a template: its row.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+struct GroupTypeTemplate {
+    machine_name: String,
+    label: String,
+    config: serde_json::Value,
 }
 
-/// Give every site that has no type of the name of `template` its own copy of it, with the
-/// search weights and lenses the main site set for it, on `conn`. The sites given one.
-async fn give_item_type_in(
-    conn: &mut sqlx::PgConnection,
-    template: &ItemType,
-) -> Result<Vec<Uuid>> {
-    let given =
-        crate::services::catalogue_split::copy_to_sites(&mut *conn, template, false).await?;
-    weights::copy_from_main_in(&mut *conn, &given, &template.type_name).await?;
-    store::copy_from_main_in(&mut *conn, &given, &template.type_name).await?;
-    Ok(given)
-}
-
-/// Give every site that has no type of the name its own copy of each template
-/// in `names`, as [`adopt`] gives one site one: what a network group type is
-/// made of, which every site sees until group types are each site's own (part
-/// S10). Before each goes the comment type it names. A name that is no template is passed
-/// over. How many copies were made, of comment types too.
-///
-/// # Errors
-///
-/// When a statement fails; no site is given anything then.
-pub async fn give_item_types(pool: &PgPool, names: &[String]) -> Result<u64> {
-    let mut tx = pool.begin().await?;
-    // As a site being made takes it, so that none is made meanwhile without them.
-    sqlx::query("SELECT pg_advisory_xact_lock(96, 2)")
-        .execute(&mut *tx)
+impl GroupTypeTemplate {
+    /// The main site's group types, or the one named `name`, by name. Held, so
+    /// that the copy is of each as it is when `conn` commits.
+    async fn read_in(conn: &mut sqlx::PgConnection, name: Option<&str>) -> Result<Vec<Self>> {
+        sqlx::query_as(
+            "SELECT machine_name, label, config FROM group_type \
+             WHERE tenant_id IS NULL AND ($1::text IS NULL OR machine_name = $1) \
+             ORDER BY machine_name FOR SHARE",
+        )
+        .bind(name)
+        .fetch_all(conn)
         .await
-        .context("failed to wait for the item types")?;
-    let mut copies = 0;
+        .context("failed to read the main site's group types")
+    }
+
+    /// The row as a group type.
+    fn parsed(&self) -> Result<GroupType> {
+        parse_type(
+            self.machine_name.clone(),
+            self.label.clone(),
+            self.config.clone(),
+        )
+    }
+
+    /// SHA-256 of what the template holds, as its origin records it.
+    fn sha256(&self) -> String {
+        crate::canonical::sha256_hex(&serde_json::json!({
+            "kind": TemplateKind::GroupType.as_str(),
+            "machine_name": self.machine_name,
+            "label": self.label,
+            "config": self.config,
+        }))
+    }
+
+    /// Write the template as the site `tenant`'s own group type, over the one it
+    /// has, and record its origin, on `conn`.
+    async fn copy_in(&self, conn: &mut sqlx::PgConnection, tenant: Uuid) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO group_type (machine_name, label, config, created, changed, tenant_id) \
+             VALUES ($1, $2, $3, EXTRACT(EPOCH FROM NOW())::BIGINT, \
+                     EXTRACT(EPOCH FROM NOW())::BIGINT, $4) \
+             ON CONFLICT (tenant_id, machine_name) WHERE tenant_id IS NOT NULL DO UPDATE \
+             SET label = EXCLUDED.label, config = EXCLUDED.config, changed = EXCLUDED.changed",
+        )
+        .bind(&self.machine_name)
+        .bind(&self.label)
+        .bind(&self.config)
+        .bind(tenant)
+        .execute(&mut *conn)
+        .await
+        .context("failed to copy the group type")?;
+        record_origin_in(
+            conn,
+            tenant,
+            TemplateKind::GroupType,
+            &self.machine_name,
+            &self.sha256(),
+            None,
+        )
+        .await
+    }
+}
+
+/// The item types of `names` the site `tenant` lacks and the main site wrote,
+/// copied on `conn`, each after the comment type it names: those copied, and what
+/// came with each.
+async fn copy_missing_item_types_in(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    names: impl Iterator<Item = &str>,
+) -> Result<Vec<(String, Drawn)>> {
+    let mut copied = Vec::new();
     for name in names {
-        let Some(template) = ItemType::hold_shared(&mut tx, name)
+        if ItemType::find_for(&mut *conn, tenant, name)
+            .await?
+            .is_some()
+        {
+            continue;
+        }
+        ItemType::wait_for_comments(conn, tenant, name).await?;
+        let Some(row) = ItemType::hold_shared(conn, name)
             .await?
             .filter(|row| row.template)
         else {
             continue;
         };
-        // The comment type it names first: a content type names one of its site.
-        let named = crate::content::comment_fields::type_of(Some(&template.item_type.settings));
-        if let Some(comments) = ItemType::hold_shared(&mut tx, named).await?
-            && comments.template
-            && comments.item_type.kind == crate::content::kind::COMMENT_KIND
-        {
-            copies += give_item_type_in(&mut tx, &comments.item_type).await?.len() as u64;
+        copied.extend(copy_comment_type_in(conn, tenant, &row.item_type).await?);
+        if let Some(drawn) = copy_item_type_in(conn, tenant, &row.item_type).await? {
+            copied.push((name.to_string(), drawn));
         }
-        let given = give_item_type_in(&mut tx, &template.item_type).await?;
-        copies += given.len() as u64;
-        // Only where a copy was made now: another site's owner may have taken
-        // the grant for the site's own type back. Each role is locked as it is
-        // read, so one deleted meanwhile is passed over and does not fail the
-        // whole on its foreign key.
-        sqlx::query(
-            "INSERT INTO role_permissions (role_id, permission) \
-             SELECT r.id, 'create ' || s.type || ' content' FROM site_item_type s \
-             JOIN roles r ON r.tenant_id = s.tenant_id AND r.machine_name = 'system' \
-             WHERE s.type = $1 AND s.tenant_id = ANY($2) \
-             FOR KEY SHARE OF r \
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(name)
-        .bind(&given)
+    }
+    Ok(copied)
+}
+
+/// [`adopt`] for a group type.
+async fn adopt_group_type(
+    pool: &PgPool,
+    tenant: Uuid,
+    name: &str,
+    replace: bool,
+) -> Result<Adopted> {
+    if tenant == DEFAULT_TENANT_ID {
+        bail!("the templates are the main site's own, which has nothing to copy");
+    }
+    let mut tx = pool.begin().await?;
+    // As for an item type, which it may copy too.
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(96, 2)")
         .execute(&mut *tx)
         .await
-        .context("failed to let the sites create items of their type")?;
+        .context("failed to wait for the item types")?;
+    ItemType::wait_for_site_deletions(&mut tx).await?;
+    let Some(template) = GroupTypeTemplate::read_in(&mut tx, Some(name)).await?.pop() else {
+        bail!("the main site has no group type {name:?} to copy");
+    };
+    let wanted = template.parsed()?;
+    let own: Vec<GroupTypeTemplate> = sqlx::query_as(
+        "SELECT machine_name, label, config FROM group_type \
+         WHERE tenant_id = $1 ORDER BY machine_name FOR UPDATE",
+    )
+    .bind(tenant)
+    .fetch_all(&mut *tx)
+    .await
+    .context("failed to read the site's group types")?;
+    let (own, others): (Vec<_>, Vec<_>) = own.into_iter().partition(|t| t.machine_name == name);
+    let own = own.first();
+    if own.is_some_and(|own| !replace || *own == template) {
+        return Ok(Adopted::Unchanged);
     }
+
+    // It must fit the site, as a type its owner saves does.
+    wanted.validate(&others.iter().map(|t| t.machine_name.clone()).collect())?;
+    for other in &others {
+        if other.parsed()?.content_type(name).is_some() {
+            bail!(GroupError::ListedAsContent(
+                name.to_string(),
+                other.machine_name.clone()
+            ));
+        }
+    }
+    let holds = |t: &GroupType| -> Vec<String> {
+        t.content_types
+            .iter()
+            .map(|c| c.item_type.clone())
+            .collect()
+    };
+    let mut added = holds(&wanted);
+    let mut removed = Vec::new();
+    if let Some(own) = own {
+        removed = holds(&own.parsed()?);
+        let had = removed.clone();
+        removed.retain(|t| !added.contains(t));
+        added.retain(|t| !had.contains(t));
+        if let Some(held) =
+            crate::group::service::content_in_groups(&mut tx, tenant, name, &removed).await?
+        {
+            bail!(GroupError::ContentTypeInUse(held));
+        }
+    } else if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM item WHERE type = $1 AND tenant_id = $2)",
+    )
+    .bind(name)
+    .bind(tenant)
+    .fetch_one(&mut *tx)
+    .await
+    .context("failed to look for the site's items of the name")?
+    {
+        bail!(
+            "the site has content of a type of its own named {name:?}, which would become groups"
+        );
+    }
+
+    let made_of = std::iter::once(name).chain(wanted.content_types.iter().map(|c| &*c.item_type));
+    let item_types = copy_missing_item_types_in(&mut tx, tenant, made_of).await?;
+    if ItemType::find_for(&mut *tx, tenant, name).await?.is_none() {
+        bail!("neither the site nor the main site has an item type {name:?} for its groups");
+    }
+    template.copy_in(&mut tx, tenant).await?;
+    if own.is_none() {
+        crate::aggregate::media_uses::close_type(&mut tx, name, tenant).await?;
+    }
+    let done = match own {
+        None => Adopted::Copied { holds: added },
+        Some(_) => Adopted::Replaced { added, removed },
+    };
     tx.commit().await?;
-    if copies > 0 {
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::Lenses);
+
+    use crate::cache::generation::{CacheKind, bump_tenant};
+    bump_tenant(CacheKind::GroupTypes, tenant);
+    if !item_types.is_empty() {
+        bump_tenant(CacheKind::ContentTypes, tenant);
+        bump_tenant(CacheKind::Lenses, tenant);
+        site_roles::roles_changed(tenant);
     }
-    Ok(copies)
+    crate::edge_cache::purge([crate::edge_cache::tags::of_site_tag(tenant)]);
+    let audit = AuditTrail::offline(pool.clone()).await;
+    for (item_type, drawn) in item_types {
+        store::purge_lenses(tenant, &item_type, &drawn.lenses);
+        let mut details = serde_json::json!({ "name": &item_type });
+        drawn.tell(&mut details);
+        audit
+            .record_on(tenant, "create", "item_type", &item_type, None, details)
+            .await;
+    }
+    let (action, details) = match &done {
+        Adopted::Replaced { added, removed } => (
+            "update",
+            serde_json::json!({ "name": name, "added": added, "removed": removed }),
+        ),
+        _ => ("create", serde_json::json!({ "name": name })),
+    };
+    audit
+        .record_on(tenant, action, "group_type", name, None, details)
+        .await;
+    Ok(done)
 }
 
 /// [`adopt`] for a role.
@@ -1155,8 +1310,8 @@ mod tests {
         assert_eq!(
             refused.as_deref(),
             Some(
-                "unknown template kind \"text_format\": the kinds are: role, item_type, category, \
-                 gather"
+                "unknown template kind \"text_format\": the kinds are: role, item_type, \
+                 group_type, category, gather"
             )
         );
     }

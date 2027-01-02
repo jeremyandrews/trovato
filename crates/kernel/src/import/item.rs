@@ -516,12 +516,14 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         // A group starts with counts of its own, as `GroupService` gives it.
         sqlx::query(
             "INSERT INTO group_stats (group_id, member_count, content_count, last_activity) \
-             SELECT $1, 0, 0, $2 WHERE EXISTS (SELECT 1 FROM group_type WHERE machine_name = $3) \
-             ON CONFLICT DO NOTHING",
+             SELECT $1, 0, 0, $2 FROM group_type t \
+             WHERE t.machine_name = $3 AND t.tenant_id IS NOT DISTINCT FROM $4 \
+             FOR KEY SHARE OF t ON CONFLICT DO NOTHING",
         )
         .bind(r.id)
         .bind(r.created)
         .bind(&r.item_type)
+        .bind(crate::group::rules::owner_of(run.tenant))
         .execute(&mut *run.tx)
         .await
         .context("failed to start the group's counts")?;

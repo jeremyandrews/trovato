@@ -48,8 +48,8 @@ use uuid::Uuid;
 
 use super::with_names::WithNames;
 use crate::tenant_scope::{
-    KERNEL_WRITTEN_TABLES, PLUGIN_SITE_TABLES, READ_ONLY_ON_A_SITE, SITE_TAGGED_TABLES,
-    is_declared_site_table, is_per_site_table,
+    KERNEL_WRITTEN_TABLES, PLUGIN_SITE_TABLES, READ_ONLY_ON_A_SITE, is_declared_site_table,
+    is_refused_on_site_host, reads_the_networks_rows,
 };
 
 /// The column every scoped table names its site in.
@@ -133,9 +133,9 @@ const READS_INTERNALLY: &[&str] = &["ts_stat", "item_search_vector"];
 
 /// Whether, and how, `table` (folded to lower case) holds site rows.
 fn class_of(table: &str) -> Option<Class> {
-    if SITE_TAGGED_TABLES.contains(&table) {
+    if reads_the_networks_rows(table) {
         Some(Class::Shared)
-    } else if is_per_site_table(table)
+    } else if is_refused_on_site_host(table)
         || PLUGIN_SITE_TABLES.contains(&table)
         || is_declared_site_table(table)
     {

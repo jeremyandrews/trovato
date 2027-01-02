@@ -476,7 +476,7 @@ pub const TABLES: &[TableEntry] = &[
         name: "group_type",
         kind: TableKind::Both,
         export: ExportKey::OwnTenantId,
-        violation: Some("V13"),
+        violation: None,
         lists: Lists {
             site_tagged: true,
             ..Lists::NONE

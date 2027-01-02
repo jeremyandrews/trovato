@@ -205,8 +205,9 @@ pub const PER_SITE_VIEWS: &[&str] = &[
 /// tables (hosted tenancy part 6) are here too: item embeddings, the search
 /// statistics, the assistant conversations and the proposals name their
 /// site, and a plugin's SQL over them would read every site's. So do the
-/// group tables (hosted tenancy part 7): a group type (`NULL` for the
-/// network's) and a relationship name their site, and the counts and
+/// group tables (hosted tenancy part 7): a group type (`NULL` for the main
+/// site's, which no other site reads, [`reads_the_networks_rows`]) and a
+/// relationship name their site, and the counts and
 /// individual roles hang off a site's group; a plugin reaches groups through
 /// the `group-api` host interface, which answers per site. The unique field
 /// claims (`item_unique`, BG11p4) and the item reference index
@@ -243,6 +244,13 @@ pub const SITE_TAGGED_TABLES: &[&str] = &[
     "item_tag_parent",
     "item_aggregate",
 ];
+
+/// Whether a site reads the rows of `table` that name no site beside its own,
+/// in a plugin's call or SQL on its own host: not of the group types, whose
+/// rows with no site are the main site's own (hosted tenancy part S10).
+pub fn reads_the_networks_rows(table: &str) -> bool {
+    SITE_TAGGED_TABLES.contains(&table) && table != "group_type"
+}
 
 /// Plugin owned tables that hold one site's content and name it in
 /// `tenant_id` (hosted tenancy part 10): each row is about an item and takes

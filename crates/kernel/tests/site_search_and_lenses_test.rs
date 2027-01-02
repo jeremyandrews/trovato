@@ -19,7 +19,7 @@ use std::path::Path;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use common::{TestApp, extract_cookies, form_fields, run_test};
+use common::{TestApp, defer_cleanup, extract_cookies, form_fields, run_test};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use trovato_kernel::cache::generation::{CacheKind, bump_tenant};
@@ -27,6 +27,7 @@ use trovato_kernel::cache::page;
 use trovato_kernel::config_storage::DirectConfigStorage;
 use trovato_kernel::config_storage::yaml as config_yaml;
 use trovato_kernel::display::store;
+use trovato_kernel::group::{GroupContentType, GroupType, GroupVisibility};
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::middleware::edge_cache::DEFAULT_TAG_HEADER;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
@@ -1075,7 +1076,7 @@ fn a_new_site_and_an_adopted_type_bring_both() {
 }
 
 /// A comment type comes to a site with the content type that names it, and its weights
-/// and lenses with it: by adoption, and where a network group type gives every site the content
+/// and lenses with it: by adoption, and where a group type a site is given brings the content
 /// type.
 #[test]
 fn a_comment_type_brings_both_however_it_comes() {
@@ -1106,10 +1107,26 @@ fn a_comment_type_brings_both_however_it_comes() {
         site_templates::adopt(&app().db, &adopting.machine, "item_type", &host, false)
             .await
             .expect("adopt the template");
-        let copies = site_templates::give_item_types(&app().db, std::slice::from_ref(&host))
+        let club = type_name("club");
+        let mut holding = GroupType::new(&club, "Club", GroupVisibility::Public);
+        holding.content_types = vec![GroupContentType {
+            item_type: host.clone(),
+            cardinality: 1,
+        }];
+        let gone = club.clone();
+        defer_cleanup(move || async move {
+            let _ = app().state.groups().delete_type(&gone).await;
+            let _ = common::remove_type(&app().db, &gone).await;
+        });
+        app()
+            .state
+            .groups()
+            .save_type(&holding)
             .await
-            .expect("give every site the template");
-        assert!(copies >= 2, "the comment type is a copy too: {copies}");
+            .expect("a group type of the main site's that holds it");
+        site_templates::adopt(&app().db, &given.machine, "group_type", &club, false)
+            .await
+            .expect("adopt the group type");
         let has = async |tenant: Uuid| {
             let weights = count(OWN_WEIGHTS, tenant, &comments).await;
             (weights, count(OWN_LENSES, tenant, &comments).await)

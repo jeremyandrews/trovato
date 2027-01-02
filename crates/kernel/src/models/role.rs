@@ -135,9 +135,9 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     "administer site text formats",
     // A site's own group types and their roles on the site's own host, the
     // `trovato_groups` type screens (BG65): what a site's owner role holds.
-    // Each type it adds gets the site's own item type; a network group type
-    // stays `administer group types`. Granted by a migration to every site's
-    // owner, and by the site owner seeding.
+    // Every type there is the site's own, its copies of the main site's among
+    // them; the main site's stay `administer group types`. Granted by a
+    // migration to every site's owner, and by the site owner seeding.
     "administer site group types",
     // Enable and disable, on the site, the catalogue plugins offered to sites
     // (hosted tenancy part 10, `plugin::site_plugins`). Never install,
@@ -298,8 +298,8 @@ pub const NETWORK_ONLY_PERMISSIONS: &[&str] = &[
     "bypass maintenance mode",
     "administer content",
     "administer content types",
-    // The network's group types, which reach every site: a site's own types
-    // are `administer site group types` (BG65).
+    // The main site's group types, which are the templates new sites start
+    // with: a site's own are `administer site group types` (BG65).
     "administer group types",
     "administer gathers",
     // A site's own menus are `administer site menus` (BG100).
@@ -373,9 +373,9 @@ pub fn copied_to_new_sites(permission: &str) -> bool {
 /// site's own host (BG65), where [`ADMINISTER_GROUP_TYPES`] opens nothing.
 pub const ADMINISTER_SITE_GROUP_TYPES: &str = "administer site group types";
 
-/// The network permission that administers the network's group types, on
-/// the network host and on a single site. Network only: a network group
-/// type reaches every site.
+/// The network permission that administers the main site's group types, on
+/// the network host and on a single site. Network only: every new site gets a
+/// copy of each, and a site's own are [`ADMINISTER_SITE_GROUP_TYPES`]' to change.
 pub const ADMINISTER_GROUP_TYPES: &str = "administer group types";
 
 /// The permission that opens a site's own audit trail and tool invocations on

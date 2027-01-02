@@ -130,12 +130,12 @@ pub async fn enqueue<'e, E: PgExecutor<'e>>(
 /// granting outsiders `view content`, queues them, so the next drain takes
 /// them out of the anonymous index as any other write to them would.
 ///
-/// For a site's own type (`owner`), only that site's items: a group of a
-/// type of the same name on another site is another type.
+/// Only the items of `site`, whose type it is: a type of the name on another
+/// site is another type.
 pub async fn group_type_items<'e, E: PgExecutor<'e>>(
     executor: E,
     group_type: &str,
-    owner: Option<Uuid>,
+    site: Uuid,
 ) -> Result<Vec<Uuid>> {
     sqlx::query_scalar(
         "SELECT i.id FROM item i \
@@ -143,13 +143,13 @@ pub async fn group_type_items<'e, E: PgExecutor<'e>>(
                 OR EXISTS (SELECT 1 FROM group_relationship gc JOIN item g ON g.id = gc.group_id \
                            WHERE gc.kind = 'content' AND gc.target_type = 'item' \
                              AND gc.target_id = i.id AND g.type = $1)) \
-           AND i.kind = 0 AND ($3::uuid IS NULL OR i.tenant_id = $3) \
+           AND i.kind = 0 AND i.tenant_id = $3 \
            AND ((i.status = 1 AND i.stage_id = $2) \
                 OR EXISTS (SELECT 1 FROM search_page p WHERE p.item_id = i.id))",
     )
     .bind(group_type)
     .bind(LIVE_STAGE_ID)
-    .bind(owner)
+    .bind(site)
     .fetch_all(executor)
     .await
     .context("find a group type's items for the search index")

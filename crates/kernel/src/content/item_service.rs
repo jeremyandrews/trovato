@@ -2605,17 +2605,10 @@ impl ItemService {
 
     /// Drop the grants computed with the group type `item_type` (B298b), after
     /// an item of that type is deleted: a group item takes its memberships
-    /// with it (the delete trigger).
-    ///
-    /// Whatever site the delete runs on (the CLI, the network host): every
-    /// owner's type of that name, read from this server's copy. Nothing for
-    /// a type that is not a group type.
+    /// with it (the delete trigger). Nothing for a type that is not a group
+    /// type.
     async fn forget_deleted_group(&self, item_type: &str) {
-        if let Ok(owners) = self.inner.groups.owners_of(item_type).await {
-            for owner in owners {
-                self.inner.groups.forget_type(item_type, owner).await;
-            }
-        }
+        self.inner.groups.forget_type_of_deleted(item_type).await;
     }
 
     /// `"Copy of {title}"`, in `lang`, through the kernel's translation
@@ -2884,7 +2877,8 @@ impl ItemService {
         // that, so refuse rather than leave a group's rows pointing at an
         // item the group's rules do not allow.
         let grouped: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM group_type WHERE machine_name IN ($2, $3)) \
+            "SELECT EXISTS(SELECT 1 FROM item i JOIN LATERAL group_types_of(i.tenant_id) t \
+                           ON t.machine_name IN ($2, $3) WHERE i.id = $1) \
              OR EXISTS(SELECT 1 FROM group_relationship \
                        WHERE kind = 'content' AND target_type = 'item' AND target_id = $1)",
         )
@@ -5961,15 +5955,20 @@ impl ItemService {
         }
     }
 
-    pub(crate) async fn clear_erased_account_caches(&self, user: Uuid, item_types: &[String]) {
+    pub(crate) async fn clear_erased_account_caches(
+        &self,
+        user: Uuid,
+        group_types: &[(Uuid, String)],
+    ) {
         self.clear_cache();
         // The account's media items may have been a site's logo.
         if self.theme_prints(|items| !items.is_empty()) {
             crate::theme::choice::announce();
         }
         self.inner.groups.forget_user(user).await;
-        for kind in item_types {
-            self.inner.groups.forget_type_everywhere(kind).await;
+        for (site, name) in group_types {
+            let owner = crate::group::rules::owner_of(*site);
+            self.inner.groups.forget_type(name, owner).await;
         }
     }
 

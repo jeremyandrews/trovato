@@ -34,8 +34,7 @@ use crate::models::stage::LIVE_STAGE_ID;
 pub(crate) fn public_source(alias: &str) -> String {
     format!(
         "({alias}.kind = 0 AND {alias}.status = 1 AND {alias}.stage_id = '{LIVE_STAGE_ID}' \
-         AND NOT EXISTS (SELECT 1 FROM group_type gt WHERE gt.machine_name = {alias}.type \
-             AND (gt.tenant_id IS NULL OR gt.tenant_id = {alias}.tenant_id)) \
+         AND NOT EXISTS (SELECT 1 FROM group_type_of({alias}.tenant_id, {alias}.type)) \
          AND NOT EXISTS (SELECT 1 FROM group_relationship gc WHERE gc.target_type = 'item' \
              AND gc.target_id = {alias}.id AND gc.kind = 'content'))"
     )
@@ -170,8 +169,7 @@ pub(crate) async fn lock_and_sync(conn: &mut PgConnection, sources: &[Uuid]) -> 
 }
 
 /// Take a new group type's item type into account: an item of it is a group
-/// from now on, so no use by one is public; those of the site `owner`, which
-/// owns the type, or of every site for a type of the network (`None`).
+/// from now on, so no use by one is public; those of `site`, whose type it is.
 /// `item_type`'s group type row is written and not committed yet. A write of an
 /// item of the type that did not see it is waited for, and one that comes later
 /// waits for this transaction and then sees it; writes of items of other types
@@ -180,11 +178,7 @@ pub(crate) async fn lock_and_sync(conn: &mut PgConnection, sources: &[Uuid]) -> 
 /// # Errors
 ///
 /// A statement's failure.
-pub(crate) async fn close_type(
-    conn: &mut PgConnection,
-    item_type: &str,
-    owner: Option<Uuid>,
-) -> Result<()> {
+pub(crate) async fn close_type(conn: &mut PgConnection, item_type: &str, site: Uuid) -> Result<()> {
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT pg_advisory_xact_lock({})",
         type_lock_key("$1::text")
@@ -195,10 +189,10 @@ pub(crate) async fn close_type(
     .context("failed to wait for the writes of the type's items")?;
     let users: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT r.source_id FROM item_reference r JOIN item s ON s.id = r.source_id \
-         WHERE r.public_use AND s.type = $1 AND ($2::uuid IS NULL OR s.tenant_id = $2)",
+         WHERE r.public_use AND s.type = $1 AND s.tenant_id = $2",
     )
     .bind(item_type)
-    .bind(owner)
+    .bind(site)
     .fetch_all(&mut *conn)
     .await
     .context("failed to read the uses by items of a new group type")?;

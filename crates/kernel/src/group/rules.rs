@@ -46,7 +46,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use anyhow::{Context, Result};
 use sea_query::{Expr, PostgresQueryBuilder, Query, SimpleExpr, Value};
@@ -98,15 +98,13 @@ type Viewer = ViewerFacts;
 // The configured types
 // ---------------------------------------------------------------------------
 
-/// The group types one site sees, as one server holds them: the network's
-/// types and, on a site, the site's own (hosted tenancy part 7).
+/// The group types of one site, as one server holds them: its own and no
+/// other's (hosted tenancy part S10).
 #[derive(Debug, Default)]
 pub struct GroupTypeSet {
-    /// The site this set is for, `None` for the network's view (a single
-    /// site, the network host, and work outside any site).
+    /// The site this set is for, `None` for the main site (a single site, the
+    /// network host, and work outside any site).
     site: Option<Uuid>,
-    /// The names of the site's own types; every other one is the network's.
-    site_types: HashSet<String>,
     types: HashMap<String, GroupType>,
     /// Each type as the access rule reads it, converted once per set.
     facts: HashMap<String, GroupTypeFacts>,
@@ -142,41 +140,24 @@ impl GroupTypeSet {
             .collect();
         Self {
             site: None,
-            site_types: HashSet::new(),
             types,
             facts,
             content_by_op,
         }
     }
 
-    /// Build the set `site` sees from every stored type and its owner: the
-    /// network's (owner `None`) and `site`'s own, never another site's.
+    /// Build the set of `site` (`None` for the main site) from every stored
+    /// type and the site that owns it.
     pub fn for_site(site: Option<Uuid>, rows: &[(Option<Uuid>, GroupType)]) -> Self {
-        let visible = rows.iter().filter(|(owner, _)| visible_to(*owner, site));
-        let site_types = visible
-            .clone()
-            .filter(|(owner, _)| owner.is_some())
-            .map(|(_, t)| t.machine_name.clone())
-            .collect();
-        let mut set = Self::new(visible.map(|(_, t)| t.clone()));
+        let own = rows.iter().filter(|(owner, _)| *owner == site);
+        let mut set = Self::new(own.map(|(_, t)| t.clone()));
         set.site = site;
-        set.site_types = site_types;
         set
     }
 
-    /// The site this set is for, `None` for the network's view.
+    /// The site this set is for, `None` for the main site.
     pub fn site(&self) -> Option<Uuid> {
         self.site
-    }
-
-    /// The site that owns the type named `name`: `None` for a network type
-    /// (or a name this set does not hold).
-    pub fn owner(&self, name: &str) -> Option<Uuid> {
-        if self.site_types.contains(name) {
-            self.site
-        } else {
-            None
-        }
     }
 
     /// The field access block for an item whose group facts are `facts`: one
@@ -546,22 +527,24 @@ impl GroupPredicate {
         }
     }
 
-    /// `predicate` (or no group rule) narrowed to the rows no site's own
-    /// group type governs: neither a group of such a type nor in one. What
-    /// a listing that crosses sites adds, since the rules it reads are the
-    /// network's types alone (hosted tenancy part 7); such rows fail closed.
-    pub fn outside_site_types(predicate: Option<Self>) -> Self {
+    /// `predicate` (or no group rule), built from the main site's types,
+    /// narrowed to the rows whose own site rules them as the main site would:
+    /// what a listing that crosses sites adds. Each site has types of its own
+    /// (hosted tenancy part S10), so the main site's could show a row its site
+    /// closed; such rows fail closed ([`AS_ON_THE_MAIN_SITE`]).
+    pub fn ruled_as_on_the_main_site(predicate: Option<Self>) -> Self {
+        let agree = AS_ON_THE_MAIN_SITE.as_str();
         match predicate {
             Some(p) => Self {
-                template: format!("({} AND {OUTSIDE_SITE_TYPES})", p.template),
-                governed_template: format!("({} OR NOT {OUTSIDE_SITE_TYPES})", p.governed_template),
+                template: format!("({} AND {agree})", p.template),
+                governed_template: format!("({} OR NOT {agree})", p.governed_template),
                 ..p
             },
             None => Self {
-                template: OUTSIDE_SITE_TYPES.to_string(),
+                template: agree.to_string(),
                 values: Vec::new(),
                 unpublished: false,
-                governed_template: format!("(NOT {OUTSIDE_SITE_TYPES})"),
+                governed_template: format!("(NOT {agree})"),
                 governed_values: Vec::new(),
                 viewer_at: None,
             },
@@ -648,16 +631,40 @@ impl GroupPredicate {
     }
 }
 
-/// True for an `item` row no site's own group type governs: it is not a
-/// group of such a type, nor in a group of one. Constant SQL, no values.
-/// Each probe starts from the row itself (its site and type, or its own
-/// listings), so it reads the site type index by key and never ranges over
-/// other sites' types.
-const OUTSIDE_SITE_TYPES: &str = "(NOT EXISTS (SELECT 1 FROM group_type bt \
-     WHERE bt.tenant_id = item.tenant_id AND bt.machine_name = item.type) \
-     AND NOT EXISTS (SELECT 1 FROM group_relationship gc JOIN item g ON g.id = gc.group_id \
-     JOIN group_type bt ON bt.tenant_id = g.tenant_id AND bt.machine_name = g.type \
-     WHERE gc.target_type = 'item' AND gc.target_id = item.id AND gc.kind = 'content'))";
+/// True for an `item` row the main site's group types say of what its own site's
+/// do. The main site's rows are; on another site, the item is no group, or one
+/// of a type with the same rules on both, and each group it is in is of a type
+/// with the same rules on both, which lists the item's type. Two types have the
+/// same rules when their settings are equal but for those no access decision
+/// reads. Constant SQL, no values: each probe starts from the row itself and
+/// reads the types by their keys.
+static AS_ON_THE_MAIN_SITE: LazyLock<String> = LazyLock::new(|| {
+    // What a type has besides its rules.
+    const BESIDES: &str = "ARRAY['join_policy', 'creator_membership', 'creator_roles', \
+         'max_members', 'invite_expiry_days', 'path_key']";
+    let same_rules = |row: &str, and: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM group_type mt JOIN group_type st \
+                 ON st.machine_name = mt.machine_name AND st.tenant_id = {row}.tenant_id \
+             WHERE mt.tenant_id IS NULL AND mt.machine_name = {row}.type \
+               AND mt.config - {BESIDES} = st.config - {BESIDES}{and})"
+        )
+    };
+    format!(
+        "(item.tenant_id = '{DEFAULT_TENANT_ID}' OR ( \
+             (NOT EXISTS (SELECT 1 FROM group_type at WHERE at.machine_name = item.type \
+                 AND (at.tenant_id IS NULL OR at.tenant_id = item.tenant_id)) OR {own}) \
+             AND NOT EXISTS (SELECT 1 FROM group_relationship gc JOIN item g ON g.id = gc.group_id \
+                 WHERE gc.target_type = 'item' AND gc.target_id = item.id AND gc.kind = 'content' \
+                 AND NOT {around})))",
+        own = same_rules("item", ""),
+        around = same_rules(
+            "g",
+            " AND st.config -> 'content_types' \
+             @> jsonb_build_array(jsonb_build_object('item_type', item.type))",
+        ),
+    )
+});
 
 /// One expression as SQL text, its values inlined and escaped.
 pub(crate) fn render(expr: SimpleExpr) -> String {
@@ -1166,9 +1173,10 @@ impl GroupGrants {
 
 /// The revision of the rule that computes a viewer's grants, part of every
 /// entry's hash: a release that changes what the grants mean (B485a's
-/// anonymous floor) moves every entry to a new key, so none computed by
-/// the old rule is read by the new one.
-const GRANTS_RULE_REVISION: &[u8] = b"B485a anonymous floor";
+/// anonymous floor) or the epochs they are kept under (each site's types have
+/// their own) moves every entry to a new key, so none computed by the old rule
+/// is read by the new one.
+const GRANTS_RULE_REVISION: &[u8] = b"BG57s10 types per site";
 
 /// The digest of one type's config, the viewer's site roles and the rule's
 /// revision: part of the key of their grants in that type, so a change to
@@ -1193,10 +1201,9 @@ fn user_epoch_key(user_id: Uuid) -> String {
 }
 
 /// The epoch key of a group type's grants: replaced when the type is saved
-/// or deleted, or one of its groups is deleted. A site's own type names its
-/// site (`owner`), so two sites owning a type of the same name never share
-/// an epoch; a network type (every type of a single site) keeps the key it
-/// always had.
+/// or deleted, or one of its groups is deleted. It names the type's site
+/// (`owner`), so two sites' types of one name never share an epoch; a type of
+/// the main site (every type of a single site) keeps the key it always had.
 fn type_epoch_key(name: &str, owner: Option<Uuid>) -> String {
     match owner {
         Some(site) => format!("group:grants:epoch:site:{site}:type:{name}"),
@@ -1230,50 +1237,49 @@ fn entry_key(
 // The service face: cached types, decide, predicate
 // ---------------------------------------------------------------------------
 
-/// Whether a type owned by `owner` (`None` for the network's) is seen from
-/// `site` (`None` for the network's view): the network's by everyone, a
-/// site's own by that site alone. Every read of the types uses this rule.
-pub(crate) fn visible_to(owner: Option<Uuid>, site: Option<Uuid>) -> bool {
-    owner.is_none() || (site.is_some() && owner == site)
-}
-
-/// The site the current request is scoped to, `None` on the network host,
-/// outside a `host` mode request and on a single site: whose group types a
-/// read sees besides the network's (hosted tenancy part 7).
+/// The site whose group types a read sees and a write stores: the one the
+/// current request is scoped to, `None` for the main site (on the network host,
+/// outside a `host` mode request and on a single site).
 pub(crate) fn scope_site() -> Option<Uuid> {
-    crate::tenant_scope::tenant().filter(|t| *t != DEFAULT_TENANT_ID)
+    owner_of(crate::tenant_scope::write_tenant())
 }
 
-/// Every stored group type with its owner, and the set each site sees,
-/// built from them the first time that site asks.
+/// Whom the types of the site `tenant` are stored for: `None` for the main
+/// site's, whose rows name no site.
+pub(crate) fn owner_of(tenant: Uuid) -> Option<Uuid> {
+    Some(tenant).filter(|t| *t != DEFAULT_TENANT_ID)
+}
+
+/// Every stored group type with its owner, and each site's set, built from
+/// them the first time that site asks.
 struct StoredTypes {
     rows: Vec<(Option<Uuid>, GroupType)>,
-    /// The network's view, built at once: a single site's only one.
-    network: Arc<GroupTypeSet>,
-    /// Each site's view (the network's types and its own).
+    /// The main site's, built at once: a single site's only one.
+    main: Arc<GroupTypeSet>,
+    /// Every other site's.
     sites: RwLock<HashMap<Uuid, Arc<GroupTypeSet>>>,
 }
 
 impl StoredTypes {
     fn new(rows: Vec<(Option<Uuid>, GroupType)>) -> Self {
-        let network = Arc::new(GroupTypeSet::for_site(None, &rows));
+        let main = Arc::new(GroupTypeSet::for_site(None, &rows));
         Self {
             rows,
-            network,
+            main,
             sites: RwLock::new(HashMap::new()),
         }
     }
 
-    /// Every type of `set`, as the network's.
+    /// Every type of `set`, as the main site's.
     #[cfg(test)]
     fn of_set(set: &GroupTypeSet) -> Self {
         Self::new(set.iter().map(|t| (None, t.clone())).collect())
     }
 
-    /// The set `site` sees.
+    /// The set of `site`.
     fn view(&self, site: Option<Uuid>) -> Arc<GroupTypeSet> {
         let Some(site) = site else {
-            return self.network.clone();
+            return self.main.clone();
         };
         if let Ok(views) = self.sites.read()
             && let Some(set) = views.get(&site)
@@ -1346,7 +1352,7 @@ impl GroupRules {
         keys.extend(
             types
                 .iter()
-                .map(|t| type_epoch_key(&t.machine_name, set.owner(&t.machine_name))),
+                .map(|t| type_epoch_key(&t.machine_name, set.site())),
         );
         let mut values = cache
             .get_many_plain(&keys)
@@ -1507,7 +1513,7 @@ impl GroupRules {
     }
 
     /// Retire every user's grants in group type `name` owned by `owner`
-    /// (`None` for a network type): its roles, their mappings or its groups
+    /// (`None` for the main site): its roles, their mappings or its groups
     /// changed. Their grants in every other type, and in another site's type
     /// of the same name, stay.
     pub async fn forget_type(&self, name: &str, owner: Option<Uuid>) {
@@ -1519,36 +1525,21 @@ impl GroupRules {
         }
     }
 
-    /// The owners (`None` for the network) of the stored types named
-    /// `name`, from this server's copy, without copying any type.
-    pub async fn owners_of(&self, name: &str) -> Result<Vec<Option<Uuid>>> {
-        let held = self
-            .inner
-            .cached
-            .read()
-            .ok()
-            .and_then(|c| c.0.as_ref().cloned());
-        let stored = match held {
-            Some(stored) => stored,
-            None => self.reload_all().await?,
+    /// [`Self::forget_type`] for the type `item_type` of a deleted item, whose
+    /// memberships went with it: the scope's site's, or that of every site
+    /// with a type of the name when the delete runs outside any site (the
+    /// CLI). Nothing for a type that is no group type. Read from this server's
+    /// copy.
+    pub async fn forget_type_of_deleted(&self, item_type: &str) {
+        let Ok(stored) = self.stored().await else {
+            return;
         };
-        Ok(stored
-            .rows
-            .iter()
-            .filter(|(_, t)| t.machine_name == name)
-            .map(|(owner, _)| *owner)
-            .collect())
-    }
-
-    /// [`Self::forget_type`] for every stored type named `name`, the
-    /// network's included: for a change whose site is not known.
-    pub async fn forget_type_everywhere(&self, name: &str) {
-        let mut owners = self.owners_of(name).await.unwrap_or_default();
-        if !owners.contains(&None) {
-            owners.push(None);
-        }
-        for owner in owners {
-            self.forget_type(name, owner).await;
+        let scoped = crate::tenant_scope::current().is_some();
+        let site = scope_site();
+        for (owner, t) in &stored.rows {
+            if t.machine_name == item_type && (!scoped || *owner == site) {
+                self.forget_type(item_type, *owner).await;
+            }
         }
     }
 
@@ -1593,34 +1584,36 @@ impl GroupRules {
         }
     }
 
-    /// The group types the current request's site sees (the network's and
-    /// its own; the network's alone on the network host, outside a `host`
-    /// mode request and on a single site): this server's copy, loaded once
-    /// if there is none.
+    /// The group types of the current request's site (the main site's on the
+    /// network host, outside a `host` mode request and on a single site): this
+    /// server's copy, loaded once if there is none.
     pub async fn types(&self) -> Result<Arc<GroupTypeSet>> {
         self.types_for_site(scope_site()).await
     }
 
-    /// The group types the site whose tenant is `tenant` sees, whatever the
+    /// The group types of the site `tenant`, whatever the
     /// current scope: what a write reads for a group it has locked, which
     /// names its own site.
     pub async fn types_for(&self, tenant: Uuid) -> Result<Arc<GroupTypeSet>> {
-        self.types_for_site(Some(tenant).filter(|t| *t != DEFAULT_TENANT_ID))
-            .await
+        self.types_for_site(owner_of(tenant)).await
     }
 
     async fn types_for_site(&self, site: Option<Uuid>) -> Result<Arc<GroupTypeSet>> {
+        Ok(self.stored().await?.view(site))
+    }
+
+    /// This server's copy of every site's types, loaded once if there is none.
+    async fn stored(&self) -> Result<Arc<StoredTypes>> {
         let held = self
             .inner
             .cached
             .read()
             .ok()
             .and_then(|c| c.0.as_ref().cloned());
-        let stored = match held {
-            Some(stored) => stored,
-            None => self.reload_all().await?,
-        };
-        Ok(stored.view(site))
+        match held {
+            Some(stored) => Ok(stored),
+            None => self.reload_all().await,
+        }
     }
 
     /// What group rules say about `op` on `item` for `user`: which group
@@ -1962,7 +1955,7 @@ fn group_step(
 /// of a group: a digest of those memberships and the individual roles held
 /// in them, and the distinct roles. One row per type, however many groups.
 ///
-/// Only groups on `site` (the default tenant's for the network's view) are
+/// Only groups on `site` (the main site when `None`) are
 /// read, so a membership on one site never shapes the grants another site
 /// is answered from. A single site's groups are all the default tenant's.
 async fn load_standing(
@@ -1995,9 +1988,9 @@ async fn load_standing(
         .collect())
 }
 
-/// Read every group type, each with the site that owns it (`None` for a
-/// network type).
-pub(crate) async fn load_types(pool: &PgPool) -> Result<Vec<(Option<Uuid>, GroupType)>> {
+/// Read every site's group types, each with the site that owns it (`None` for
+/// the main site).
+async fn load_types(pool: &PgPool) -> Result<Vec<(Option<Uuid>, GroupType)>> {
     let rows: Vec<(Option<Uuid>, String, String, serde_json::Value)> =
         sqlx::query_as("SELECT tenant_id, machine_name, label, config FROM group_type")
             .fetch_all(pool)
@@ -2007,6 +2000,20 @@ pub(crate) async fn load_types(pool: &PgPool) -> Result<Vec<(Option<Uuid>, Group
         .map(|(owner, machine_name, label, config)| {
             parse_type(machine_name, label, config).map(|t| (owner, t))
         })
+        .collect()
+}
+
+/// Read the group types of the site `owner` (`None` for the main site), in no
+/// particular order.
+pub(crate) async fn load_types_of(pool: &PgPool, owner: Option<Uuid>) -> Result<Vec<GroupType>> {
+    let rows: Vec<(String, String, serde_json::Value)> =
+        sqlx::query_as("SELECT machine_name, label, config FROM group_types_of($1)")
+            .bind(owner)
+            .fetch_all(pool)
+            .await
+            .context("load a site's group types")?;
+    rows.into_iter()
+        .map(|(machine_name, label, config)| parse_type(machine_name, label, config))
         .collect()
 }
 

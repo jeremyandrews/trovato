@@ -1191,11 +1191,11 @@ fn an_item_page_follows_its_own_sites_type() {
     });
 }
 
-/// A network group type is seen by every site, so each gets a copy of the item
-/// types it is made of; and it does not take the name of a type a site wrote,
+/// A site that is given a group type of the main site's gets a copy of the item
+/// types it is made of; and it is not given one of the name of a type it wrote,
 /// whose items would become groups.
 #[test]
-fn a_network_group_types_item_types_reach_every_site() {
+fn a_copied_group_types_item_types_come_with_it() {
     run_test(async {
         let site = seed_site("s5group").await;
         let (club, post, taken) = (type_name("club"), type_name("post"), type_name("team"));
@@ -1217,7 +1217,17 @@ fn a_network_group_types_item_types_reach_every_site() {
             group_type
         };
         let groups = app().state.groups();
+        let adopt = async |name: &str| {
+            let done =
+                site_templates::adopt(&app().db, &site.machine, "group_type", name, false).await;
+            types.reload_from_db().await.unwrap();
+            app().state.items().group_rules().reload().await.unwrap();
+            done
+        };
         groups.save_type(&named(&club)).await.expect("a group type");
+        assert!(reads(&site, &club).await.is_none());
+        assert!(reads(&site, &post).await.is_none());
+        adopt(&club).await.expect("the site's copy");
         assert!(reads(&site, &club).await.is_some());
         assert!(reads(&site, &post).await.is_some());
         tenant_scope::scope(
@@ -1226,12 +1236,16 @@ fn a_network_group_types_item_types_reach_every_site() {
         )
         .await
         .expect("a group on the site");
-        let refused = groups.save_type(&named(&taken)).await.unwrap_err();
+        make_item(&site, &taken, "Ours", json!({})).await.unwrap();
+        groups
+            .save_type(&named(&taken))
+            .await
+            .expect("no concern of the site's");
+        let refused = adopt(&taken).await.unwrap_err();
         assert!(
-            refused.to_string().contains("is owned by a site"),
+            refused.to_string().contains("would become groups"),
             "{refused:#}"
         );
-        groups.delete_type(&club).await.unwrap();
     });
 }
 
@@ -2066,7 +2080,7 @@ fn a_new_shipped_type_gives_no_grant_over_a_sites_own() {
         assert!(!system_creates(&own, &name).await, "a shipped type's");
         assert!(system_creates(&plain, &name).await);
 
-        // And a template given to every site.
+        // And a template given to each.
         let name = type_name("receipt");
         write_own(&name).await;
         app()
@@ -2075,18 +2089,20 @@ fn a_new_shipped_type_gives_no_grant_over_a_sites_own() {
             .create(&name, "Receipt", None, json!({ "fields": [] }))
             .await
             .expect("the main site writes one too");
-        site_templates::give_item_types(&app().db, std::slice::from_ref(&name))
-            .await
-            .unwrap();
+        for site in [&own, &plain] {
+            site_templates::adopt(&app().db, &site.machine, "item_type", &name, false)
+                .await
+                .unwrap();
+        }
         assert!(!system_creates(&own, &name).await, "a template's");
         assert!(system_creates(&plain, &name).await);
     });
 }
 
-/// A template is given to every site while one site's `system` role is being
-/// deleted: that site's grant is passed over, and every other site has its own.
+/// A template is given to a site while the site's `system` role is being deleted:
+/// its grant is passed over, and another site has its own.
 #[test]
-fn a_role_deleted_meanwhile_does_not_stop_a_template_given_to_every_site() {
+fn a_role_deleted_meanwhile_does_not_stop_a_template_given_to_a_site() {
     run_test(async {
         let (losing, plain) = (seed_site("s26losing").await, seed_site("s26plain").await);
         let name = type_name("voucher");
@@ -2114,7 +2130,7 @@ fn a_role_deleted_meanwhile_does_not_stop_a_template_given_to_every_site() {
             .await
             .unwrap();
         let (given, ()) = tokio::join!(
-            site_templates::give_item_types(&app().db, std::slice::from_ref(&name)),
+            site_templates::adopt(&app().db, &losing.machine, "item_type", &name, false),
             async {
                 // Until it waits for the delete.
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -2133,7 +2149,10 @@ fn a_role_deleted_meanwhile_does_not_stop_a_template_given_to_every_site() {
                 deleting.commit().await.unwrap();
             }
         );
-        given.expect("the template is given to every site");
+        given.expect("the template is given to the site");
+        site_templates::adopt(&app().db, &plain.machine, "item_type", &name, false)
+            .await
+            .expect("and to another");
         assert!(system_creates(&plain, &name).await);
         assert!(!system_creates(&losing, &name).await);
     });

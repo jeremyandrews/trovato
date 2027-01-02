@@ -6549,15 +6549,16 @@ fn group_type_named(name: &str, visibility: GroupVisibility) -> GroupType {
     t
 }
 
-/// The turn of the tests that save a network group type: every site is given its
-/// own copy of the item type it is made of, which a test that compares a whole
-/// site before and after must not see arrive. Taken after [`cache_turn_read`].
+/// The turn of the tests that save a group type on the main site: a site made
+/// meanwhile is given its own copy of it and of its item type, which go with the
+/// test, and a test that compares a whole site before and after must not see that.
+/// Taken after [`cache_turn_read`].
 static NETWORK_GROUP_TYPES: common::SiteLock =
     common::SiteLock::new("tenant_isolation:network_group_types");
 
 /// A fresh group type name, its item type removed when the test ends (after
-/// the sites seeded later, whose own types and groups go with them), and a
-/// network type of that name, if one was saved, deleted first.
+/// the sites seeded later, whose own types and groups go with them), and the
+/// types of that name, every site's, deleted first.
 fn group_type_name(app: &TestApp, tag: &str) -> String {
     let name = format!("bg4k{tag}{}", &Uuid::now_v7().simple().to_string()[20..]);
     let (db, groups, cleanup_name) = (app.db.clone(), app.state.groups().clone(), name.clone());
@@ -6568,6 +6569,7 @@ fn group_type_name(app: &TestApp, tag: &str) -> String {
             .execute(&db)
             .await;
         for sql in [
+            "DELETE FROM group_type WHERE machine_name = $1",
             "DELETE FROM site_item_type WHERE type = $1",
             "DELETE FROM item_type WHERE type = $1",
         ] {
@@ -6595,8 +6597,8 @@ async fn group_on(app: &TestApp, tenant: Uuid, type_name: &str, title: &str) -> 
 }
 
 /// A type a site defines is unknown on every other site (listed, read or
-/// used to create a group), while a network type is usable on both; a site
-/// type never takes a network type's name, nor the network a site's.
+/// used to create a group), and so is the main site's on a site that has no
+/// copy of it; each may take the other's name, and none changes the other's.
 #[test]
 fn a_sites_own_group_type_is_unknown_on_another_site() {
     run_test(async {
@@ -6611,11 +6613,12 @@ fn a_sites_own_group_type_is_unknown_on_another_site() {
         let (_host_b, tenant_b) = seed_site(app, "bg4k-tb", admin).await;
         let groups = app.state.groups();
 
-        // The network type is saved outside any site; A's own type on A.
+        // The main site's type is saved outside any site, when A and B are
+        // there; A's own type on A.
         groups
             .save_type(&group_type_named(&network, GroupVisibility::Public))
             .await
-            .expect("save the network type");
+            .expect("save the main site's type");
         tenant_scope::scope(
             scope_of(tenant_a),
             groups.save_type(&group_type_named(&own, GroupVisibility::Public)),
@@ -6636,7 +6639,7 @@ fn a_sites_own_group_type_is_unknown_on_another_site() {
             Some(Some(tenant_a)),
             "A's type is stored as A's"
         );
-        assert_eq!(owner(&network), Some(None), "the network type is no site's");
+        assert_eq!(owner(&network), Some(None), "the main site's names no site");
 
         let names = |tenant: Uuid| async move {
             tenant_scope::scope(scope_of(tenant), groups.list_types())
@@ -6648,13 +6651,15 @@ fn a_sites_own_group_type_is_unknown_on_another_site() {
         };
         let on_a = names(tenant_a).await;
         let on_b = names(tenant_b).await;
-        assert!(on_a.contains(&own) && on_a.contains(&network), "{on_a:?}");
-        assert!(on_b.contains(&network), "B sees the network type: {on_b:?}");
-        assert!(!on_b.contains(&own), "B lists A's own type: {on_b:?}");
+        assert!(on_a.contains(&own) && !on_a.contains(&network), "{on_a:?}");
+        assert!(
+            !on_b.contains(&network) && !on_b.contains(&own),
+            "B lists another site's type: {on_b:?}"
+        );
         let outside = groups.list_types().await.expect("list types");
         assert!(
             !outside.iter().any(|t| t.machine_name == own),
-            "the network's own listing shows a site's type"
+            "the main site's own listing shows a site's type"
         );
         assert!(
             tenant_scope::scope(scope_of(tenant_b), groups.get_type(&own))
@@ -6683,65 +6688,48 @@ fn a_sites_own_group_type_is_unknown_on_another_site() {
             "refused as {refused:#}, a missing type as {missing:#}"
         );
         group_on(app, tenant_a, &own, "bg4k A's own group").await;
-        group_on(app, tenant_a, &network, "bg4k A's network group").await;
-        group_on(app, tenant_b, &network, "bg4k B's network group").await;
 
-        // Neither side may take the other's name.
-        let shadow = tenant_scope::scope(
+        // Each may take the other's name, and the other's type stays as it is.
+        tenant_scope::scope(
             scope_of(tenant_b),
             groups.save_type(&group_type_named(&network, GroupVisibility::Private)),
         )
         .await
-        .expect_err("B shadowing the network type");
-        assert!(
-            matches!(group_error(&shadow), Some(GroupError::NetworkType(_))),
-            "{shadow:#}"
+        .expect("B's own type of the main site's name");
+        let of_main = groups.get_type(&network).await.expect("get type");
+        assert_eq!(
+            of_main.map(|t| t.visibility),
+            Some(GroupVisibility::Public),
+            "B's save changed the main site's type"
         );
-        let taken = groups
-            .save_type(&group_type_named(&own, GroupVisibility::Private))
-            .await
-            .expect_err("the network taking A's name");
-        assert!(
-            matches!(group_error(&taken), Some(GroupError::SiteType(_))),
-            "{taken:#}"
-        );
-        // A network type is seen on A too, so it may not hold A's groups as
-        // its content.
+        group_on(app, tenant_b, &network, "bg4k B's own group").await;
+        // What the main site's type holds is no concern of A's, whose groups
+        // are of a type of the name.
         let holder = group_type_name(app, "hold");
-        let mut nesting = group_type_named(&holder, GroupVisibility::Public);
-        nesting.content_types.push(GroupContentType {
+        let mut holding = group_type_named(&holder, GroupVisibility::Public);
+        holding.content_types.push(GroupContentType {
             item_type: own.clone(),
             cardinality: 1,
         });
-        let nested = groups
-            .save_type(&nesting)
+        groups
+            .save_type(&holding)
             .await
-            .expect_err("a network type holding A's groups");
+            .expect("a type of the main site holding items of that name");
         assert!(
-            matches!(group_error(&nested), Some(GroupError::InvalidType(_))),
-            "{nested:#}"
-        );
-        let deleted = tenant_scope::scope(scope_of(tenant_b), groups.delete_type(&network)).await;
-        assert!(
-            matches!(
-                deleted.as_ref().map_err(group_error),
-                Err(Some(GroupError::NetworkType(_)))
-            ),
-            "B deleting the network type: {deleted:?}"
-        );
-        let still: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM group_type WHERE machine_name = ANY($1)")
-                .bind(vec![own.clone(), network.clone()])
-                .fetch_one(&app.db)
+            tenant_scope::scope(scope_of(tenant_b), groups.delete_type(&network))
                 .await
-                .expect("count types");
-        assert_eq!(
-            still, 2,
-            "a refused save or delete changed the stored types"
+                .expect("B deletes its own"),
         );
+        let still: Vec<Option<Uuid>> =
+            sqlx::query_scalar("SELECT tenant_id FROM group_type WHERE machine_name = $1")
+                .bind(&network)
+                .fetch_all(&app.db)
+                .await
+                .expect("the types of the name");
+        assert_eq!(still, [None], "B's delete took the main site's type");
 
-        // Deleting the name from outside any site, where no network type of
-        // it exists, deletes nothing of A's.
+        // Deleting the name from outside any site, where the main site has no
+        // type of it, deletes nothing of A's.
         let reader = plain_user(app).await;
         app.put_account_on_tenant(reader.id, tenant_a).await;
         let own_group = group_on(app, tenant_a, &own, "bg4k A's own group, kept").await;
@@ -6756,7 +6744,7 @@ fn a_sites_own_group_type_is_unknown_on_another_site() {
                 .delete_type(&own)
                 .await
                 .expect("delete outside a site"),
-            "the network deleted A's own type"
+            "the main site deleted A's own type"
         );
         let kept: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM group_relationship WHERE group_id = $1")
@@ -6772,8 +6760,8 @@ fn a_sites_own_group_type_is_unknown_on_another_site() {
 }
 
 /// A network wide gather on the network host lists every site's items, but
-/// never one a site's own group type governs: the rules it reads are the
-/// network's types, so such a row is left out rather than shown.
+/// never one whose site has other rules for its group: the rules it reads are
+/// the main site's types, so such a row is left out rather than shown.
 #[test]
 fn a_network_wide_gather_never_lists_a_sites_own_group_content() {
     run_test(async {

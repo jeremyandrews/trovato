@@ -1843,24 +1843,39 @@ unsafe extern "C" {
     fn __group_types(out_ptr: i32, out_max: i32) -> i32;
     #[link_name = "save-group-type"]
     fn __save_group_type(t_ptr: i32, t_len: i32) -> i32;
+    #[link_name = "delete-group-type"]
+    fn __delete_group_type(n_ptr: i32, n_len: i32) -> i32;
 }
 
-/// Every group type's config as a JSON array, for a user holding `administer
-/// group types` (B298c). On a site's own host, the site's own types only, for
-/// a user holding `administer site group types`.
+/// Every group type's config of the current site as a JSON array, for a user
+/// holding `administer group types` (B298c), on a site's own host `administer
+/// site group types`.
 #[cfg(target_arch = "wasm32")]
 pub fn group_types() -> Result<String, i32> {
     group_out(|o, m| unsafe { __group_types(o, m) })
 }
 
-/// Save one group type's config, for a user holding `administer group types`
-/// (B298c). On a site's own host it is saved as the site's own, for a user
-/// holding `administer site group types`; a name a network type, or for a new
-/// type a network item type, already uses is refused with
+/// Save one group type's config as the current site's, for a user holding
+/// `administer group types` (B298c), on a site's own host `administer site
+/// group types`. No other site's type of the name is changed. On a site other
+/// than the main one a new type whose name an item type of the site has is
+/// refused with
 /// [`host_errors::ERR_GROUP_CONFLICT`](crate::host_errors::ERR_GROUP_CONFLICT).
 #[cfg(target_arch = "wasm32")]
 pub fn save_group_type(type_json: &str) -> Result<(), i32> {
     let r = unsafe { __save_group_type(type_json.as_ptr() as i32, type_json.len() as i32) };
+    if r < 0 { Err(r) } else { Ok(()) }
+}
+
+/// Delete the current site's group type `name`, for a user who may save it
+/// (BG57s10). Refused with
+/// [`host_errors::ERR_GROUP_CONFLICT`](crate::host_errors::ERR_GROUP_CONFLICT)
+/// while the site has an item of the type, and with
+/// [`host_errors::ERR_GROUP_NOT_FOUND`](crate::host_errors::ERR_GROUP_NOT_FOUND)
+/// when it has no such group type. Its item type stays.
+#[cfg(target_arch = "wasm32")]
+pub fn delete_group_type(name: &str) -> Result<(), i32> {
+    let r = unsafe { __delete_group_type(name.as_ptr() as i32, name.len() as i32) };
     if r < 0 { Err(r) } else { Ok(()) }
 }
 
@@ -1872,6 +1887,11 @@ pub fn group_types() -> Result<String, i32> {
 /// Native stub: there is no kernel.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_group_type(_type_json: &str) -> Result<(), i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn delete_group_type(_name: &str) -> Result<(), i32> {
     Err(crate::host_errors::ERR_NO_SERVICES)
 }
 

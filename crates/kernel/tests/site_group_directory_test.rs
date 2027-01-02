@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! A hosted site's group directory and content tab (BG118).
 //!
-//! On a site's own host `/groups` lists the site's own groups and its groups
-//! of the network's types, with their member and item counts, and a group's
+//! On a site's own host `/groups` lists the site's own groups, those of its
+//! copies of the main site's types among them, with their member and item counts, and a group's
 //! content tab lists its items with a pager. Nothing of another site appears:
 //! two sites here each own a group type of the same machine name, with
 //! groups, members and items. A private group shows to its members only, and
@@ -285,7 +285,8 @@ fn group_type(name: &str, label: &str, visibility: GroupVisibility, doc: &str) -
     t
 }
 
-/// A network group type, removed when the test ends (after the sites).
+/// A group type of the main site, removed when the test ends (after the sites).
+/// A site made after it has a copy.
 async fn network_type(app: &'static TestApp, t: GroupType) {
     let (db, name) = (app.db.clone(), t.machine_name.clone());
     defer_cleanup(move || async move {
@@ -304,7 +305,7 @@ async fn network_type(app: &'static TestApp, t: GroupType) {
         .groups()
         .save_type(&t)
         .await
-        .expect("save a network group type");
+        .expect("save a group type on the main site");
 }
 
 /// A site made through the production service, routed on its own host, and
@@ -487,7 +488,7 @@ struct World {
 }
 
 /// Two sites that each own a public group type of the same machine name, A
-/// also a private type and a group of a network type, with groups, members
+/// also a private type and a group of its copy of the main site's, with groups, members
 /// and items.
 async fn two_sites(app: &'static TestApp, tag: &str) -> World {
     let sfx = suffix();
@@ -554,7 +555,7 @@ async fn two_sites(app: &'static TestApp, tag: &str) -> World {
     let a_network_id = group(app, a.id, &network, &a_network).await;
     let b_public_id = group(app, b.id, &shared, &b_public).await;
 
-    // A's public group: two members, three items. A's network type group:
+    // A's public group: two members, three items. A's group of its copy:
     // one item. B's: one member, one item.
     member(app, a.id, a_public_id, member_account.id).await;
     member(app, a.id, a_public_id, second_account.id).await;
@@ -595,7 +596,7 @@ async fn two_sites(app: &'static TestApp, tag: &str) -> World {
 }
 
 /// Each site's `/groups`, signed out, lists its own public groups with their
-/// member and item counts, its group of a network type, and nothing of the
+/// member and item counts, its group of a copied type, and nothing of the
 /// other site; the network host's lists no site's own type or group.
 #[test]
 fn each_sites_directory_lists_its_own_groups_with_their_counts() {
@@ -608,7 +609,7 @@ fn each_sites_directory_lists_its_own_groups_with_their_counts() {
         assert!(html.contains(&w.a_label), "A lists its own type: {html}");
         assert!(
             html.contains(&w.network_label),
-            "A lists the network type: {html}"
+            "A lists its copy of the main site's type: {html}"
         );
         assert_eq!(
             row_counts(&html, &w.a_public),
@@ -618,7 +619,7 @@ fn each_sites_directory_lists_its_own_groups_with_their_counts() {
         assert_eq!(
             row_counts(&html, &w.a_network),
             Some((0, 1)),
-            "A's group of the network type: {html}"
+            "A's group of its copy: {html}"
         );
         for absent in [&w.b_label, &w.b_public, &w.a_private] {
             assert!(!html.contains(absent.as_str()), "A lists {absent}: {html}");
@@ -943,9 +944,8 @@ fn the_directory_costs_the_same_statements_for_one_group_as_for_fifty() {
         println!("directory statements: one group {one_count}, fifty groups {many_count}");
         assert!(one_count > 0, "the statements were counted");
         // Every group type the site sees costs its one candidate list, with
-        // groups or without: a network type another test saves meanwhile is
-        // seen by both sites, but not always at both measures. That list
-        // aside, the two pages run the same statements: the access decision,
+        // groups or without, and a site made while another test's type is the
+        // main site's has a copy of it. Those lists aside, the two pages run the same statements: the access decision,
         // the counts and the page's own, once each whatever the groups.
         let per_group = |statements: &[String]| {
             let mut rest: Vec<String> = statements

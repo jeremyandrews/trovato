@@ -13,7 +13,7 @@ use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use super::rules::{GroupDecision, GroupRules, load_types, parse_type, scope_site};
+use super::rules::{GroupDecision, GroupRules, load_types_of, parse_type, scope_site};
 use super::types::{GroupType, GroupTypeError, MemberState, RoleScope};
 use crate::cache::generation::{CacheKind, bump};
 use crate::content::{ContentTypeRegistry, ItemService};
@@ -70,13 +70,10 @@ pub enum GroupError {
     InviteExpired,
     #[error("no user matches '{0}'")]
     UnknownUserName(String),
-    #[error("group type '{0}' is the network's, so a site cannot save or delete it")]
-    NetworkType(String),
-    #[error("group type '{0}' is owned by a site, so the network cannot take its name")]
-    SiteType(String),
-    /// A site's new group type named like an item type the site does not own
-    /// (the network's): the words item types give for a taken name
-    /// (`CreateContentTypeError::AlreadyExists`).
+    #[error("the site has content of the group type '{0}', so the type cannot be deleted")]
+    TypeInUse(String),
+    /// A site's new group type named like an item type it has: the words item
+    /// types give for a taken name (`CreateContentTypeError::AlreadyExists`).
     #[error("A content type with machine name '{0}' already exists.")]
     ItemTypeTaken(String),
     #[error("user {0} is not a member of the group")]
@@ -237,24 +234,9 @@ impl GroupService {
     // Group types
     // -----------------------------------------------------------------------
 
-    /// Every group type the current request's site sees: the network's
-    /// and, on a site, its own (hosted tenancy part 7).
+    /// The group types of the current request's site, by machine name.
     pub async fn list_types(&self) -> Result<Vec<GroupType>> {
-        let mut types = visible_types(load_types(&self.pool).await?, scope_site());
-        types.sort_by(|a, b| a.machine_name.cmp(&b.machine_name));
-        Ok(types)
-    }
-
-    /// The group types the current request's site owns: on a site, its own
-    /// types and never the network's (BG65); elsewhere the network's.
-    pub async fn list_own_types(&self) -> Result<Vec<GroupType>> {
-        let owner = scope_site();
-        let mut types: Vec<GroupType> = load_types(&self.pool)
-            .await?
-            .into_iter()
-            .filter(|(o, _)| *o == owner)
-            .map(|(_, t)| t)
-            .collect();
+        let mut types = load_types_of(&self.pool, scope_site()).await?;
         types.sort_by(|a, b| a.machine_name.cmp(&b.machine_name));
         Ok(types)
     }
@@ -264,57 +246,27 @@ impl GroupService {
         Ok(self.rules().types().await?.get(name).cloned())
     }
 
-    /// Create or replace a group type, creating its item type when the site
-    /// has none of that name.
+    /// Create or replace a group type of the current request's site, creating
+    /// its item type when the site has none of that name. No other site's type
+    /// of the name is read or written (hosted tenancy part S10).
     ///
-    /// Refused when it is invalid, when another type lists it as content, or
-    /// when it drops a content type whose items are still in its groups (they
-    /// would leave group rules silently).
-    ///
-    /// Saved on a site's own host, the type is that site's: refused when the
-    /// network has a type of that name, and a new one is refused when the
-    /// network has an item type of that name, which the site's type would
-    /// otherwise share (BG65). Its item type is the site's own. Saved
-    /// anywhere else, it is a network type every site sees: refused when a
-    /// site owns a type of that name.
+    /// Refused when it is invalid, when another type of the site lists it as
+    /// content, or when it drops a content type whose items are still in its
+    /// groups (they would leave group rules silently). On a site other than the
+    /// main one a new type is also refused when the site has an item type of the
+    /// name, whose items would become groups.
     pub async fn save_type(&self, group_type: &GroupType) -> Result<()> {
         // Site roles are stored by machine name, whatever the caller named
         // them by (a plugin or a file from before machine names).
         let canonical = group_type.with_site_role_machine_names();
         let group_type = &canonical;
         let owner = scope_site();
-        let stored = load_types(&self.pool).await?;
-        match owner {
-            Some(_)
-                if stored
-                    .iter()
-                    .any(|(o, t)| o.is_none() && t.machine_name == group_type.machine_name) =>
-            {
-                return Err(GroupError::NetworkType(group_type.machine_name.clone()).into());
-            }
-            None if stored
+        let site = crate::tenant_scope::write_tenant();
+        let existing = load_types_of(&self.pool, owner).await?;
+        let new_on_a_site = owner.is_some()
+            && !existing
                 .iter()
-                .any(|(o, t)| o.is_some() && t.machine_name == group_type.machine_name) =>
-            {
-                return Err(GroupError::SiteType(group_type.machine_name.clone()).into());
-            }
-            _ => {}
-        }
-        // A site's new type must end up with the site's own item type: checked
-        // once the item type below exists, so a network item type created
-        // meanwhile is caught too.
-        let new_site_type = owner.is_some()
-            && !stored
-                .iter()
-                .any(|(o, t)| *o == owner && t.machine_name == group_type.machine_name);
-        // A network type is seen by every site, so it is checked against
-        // every site's types: it must not nest with any of them. A site's
-        // own type is checked against what that site sees.
-        let existing: Vec<GroupType> = if owner.is_none() {
-            stored.into_iter().map(|(_, t)| t).collect()
-        } else {
-            visible_types(stored, owner)
-        };
+                .any(|t| t.machine_name == group_type.machine_name);
         let others: HashSet<String> = existing
             .iter()
             .filter(|t| t.machine_name != group_type.machine_name)
@@ -333,6 +285,7 @@ impl GroupService {
             )
             .into());
         }
+        let taken = || GroupError::ItemTypeTaken(group_type.machine_name.clone());
         if self
             .content_types
             .get_or_load(&group_type.machine_name)
@@ -350,45 +303,18 @@ impl GroupService {
                 .await
             {
                 Ok(()) => {}
-                // Created meanwhile by another writer: it exists, as wanted.
+                // Created meanwhile by another writer: the name is taken on a
+                // site, and the type exists, as wanted, on the main one.
+                Err(crate::content::CreateContentTypeError::AlreadyExists { .. })
+                    if new_on_a_site =>
+                {
+                    return Err(taken().into());
+                }
                 Err(crate::content::CreateContentTypeError::AlreadyExists { .. }) => {}
                 Err(e) => return Err(anyhow::anyhow!("create the group item type: {e}")),
             }
-        }
-        // On a site, a new type's item type is the site's own or the name is
-        // taken, by a type the kernel or a plugin ships, whose items on this
-        // site would otherwise become groups. Once the site owns it, it stays the
-        // site's whatever is shipped later.
-        if let Some(site) = owner.filter(|_| new_site_type)
-            && crate::models::ItemType::find_own(&self.pool, site, &group_type.machine_name)
-                .await?
-                .is_none()
-        {
-            return Err(GroupError::ItemTypeTaken(group_type.machine_name.clone()).into());
-        }
-        // Every site sees a network type, and each has item types of its own, so
-        // each needs the ones this type is made of. A site that wrote a type of
-        // the new group type's name keeps it, and its items must not become
-        // groups: the name is taken.
-        if owner.is_none() {
-            let new = !existing
-                .iter()
-                .any(|t| t.machine_name == group_type.machine_name);
-            if new
-                && crate::services::site_templates::written_by_a_site(
-                    &self.pool,
-                    &group_type.machine_name,
-                )
-                .await?
-            {
-                return Err(GroupError::SiteType(group_type.machine_name.clone()).into());
-            }
-            let mut made_of = vec![group_type.machine_name.clone()];
-            made_of.extend(group_type.content_types.iter().map(|c| c.item_type.clone()));
-            if crate::services::site_templates::give_item_types(&self.pool, &made_of).await? > 0 {
-                self.content_types.reload_from_db().await?;
-                crate::cache::generation::bump(crate::cache::generation::CacheKind::ContentTypes);
-            }
+        } else if new_on_a_site {
+            return Err(taken().into());
         }
 
         let mut config = serde_json::to_value(group_type).context("serialize group type")?;
@@ -422,27 +348,15 @@ impl GroupService {
                 .map(|c| c.item_type.clone())
                 .collect();
             if !dropped.is_empty() {
-                let in_use: Option<String> = sqlx::query_scalar(
-                    "SELECT i.type FROM group_relationship gc \
-                     JOIN item g ON g.id = gc.group_id \
-                     JOIN item i ON i.id = gc.target_id \
-                     WHERE gc.kind = 'content' AND gc.target_type = 'item' \
-                       AND g.type = $1 AND i.type = ANY($2) \
-                       AND ($3::uuid IS NULL OR g.tenant_id = $3) LIMIT 1",
-                )
-                .bind(&group_type.machine_name)
-                .bind(&dropped)
-                .bind(owner)
-                .fetch_optional(&mut *tx)
-                .await
-                .context("check content types in use")?;
-                if let Some(t) = in_use {
+                if let Some(t) =
+                    content_in_groups(&mut tx, site, &group_type.machine_name, &dropped).await?
+                {
                     return Err(GroupError::ContentTypeInUse(t).into());
                 }
             }
         }
         let at = now();
-        // One arbiter per owner: the network's names, or the site's.
+        // One arbiter per owner: the main site's names, or the site's.
         let upsert = if owner.is_some() {
             "INSERT INTO group_type (machine_name, label, config, created, changed, tenant_id) \
              VALUES ($1, $2, $3, $4, $4, $5) \
@@ -466,14 +380,14 @@ impl GroupService {
         if new {
             // An item of this type is a group from here on: what one shows is
             // no longer public by its use.
-            crate::aggregate::media_uses::close_type(&mut tx, &group_type.machine_name, owner)
+            crate::aggregate::media_uses::close_type(&mut tx, &group_type.machine_name, site)
                 .await?;
         }
         tx.commit().await?;
         let items = crate::search::index_queue::group_type_items(
             &self.pool,
             &group_type.machine_name,
-            owner,
+            site,
         )
         .await
         .unwrap_or_else(|e| {
@@ -485,51 +399,71 @@ impl GroupService {
         Ok(())
     }
 
-    /// Delete a group type. Its groups stay as items of their item type, but
-    /// their memberships, content and counts go with the type, in one
-    /// transaction: their items fall back to site access. The item type is
-    /// left for the administrator to delete.
-    ///
-    /// On a site's own host only the site's own type of that name is
-    /// deleted, with its groups' relationships on that site; a network type
-    /// is refused there. Elsewhere the network's type is deleted.
+    /// Delete the group type `name` of the current request's site. Its groups
+    /// stay as items of their item type, but their memberships, content and
+    /// counts go with the type, in one transaction: their items fall back to
+    /// site access. The item type is left for the administrator to delete.
+    /// Whether the site had such a type; another site's stays as it is, with
+    /// everything of its groups.
     pub async fn delete_type(&self, name: &str) -> Result<bool> {
+        self.delete_type_when(name, false).await
+    }
+
+    /// [`Self::delete_type`], refused ([`GroupError::TypeInUse`]) while the site
+    /// has an item of the type: what the group type screen does. A group made
+    /// meanwhile either is seen here or finds its type gone
+    /// ([`GroupSeed::write`]).
+    pub async fn delete_unused_type(&self, name: &str) -> Result<bool> {
+        self.delete_type_when(name, true).await
+    }
+
+    async fn delete_type_when(&self, name: &str, unused: bool) -> Result<bool> {
         let owner = scope_site();
-        let stored = load_types(&self.pool).await?;
-        if owner.is_some()
-            && stored
-                .iter()
-                .any(|(o, t)| o.is_none() && t.machine_name == name)
-        {
-            return Err(GroupError::NetworkType(name.to_string()).into());
-        }
-        // No type of this name is ours: nothing to delete, and above all not
-        // the groups of another owner's type of the same name.
-        if !stored
-            .iter()
-            .any(|(o, t)| *o == owner && t.machine_name == name)
-        {
-            return Ok(false);
-        }
+        let site = crate::tenant_scope::write_tenant();
         let mut tx = self.pool.begin().await?;
-        // Its items leave group rules: found before their relationships go.
-        let items = crate::search::index_queue::group_type_items(&mut *tx, name, owner).await?;
-        sqlx::query(
-            "DELETE FROM group_relationship gr USING item g \
-             WHERE g.id = gr.group_id AND g.type = $1 \
-               AND ($2::uuid IS NULL OR g.tenant_id = $2)",
+        // No type of this name is the site's: nothing to delete, and above all
+        // not the groups of another site's type of the name.
+        let held: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM group_type \
+             WHERE machine_name = $1 AND tenant_id IS NOT DISTINCT FROM $2 FOR UPDATE",
         )
         .bind(name)
         .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("lock group type")?;
+        if held.is_none() {
+            return Ok(false);
+        }
+        if unused
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM item WHERE type = $1 AND tenant_id = $2)",
+            )
+            .bind(name)
+            .bind(site)
+            .fetch_one(&mut *tx)
+            .await
+            .context("look for groups of the type")?
+        {
+            return Err(GroupError::TypeInUse(name.to_string()).into());
+        }
+        // Its items leave group rules: found before their relationships go.
+        let items = crate::search::index_queue::group_type_items(&mut *tx, name, site).await?;
+        sqlx::query(
+            "DELETE FROM group_relationship gr USING item g \
+             WHERE g.id = gr.group_id AND g.type = $1 AND g.tenant_id = $2",
+        )
+        .bind(name)
+        .bind(site)
         .execute(&mut *tx)
         .await
         .context("delete the type's relationships")?;
         sqlx::query(
-            "DELETE FROM group_stats s USING item g WHERE g.id = s.group_id AND g.type = $1 \
-               AND ($2::uuid IS NULL OR g.tenant_id = $2)",
+            "DELETE FROM group_stats s USING item g \
+             WHERE g.id = s.group_id AND g.type = $1 AND g.tenant_id = $2",
         )
         .bind(name)
-        .bind(owner)
+        .bind(site)
         .execute(&mut *tx)
         .await
         .context("delete the type's stats")?;
@@ -607,8 +541,8 @@ impl GroupService {
 
     /// [`Self::lock_group`] with the group's site: the one check every group
     /// write makes (hosted tenancy part 7). Another site's group is not a
-    /// group here, exactly as a missing one is not, and its type is the one
-    /// the group's own site sees, whatever the current scope. Everything the
+    /// group here, exactly as a missing one is not, and its type is the
+    /// group's own site's, whatever the current scope. Everything the
     /// write then adds (an item, a member's relationship) is held to this
     /// site.
     pub(super) async fn lock_group_on_site(
@@ -657,9 +591,8 @@ impl GroupService {
     }
 
     /// The group directory as `user` sees it here, by type label: every
-    /// group type the current request's site sees (the network's and, on a
-    /// site, its own) and, for the type named `only` (every type when it is
-    /// `None`), its published groups on `stages` that `user` may view, with
+    /// group type of the current request's site and, for the type named `only`
+    /// (every type when it is `None`), its published groups on `stages` that `user` may view, with
     /// their counts. A type not asked for, and a name of no type, gets no
     /// groups, so a caller filtered to one type pays for that type alone.
     ///
@@ -796,10 +729,10 @@ impl GroupService {
         // whether the item is itself a group, from the same table.
         let stored: Option<(String, String, serde_json::Value)> = sqlx::query_as(
             "SELECT machine_name, label, config FROM group_type \
-             WHERE machine_name = $1 AND (tenant_id IS NULL OR tenant_id = $2) FOR SHARE",
+             WHERE machine_name = $1 AND tenant_id IS NOT DISTINCT FROM $2 FOR SHARE",
         )
         .bind(&group.item_type)
-        .bind(tenant)
+        .bind(super::rules::owner_of(tenant))
         .fetch_optional(&mut *tx)
         .await
         .context("lock group type")?;
@@ -807,14 +740,12 @@ impl GroupService {
             return Err(GroupError::NotAGroup(group_id).into());
         };
         let t = parse_type(machine_name, label, stored)?;
-        let nested: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM group_type WHERE machine_name = $1 \
-             AND (tenant_id IS NULL OR tenant_id = $2))",
-        )
-        .bind(&item_type)
-        .bind(tenant)
-        .fetch_one(&mut *tx)
-        .await?;
+        let nested: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM group_type_of($2, $1))")
+                .bind(&item_type)
+                .bind(tenant)
+                .fetch_one(&mut *tx)
+                .await?;
         if nested {
             return Err(GroupError::Nested.into());
         }
@@ -1252,7 +1183,9 @@ impl GroupSeed {
         self.into_group
     }
 
-    /// Write the counts and the membership of the new group `group_id`.
+    /// Write the counts and the membership of the new group `group_id`. Its
+    /// site's type is held until this commits, so that no delete of the type
+    /// misses the group; one gone meanwhile refuses the group.
     pub(crate) async fn write(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -1261,16 +1194,22 @@ impl GroupSeed {
         if let Some(group) = self.into_group {
             return super::flows::write_content(tx, group, group_id).await;
         }
-        sqlx::query(
+        let counted = sqlx::query(
             "INSERT INTO group_stats (group_id, member_count, content_count, last_activity) \
-             VALUES ($1, $2, 0, $3)",
+             SELECT i.id, $2, 0, $3 FROM item i JOIN group_type t ON t.machine_name = i.type \
+                 AND (t.tenant_id = i.tenant_id OR (t.tenant_id IS NULL AND i.tenant_id = $4)) \
+             WHERE i.id = $1 FOR KEY SHARE OF t",
         )
         .bind(group_id)
         .bind(i32::from(self.member.is_some()))
         .bind(now())
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
         .execute(&mut **tx)
         .await
         .context("create group stats")?;
+        if counted.rows_affected() == 0 {
+            anyhow::bail!("the group type of the new group {group_id} was deleted meanwhile");
+        }
         if let Some(user) = self.member {
             lock_member_user(tx, user).await?;
             let id = insert_member(tx, group_id, user, Some(user), MemberState::Active).await?;
@@ -1399,12 +1338,25 @@ pub(super) async fn bump_stats(
     Ok(())
 }
 
-/// The types among `stored` that `site` sees: the network's and, on a site,
-/// the site's own.
-fn visible_types(stored: Vec<(Option<Uuid>, GroupType)>, site: Option<Uuid>) -> Vec<GroupType> {
-    stored
-        .into_iter()
-        .filter(|(owner, _)| super::rules::visible_to(*owner, site))
-        .map(|(_, t)| t)
-        .collect()
+/// An item type of `item_types` that an item in a group of `site`'s type
+/// `group_type` has, if any.
+pub(crate) async fn content_in_groups(
+    conn: &mut sqlx::PgConnection,
+    site: Uuid,
+    group_type: &str,
+    item_types: &[String],
+) -> Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT i.type FROM group_relationship gc \
+         JOIN item g ON g.id = gc.group_id \
+         JOIN item i ON i.id = gc.target_id \
+         WHERE gc.kind = 'content' AND gc.target_type = 'item' \
+           AND g.type = $1 AND i.type = ANY($2) AND g.tenant_id = $3 LIMIT 1",
+    )
+    .bind(group_type)
+    .bind(item_types)
+    .bind(site)
+    .fetch_optional(conn)
+    .await
+    .context("check content types in use")
 }

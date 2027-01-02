@@ -517,8 +517,8 @@ fn the_directory_and_the_roles_screen_render() {
     });
 }
 
-/// The directory names the network's group types only: a type one site owns
-/// is that site's alone and never offered on the network's directory.
+/// The main site's directory names its own group types only: a type one site
+/// owns is that site's alone and never offered there.
 #[test]
 fn the_directory_never_names_a_sites_own_group_type() {
     run_test(async {
@@ -563,11 +563,11 @@ fn the_directory_never_names_a_sites_own_group_type() {
         assert_eq!(status, StatusCode::OK);
         assert!(
             html.contains(&format!("/groups?type={}", w.group_type)),
-            "the network type is offered: {html}"
+            "the main site's type is offered: {html}"
         );
         assert!(
             !html.contains(&own),
-            "the network's directory names a site's own type: {html}"
+            "the main site's directory names a site's own type: {html}"
         );
     });
 }

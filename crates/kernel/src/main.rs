@@ -444,13 +444,16 @@ enum SiteAction {
     /// template existed gets it here. A `role` is an ordinary network role,
     /// copied with the permissions a site role may hold and given to nobody
     /// (the site's owner gives it). An `item_type` is an item type the main
-    /// site wrote, copied with all its fields. A `category` is a category of the
+    /// site wrote, copied with all its fields. A `group_type` is a group type of
+    /// the main site, copied with its roles and the item types it is made of. A
+    /// `category` is a category of the
     /// main site, copied without its tags. A site that already has one of the
     /// name keeps it as it is, unless `--replace`.
     AdoptTemplate {
         /// The site's machine name.
         machine_name: String,
-        /// The template's kind: `role`, `item_type`, `category` or `gather`.
+        /// The template's kind: `role`, `item_type`, `group_type`, `category` or
+        /// `gather`.
         kind: String,
         /// The template's id: its machine name.
         id: String,
@@ -460,7 +463,10 @@ enum SiteAction {
         /// `configure ai`, `view ai usage`) are never copied nor taken away:
         /// only the site's owner gives them. An item type is made as the
         /// template is now, and the fields it gains and loses are printed; the
-        /// site's items keep what they hold. A category takes the template's
+        /// site's items keep what they hold. A group type takes the template's
+        /// name, settings, roles and content types, and keeps its groups; it is
+        /// refused while a group holds content the template does not list. A
+        /// category takes the template's
         /// label, description, hierarchy, weight and tag type, and keeps its tags.
         #[arg(long)]
         replace: bool,
@@ -3503,11 +3509,25 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                         CacheKind::Lenses,
                     ],
                 ),
+                // With the item types it is made of.
+                TemplateKind::GroupType => (
+                    "content types",
+                    &[
+                        CacheKind::GroupTypes,
+                        CacheKind::ContentTypes,
+                        CacheKind::Permissions,
+                        CacheKind::Lenses,
+                    ],
+                ),
                 TemplateKind::Role => ("permissions", &[CacheKind::Permissions]),
                 TemplateKind::Gather => ("addresses", &[CacheKind::Gather]),
                 TemplateKind::Category => ("definition", &[CacheKind::Categories]),
             };
             let kind = (kind, kind.as_str());
+            let whole = match kind.0 {
+                TemplateKind::GroupType => "settings, roles and content types",
+                _ => parts,
+            };
             match services::site_templates::adopt(&pool, &machine_name, kind.1, &id, replace)
                 .await?
             {
@@ -3516,7 +3536,9 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                         "{machine_name} now has its own copy of the network's {} {id:?}{}",
                         kind.1,
                         match kind.0 {
-                            TemplateKind::ItemType | TemplateKind::Gather => ".",
+                            TemplateKind::ItemType
+                            | TemplateKind::GroupType
+                            | TemplateKind::Gather => ".",
                             TemplateKind::Role => ", given to nobody until its owner gives it.",
                             TemplateKind::Category => ", with no tags.",
                         }
@@ -3541,13 +3563,13 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                              command changes it."
                                 .to_string()
                         } else {
-                            format!(" With --replace it is given the template's {parts}.")
+                            format!(" With --replace it is given the template's {whole}.")
                         }
                     );
                 }
                 Adopted::Replaced { added, removed } => {
                     println!(
-                        "{machine_name}'s {} {id:?} now holds the template's {parts}.",
+                        "{machine_name}'s {} {id:?} now holds the template's {whole}.",
                         kind.1
                     );
                     if kind.0 == TemplateKind::Category {

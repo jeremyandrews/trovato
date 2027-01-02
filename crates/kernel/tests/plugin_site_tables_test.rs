@@ -882,10 +882,10 @@ fn on_a_site_host_kernel_per_site_tables_answer_only_that_site() {
     });
 }
 
-/// `group_type` names a network wide row with `NULL`: on A's host a read
-/// answers A's rows and the network's, a write reaches A's alone.
+/// A row of `group_type` that names no site is the main site's: on A's host a
+/// read answers A's rows alone, and a write reaches them alone.
 #[test]
-fn on_a_site_host_network_rows_are_read_but_never_written() {
+fn on_a_site_host_the_main_sites_group_types_are_neither_read_nor_written() {
     run_test(async {
         let app = host_app();
         let (a, b, _) = two_sites(app).await;
@@ -935,9 +935,7 @@ fn on_a_site_host_network_rows_are_read_but_never_written() {
             .iter()
             .map(|row| row["machine_name"].as_str().unwrap())
             .collect();
-        let mut expected = vec![of_a.as_str(), network.as_str()];
-        expected.sort_unstable();
-        assert_eq!(names, expected, "A's row and the network's, never B's");
+        assert_eq!(names, [of_a.as_str()], "A's row alone");
 
         let label = |name: &str| {
             let db = app.db.clone();
@@ -970,7 +968,7 @@ fn on_a_site_host_network_rows_are_read_but_never_written() {
         assert_eq!(
             guarded.code,
             i64::from(ERR_DB_GUARD_UNMATCHED),
-            "a guarded write to a network row is refused: {guarded:?}"
+            "a guarded write to the main site's row is refused: {guarded:?}"
         );
         let removed = on_a
             .delete("group_type", json!({"machine_name": network}))

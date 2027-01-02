@@ -473,7 +473,7 @@ fn link_rule(viewer: &ViewerFacts, op: &str, author_param: &str) -> Option<(Stri
              WHERE r.source_id = item.id AND r.field = '{field}' AND r.stage_id = {live} \
              AND r.tenant_id = item.tenant_id AND target.tenant_id = item.tenant_id \
              AND target.stage_id = {live} \
-             AND NOT EXISTS (SELECT 1 FROM group_type gt WHERE gt.machine_name = target.type) \
+             AND NOT EXISTS (SELECT 1 FROM group_type_of(target.tenant_id, target.type)) \
              AND NOT EXISTS (SELECT 1 FROM group_relationship gc WHERE gc.target_type = 'item' \
              AND gc.target_id = target.id AND gc.kind = 'content') \
              AND {target_rule}))"
@@ -535,7 +535,7 @@ pub fn used_by_viewable_sql(viewer: &ViewerFacts, author_param: &str) -> Option<
              WHERE r.target_id = item.id AND r.tenant_id = item.tenant_id \
              AND src.tenant_id = item.tenant_id AND r.stage_id = {live} \
              AND src.stage_id = {live} \
-             AND NOT EXISTS (SELECT 1 FROM group_type gt WHERE gt.machine_name = src.type) \
+             AND NOT EXISTS (SELECT 1 FROM group_type_of(src.tenant_id, src.type)) \
              AND NOT EXISTS (SELECT 1 FROM group_relationship gc WHERE gc.target_type = 'item' \
              AND gc.target_id = src.id AND gc.kind = 'content') \
              AND {by_value} AND {source_rule})",

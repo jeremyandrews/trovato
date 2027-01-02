@@ -1405,7 +1405,7 @@ fn a_network_whose_comment_is_a_content_type_goes_on_as_before() {
             .await
             .expect("create site")
         };
-        let before = make("before").await;
+        let (before, groups) = (make("before").await, make("groups").await);
         sqlx::query("DELETE FROM site_item_type WHERE type = 'comment'")
             .execute(pool)
             .await
@@ -1446,11 +1446,18 @@ fn a_network_whose_comment_is_a_content_type_goes_on_as_before() {
         };
         assert_eq!(has(before.tenant.id).await, 0, "adoption copied it");
         // A site made now takes it as it takes any content type of the network;
-        // what a plugin's types bring to the sites that are there does not.
-        site_templates::give_item_types(pool, &["naming".to_string(), "plain".to_string()])
+        // what a group type brings to a site that is there does not.
+        sqlx::query(
+            "INSERT INTO group_type (machine_name, label, config, created, changed) \
+             VALUES ('naming', 'Naming', '{\"content_types\": [{\"item_type\": \"plain\"}]}', 1, 1)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        site_templates::adopt(pool, "groups", "group_type", "naming", false)
             .await
-            .expect("give the sites the types");
-        assert_eq!(has(before.tenant.id).await, 0, "every site was given it");
+            .expect("give the site the types");
+        assert_eq!(has(groups.tenant.id).await, 0, "a group type copied it");
         make("after").await;
         let deleted = ItemType::delete(pool, "comment").await;
         assert!(deleted.expect("it is no comment type, so nothing names it"));

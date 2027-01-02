@@ -3508,11 +3508,13 @@ impl GatherService {
                     .predicate_expr("view", viewer, queried.as_deref())
                     .await?;
                 // A network wide gather on the network host lists every
-                // site's rows, but the rules it reads are the network's
-                // types alone: a row a site's own group type governs is left
-                // out, failing closed (hosted tenancy part 7).
+                // site's rows, but the rules it reads are the main site's: a
+                // row whose site has other rules for its group is left out,
+                // failing closed (hosted tenancy part S10).
                 if crosses_sites(&builder_def) && !crate::group::skips_group_facts(viewer) {
-                    Some(crate::group::GroupPredicate::outside_site_types(predicate))
+                    Some(crate::group::GroupPredicate::ruled_as_on_the_main_site(
+                        predicate,
+                    ))
                 } else {
                     predicate
                 }
