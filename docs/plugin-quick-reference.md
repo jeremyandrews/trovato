@@ -330,8 +330,13 @@ host::variables_set("key", "value")?;
 ```
 
 ### Request Context
-The WIT declares `request-context` get and set, but the SDK has no binding for
-them yet, so a plugin cannot call them through `trovato_sdk::host`.
+Needs `request-context` in `host_interfaces`.
+```rust
+let page = host::request_language();   // RequestLanguage
+// page.language "it", page.prefix "/it", page.default "en", page.languages
+```
+The WIT also declares `get` and `set`, but the SDK has no binding for them yet,
+so a plugin cannot call them through `trovato_sdk::host`.
 
 ### User
 ```rust

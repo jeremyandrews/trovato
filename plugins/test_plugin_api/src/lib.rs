@@ -13,7 +13,7 @@
 use trovato_sdk::host;
 use trovato_sdk::prelude::*;
 use trovato_sdk::render::escape_html;
-use trovato_sdk::types::{ApiRequest, ApiResponse, MailAttachment, MenuRoute};
+use trovato_sdk::types::{ApiRequest, ApiResponse, MailAttachment, MenuRoute, TimerInput};
 
 const TOOL_WRITE_NOTE: &str = "test_plugin_api_write_note";
 const TOOL_LIST_NOTES: &str = "test_plugin_api_list_notes";
@@ -23,6 +23,9 @@ const TOOL_SIGN_JWT: &str = "test_plugin_api_sign_jwt";
 
 /// The form [`show_pipeline_form`] serves through the kernel's form pipeline.
 const PIPELINE_FORM: &str = "test_plugin_api_note";
+
+/// The item type whose items [`tap_item_view`] answers for.
+const VIEW_TYPE: &str = "test_request_language";
 
 /// Permission required to upload an attachment. Separate from [`PERM_WRITE`] so
 /// the suite can grant one without the other.
@@ -130,6 +133,10 @@ pub fn tap_menu() -> Vec<MenuRoute> {
             "bad name",
             "X-Kept",
         ]),
+        // The language the request is served in, told both ways (B525), and a
+        // form whose page is asked for again when a submission fails.
+        MenuRoute::route("GET", "/tpa/language", "show_language"),
+        MenuRoute::route("POST", "/tpa/language", "show_language"),
         MenuRoute::route("GET", "/tpa/download", "download"),
         // B364: a raw answer the kernel refuses (a script), and one it serves
         // sandboxed (an SVG).
@@ -172,6 +179,7 @@ pub fn tap_page(request: ApiRequest) -> ApiResponse {
         "echo_upload" => echo_upload(&request),
         "echo_headers" => ApiResponse::json(&request.headers)
             .unwrap_or_else(|_| ApiResponse::error(500, "serialize failed")),
+        "show_language" => show_language(&request),
         "download" => download(&request),
         "script" => ApiResponse::with_status(200, "document.title = 'from a plugin';")
             .content_type("text/javascript; charset=utf-8"),
@@ -191,6 +199,59 @@ pub fn tap_page(request: ApiRequest) -> ApiResponse {
             .with_message(StatusMessage::status("Payment started.")),
         other => ApiResponse::error(404, &format!("no such callback: {other}")),
     }
+}
+
+/// What the kernel says of the request's language: [`ApiRequest::language`]
+/// and the host call. With `?form`, on a page with a form.
+fn show_language(request: &ApiRequest) -> ApiResponse {
+    let told = serde_json::json!({
+        "request": request.language,
+        "host": host::request_language(),
+    });
+    if !request.query.contains_key("form") {
+        return ApiResponse::json(&told)
+            .unwrap_or_else(|_| ApiResponse::error(500, "serialize failed"));
+    }
+    ApiResponse::themed(
+        "Language",
+        format!(
+            "<p id=\"tpa-language\">{}</p>",
+            escape_html(&told.to_string())
+        ),
+    )
+    .with_form(serde_json::json!({
+        "form_id": "test_plugin_api_language",
+        "elements": {
+            "message": {"type": "textfield", "title": "Message", "required": true},
+            "save": {"type": "submit", "value": "Save", "weight": 10}
+        }
+    }))
+}
+
+/// Echo the item as the tap received it: its title, its fields by name and
+/// the request's language. For items of [`VIEW_TYPE`] alone, so no other
+/// page changes.
+#[plugin_tap]
+pub fn tap_item_view(item: Item) -> String {
+    if item.item_type != VIEW_TYPE {
+        return String::new();
+    }
+    let fields: std::collections::BTreeMap<_, _> = item.fields.iter().collect();
+    let told = serde_json::json!({
+        "title": item.title,
+        "fields": fields,
+        "language": host::request_language().language,
+    });
+    format!(
+        "<p class=\"tpa-view\">{}</p>",
+        escape_html(&told.to_string())
+    )
+}
+
+/// The request's language as a timer hears it, outside any request.
+#[plugin_tap]
+pub fn tap_timer(_input: TimerInput) -> serde_json::Value {
+    serde_json::json!(host::request_language())
 }
 
 /// Serve an HTML form carrying the kernel-minted token in a hidden `_token`.

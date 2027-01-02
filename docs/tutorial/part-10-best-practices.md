@@ -250,8 +250,8 @@ as `/it/conferenze` never matches (`negotiate_language` in
 **Write the item in the default language and the rest as translations.** The
 kernel lays a translation over an item only when the request is not in the
 default language, so an item stored in Italian with an English translation
-never shows the English (`view_item` in `crates/kernel/src/routes/item.rs`,
-`apply_translation_overlay` in `crates/kernel/src/routes/helpers.rs`).
+never shows the English (`ItemService::load_for_view` in
+`crates/kernel/src/content/item_service.rs`).
 Ritrovo's Italian seed keeps each item in English for this reason
 ([Part 7](part-07-going-global.md)).
 

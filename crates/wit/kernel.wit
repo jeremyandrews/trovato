@@ -230,6 +230,17 @@ interface variables {
 interface request-context {
     get: func(key: string) -> option<string>;
     set: func(key: string, value: string);
+
+    /// The language the request in progress is rendered in, as JSON:
+    /// `{"language": "it", "prefix": "/it", "default": "en",
+    /// "languages": ["en", "it"]}`. `language` is what the kernel negotiated
+    /// (the page's `<html lang>`, except under `/admin`, whose pages are in the
+    /// language the administrator chose for them), `prefix` what a local link in it starts with
+    /// (empty for a language served without one), `default` the site's default
+    /// and `languages` the site's languages in weight order. Outside a request
+    /// (a timer, a queue worker, cron) `language` is the default and `prefix`
+    /// is empty. Added by B525: a new function, no signature changed.
+    language: func() -> string;
 }
 
 /// User and permission checks.

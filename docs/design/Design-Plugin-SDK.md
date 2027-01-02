@@ -150,7 +150,8 @@ A plugin can call a host function only if its manifest lists the interface in `h
 | `ai-api` | `ai_request` |
 | `plugin-api` | `invoke`, `plugin_exists`, `invoke_caller` |
 | `vocabulary` | `create_owned_vocabulary`, `list_owned_vocabularies` |
-| `cache-api`, `request-context` | None. The kernel implements both, and a plugin that wants them declares the imports itself. |
+| `request-context` | `request_language`. The kernel also implements `get` and `set`; a plugin that wants them declares the imports itself. |
+| `cache-api` | None. The kernel implements it, and a plugin that wants it declares the imports itself. |
 
 The kernel scopes several of these. Item calls act as the current user, or need `item_background` in a cron or queue context. Structured `db` calls reach the tables the plugin's migrations create and the tables its manifest lists in `db_tables`, which can include shared tables. The `query` interface sees what the viewer may see. Request context keys and cache keys are namespaced by plugin name.
 

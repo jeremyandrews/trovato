@@ -261,7 +261,7 @@ changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
   - `plugin-api`: `caller`, `invoke`, `plugin-exists`
   - `query`: `run`
   - `queue`: `enqueue`, `push`, `push-to`
-  - `request-context`: `get`, `set`
+  - `request-context`: `get`, `language`, `set`
   - `text-format`: `filter-text`
   - `timer`: `cancel`, `get`, `set`
   - `user-api`: `current-user-has-permission`, `current-user-id`, `find-user-by-name`, `find-users-by-name-prefix`, `load-users`

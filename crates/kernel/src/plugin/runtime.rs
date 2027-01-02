@@ -431,6 +431,8 @@ pub struct PluginRuntime {
     /// [`PluginConfig`] at construction and stamped into each call's
     /// [`PluginState::limiter`] on the dispatch hot path.
     limits: ResourceLimits,
+    /// The site's languages ([`PluginRuntime::languages`]).
+    languages: std::sync::OnceLock<crate::middleware::language::SharedLanguages>,
 }
 
 impl PluginRuntime {
@@ -460,7 +462,21 @@ impl PluginRuntime {
             silent_guards: std::sync::RwLock::default(),
             not_found: std::collections::HashSet::new(),
             limits: config.limits,
+            languages: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Share the site's languages. Set once, at startup, before any plugin is
+    /// called.
+    pub fn set_languages(&self, languages: crate::middleware::language::SharedLanguages) {
+        let _ = self.languages.set(languages);
+    }
+
+    /// The site's languages as this server last read them, `None` until they
+    /// are set. Held here because every service that calls a plugin has the
+    /// runtime, where a mail or geocoding slot has no item service.
+    pub(crate) fn languages(&self) -> Option<Arc<crate::middleware::language::LanguageSet>> {
+        self.languages.get().map(|l| l.read().clone())
     }
 
     /// Get the Wasmtime engine.

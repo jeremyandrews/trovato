@@ -239,7 +239,7 @@ struct AppStateInner {
     /// ([`LanguageSet`]). Replaced whole by [`AppState::reload_languages`]
     /// when the languages page changes anything, so a language added there
     /// is served at once (B161); before, the set was frozen at startup.
-    languages: parking_lot::RwLock<Arc<LanguageSet>>,
+    languages: crate::middleware::language::SharedLanguages,
 
     /// Held through a whole [`AppState::reload_languages`], so two reloads
     /// never interleave: without it a reload that read the table before a
@@ -1535,6 +1535,22 @@ impl AppState {
             "loaded languages"
         );
 
+        // The language set and its negotiator chain. Plugins are told the
+        // languages from here, so this comes before anything calls one.
+        let prefix_default =
+            crate::models::SiteConfig::get(&db, crate::middleware::language::PREFIX_DEFAULT_KEY)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let languages = Arc::new(parking_lot::RwLock::new(Arc::new(LanguageSet::new(
+            known_languages.clone(),
+            default_language.clone(),
+            prefix_default,
+        ))));
+        plugin_runtime.set_languages(languages.clone());
+
         // Initialize locale service (before theme engine so trans filter is available)
         let locale = if enabled_set.contains(crate::plugin::names::LOCALE) {
             let locale_service = services::locale::LocaleService::new(db.clone(), metrics.clone());
@@ -1925,21 +1941,6 @@ impl AppState {
             audit_trail.clone(),
         ));
 
-        // The language set and its negotiator chain (languages were loaded
-        // earlier for locale).
-        let prefix_default =
-            crate::models::SiteConfig::get(&db, crate::middleware::language::PREFIX_DEFAULT_KEY)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        let language_set = Arc::new(LanguageSet::new(
-            known_languages.clone(),
-            default_language.clone(),
-            prefix_default,
-        ));
-
         // The kernel-internal security audit stream. Always present: an audit
         // trail that is only sometimes written is not an audit trail.
         let security_audit = Arc::new(crate::audit::SecurityAudit::with_ip_storage(
@@ -2247,7 +2248,7 @@ impl AppState {
                 batch_executor,
                 gather_export,
                 stage,
-                languages: parking_lot::RwLock::new(language_set),
+                languages,
                 languages_reload: tokio::sync::Mutex::new(()),
                 users,
                 roles,

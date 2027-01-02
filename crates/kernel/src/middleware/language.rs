@@ -282,6 +282,9 @@ pub struct LanguageSet {
     negotiators: Vec<std::sync::Arc<dyn LanguageNegotiator>>,
 }
 
+/// The [`LanguageSet`] in use, shared by [`AppState`] and the item service.
+pub type SharedLanguages = std::sync::Arc<parking_lot::RwLock<std::sync::Arc<LanguageSet>>>;
+
 impl LanguageSet {
     /// Build the set and its negotiator chain. A negotiator that reads more
     /// of the request than its path and `Accept-Language` is also kept in

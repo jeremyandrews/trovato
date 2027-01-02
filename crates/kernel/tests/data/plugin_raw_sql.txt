@@ -93,3 +93,7 @@ SELECT machine_name, label, config->>'join_policy' AS policy, config->>'visibili
 -- kind: query
 -- params: ["00000000-0000-0000-0000-000000000000", 10, 0]
 SELECT gc.target_id::text AS item_id FROM group_relationship gc WHERE gc.group_id = $1::uuid AND gc.kind = 'content' ORDER BY gc.created DESC, gc.target_id LIMIT $2 OFFSET $3
+---
+-- kind: query
+-- params: ["00000000-0000-0000-0000-000000000000"]
+SELECT id::text, title, created FROM item WHERE type = 'blog' AND kind = 0 AND status = 1 AND fields->>'field_series_title' = (SELECT s.fields->>'field_series_title' FROM item s WHERE s.id = $1::uuid) ORDER BY created ASC, item.id ASC

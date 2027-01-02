@@ -22,9 +22,9 @@ struct SeriesSibling {
 /// do not fit the answer are read in smaller pages.
 const PAGE: usize = 500;
 
-/// Every published part of the series `title`, oldest first, read a page at a
-/// time. `None` when a query fails, which is logged.
-fn series_parts(title: &str) -> Option<Vec<SeriesSibling>> {
+/// Every published part of the series the post `item` is in, oldest first, read
+/// a page at a time. `None` when a query fails, which is logged.
+fn series_parts(item: Uuid) -> Option<Vec<SeriesSibling>> {
     let mut parts: Vec<SeriesSibling> = Vec::new();
     let mut limit = PAGE;
     loop {
@@ -43,14 +43,19 @@ fn series_parts(title: &str) -> Option<Vec<SeriesSibling>> {
             // `kind = 0` (content) says nothing new of a blog post: it lets
             // PostgreSQL read them in date order by the kernel's index of
             // content, which holds no other kind.
+            //
+            // The series is the stored one of the post itself: the title the
+            // tap was given is in the reader's language, which the other posts
+            // are not stored under.
             "SELECT id::text, title, created FROM item \
              WHERE type = 'blog' AND kind = 0 \
              AND status = 1 \
-             AND fields->>'field_series_title' = $1 \
+             AND fields->>'field_series_title' = \
+                 (SELECT s.fields->>'field_series_title' FROM item s WHERE s.id = $1::uuid) \
              AND (created, id) > ($2, $3::uuid) \
              ORDER BY created ASC, item.id ASC LIMIT $4",
             &[
-                serde_json::json!(title),
+                serde_json::json!(item.to_string()),
                 serde_json::json!(created),
                 serde_json::json!(id),
                 serde_json::json!(limit),
@@ -105,13 +110,13 @@ pub fn tap_item_view(item: Item) -> String {
         return String::new();
     }
 
-    // Check if the item has a series title
+    // The series as its reader sees it, for the heading.
     let series_title = match item.fields.get("field_series_title") {
         Some(serde_json::Value::String(s)) if !s.is_empty() => s.clone(),
         _ => return String::new(),
     };
 
-    let Some(found) = series_parts(&series_title) else {
+    let Some(found) = series_parts(item.id) else {
         return String::new();
     };
 

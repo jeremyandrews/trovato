@@ -811,31 +811,7 @@ async fn item_page(
         }
     }
 
-    // Overlay translation if the active language differs from the default
     let active_language = lang.0;
-    if active_language != state.default_language() {
-        super::helpers::apply_translation_overlay(state.items(), &mut item, &active_language).await;
-
-        // The overlay may re-materialize a field `load_for_view` dropped (a
-        // translation can carry a restricted field's value). Re-apply the
-        // field-access filter so the SSR output never leaks it (FR-8 Story 3.6).
-        let names: Vec<String> = item
-            .fields
-            .as_object()
-            .map(|o| o.keys().cloned().collect())
-            .unwrap_or_default();
-        if !names.is_empty() {
-            let allowed: std::collections::HashSet<String> = state
-                .items()
-                .accessible_fields_of(&user, &item, &names, "view")
-                .await
-                .into_iter()
-                .collect();
-            if let Some(obj) = item.fields.as_object_mut() {
-                obj.retain(|k, _| allowed.contains(k));
-            }
-        }
-    }
 
     // Look up content type field definitions for Blocks detection
     let content_type_fields = state

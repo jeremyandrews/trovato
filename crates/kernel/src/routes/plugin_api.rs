@@ -1301,6 +1301,7 @@ async fn serve(
     request.csrf_token = csrf_token;
     request.files = files;
     request.headers = forwarded_headers(&headers, &menu.request_headers);
+    request.language = crate::i18n::request_language();
 
     // Dispatch with services attached — this is the whole point. A tap with no
     // DB handle could not write the table this exists to let it write.
@@ -1813,6 +1814,7 @@ async fn show_failed_form(
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
     request.headers = forwarded_headers(failed.headers, &declared);
+    request.language = crate::i18n::request_language();
 
     let mut parsed = match dispatch_api(state, plugin, &request, tap_state).await {
         Ok(parsed) => parsed,
