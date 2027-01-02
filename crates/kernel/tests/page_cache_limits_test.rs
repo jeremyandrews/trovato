@@ -15,8 +15,9 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use common::{TestApp, run_test};
-use trovato_kernel::cache::page::MemoryReading;
+use trovato_kernel::cache::page::{MemoryReading, NETWORK_PURGES_KEY, site_purges_key};
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::models::{CreateItem, UpdateItem};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
@@ -128,72 +129,118 @@ async fn body_of(response: Response) -> String {
     String::from_utf8_lossy(&bytes).to_string()
 }
 
+/// The tests of this file run one at a time: each writes an item of the
+/// default site, which purges the other's pages.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The purge counters a page of the default site depends on: its site's and
+/// every site's. Read to tell a purge another process made (which may end an
+/// entry this test expects to stay stored) from a fault of the ceiling.
+async fn purge_counters(app: &TestApp) -> (Option<u64>, Option<u64>) {
+    let mut conn = app
+        .state
+        .redis()
+        .get_multiplexed_async_connection()
+        .await
+        .expect("a Redis connection");
+    redis::pipe()
+        .get(site_purges_key(DEFAULT_TENANT_ID))
+        .get(NETWORK_PURGES_KEY)
+        .query_async(&mut conn)
+        .await
+        .expect("read the purge counters")
+}
+
+/// Fails with `what` unless `path` is served from the page cache.
+async fn expect_hit(app: &TestApp, path: &str, what: &str) -> Result<(), String> {
+    match marker(&get(app, path).await).as_deref() {
+        Some("hit") => Ok(()),
+        other => Err(format!("{what}: {path} was {other:?}, not a hit")),
+    }
+}
+
+/// One pass of [`no_page_is_stored_at_the_memory_ceiling`]. A page expected
+/// to be stored and found missing is an `Err`, which the caller retries only
+/// when another process purged the site meanwhile; every other check panics.
+async fn ceiling_pass(app: &TestApp, id: Uuid) -> Result<(), String> {
+    let gauge = app.state.page_cache_memory();
+    gauge.set_reading_for_test(Some(MemoryReading {
+        used: 10 * MIB,
+        maxmemory: 100 * MIB,
+    }));
+    let kept = page(id);
+    assert_eq!(marker(&get(app, &kept).await).as_deref(), Some("miss"));
+    expect_hit(app, &kept, "stored below the ceiling").await?;
+
+    let refused_before = app.state.metrics().page_cache_stores_refused();
+    for reading in [
+        Some(MemoryReading {
+            used: 75 * MIB,
+            maxmemory: 100 * MIB,
+        }),
+        Some(MemoryReading {
+            used: 512 * MIB,
+            maxmemory: 0,
+        }),
+        None,
+    ] {
+        gauge.set_reading_for_test(reading);
+        for _ in 0..3 {
+            let path = page(id);
+            let first = get(app, &path).await;
+            assert_eq!(first.status(), StatusCode::OK);
+            assert!(body_of(first).await.contains("B644 ceiling"));
+            let second = get(app, &path).await;
+            assert_ne!(
+                marker(&second).as_deref(),
+                Some("hit"),
+                "{reading:?}: a page was stored at the ceiling"
+            );
+        }
+        // What was stored before is still served.
+        expect_hit(
+            app,
+            &kept,
+            &format!("{reading:?}: stored before the ceiling"),
+        )
+        .await?;
+    }
+    assert!(
+        app.state.metrics().page_cache_stores_refused() >= refused_before + 9,
+        "every refused store is counted"
+    );
+
+    // Sessions are untouched: an account signs in.
+    let (name, _) = common::owned_login(app, "b644ceiling", false).await;
+    assert!(!name.is_empty());
+
+    gauge.set_reading_for_test(Some(MemoryReading {
+        used: 512 * MIB - 1,
+        maxmemory: 0,
+    }));
+    let path = page(id);
+    assert_eq!(marker(&get(app, &path).await).as_deref(), Some("miss"));
+    expect_hit(app, &path, "storing resumes below the ceiling").await
+}
+
 /// At or over 75% of `maxmemory`, or over 512 MiB used with no `maxmemory`,
 /// or when the figure cannot be read, no page is stored; below, pages are.
 /// A page stored before the ceiling is still served, and signing in works.
 #[test]
 fn no_page_is_stored_at_the_memory_ceiling() {
     run_test(async {
+        let _serial = SERIAL.lock().await;
         let app = app_with_page_cache().await;
         let id = create_item(&app, "B644 ceiling").await;
-        let gauge = app.state.page_cache_memory();
-
-        gauge.set_reading_for_test(Some(MemoryReading {
-            used: 10 * MIB,
-            maxmemory: 100 * MIB,
-        }));
-        let kept = page(id);
-        assert_eq!(marker(&get(&app, &kept).await).as_deref(), Some("miss"));
-        assert_eq!(marker(&get(&app, &kept).await).as_deref(), Some("hit"));
-
-        let refused_before = app.state.metrics().page_cache_stores_refused();
-        for reading in [
-            Some(MemoryReading {
-                used: 75 * MIB,
-                maxmemory: 100 * MIB,
-            }),
-            Some(MemoryReading {
-                used: 512 * MIB,
-                maxmemory: 0,
-            }),
-            None,
-        ] {
-            gauge.set_reading_for_test(reading);
-            for _ in 0..3 {
-                let path = page(id);
-                let first = get(&app, &path).await;
-                assert_eq!(first.status(), StatusCode::OK);
-                assert!(body_of(first).await.contains("B644 ceiling"));
-                let second = get(&app, &path).await;
-                assert_ne!(
-                    marker(&second).as_deref(),
-                    Some("hit"),
-                    "{reading:?}: a page was stored at the ceiling"
-                );
-            }
-            // What was stored before is still served.
-            assert_eq!(marker(&get(&app, &kept).await).as_deref(), Some("hit"));
+        trovato_kernel::edge_cache::drain_now(&app.state).await;
+        for attempt in 0.. {
+            assert!(attempt < 10, "another process purged the site each time");
+            let before = purge_counters(&app).await;
+            let Err(fault) = ceiling_pass(&app, id).await else {
+                return;
+            };
+            assert_ne!(before, purge_counters(&app).await, "{fault}");
         }
-        assert!(
-            app.state.metrics().page_cache_stores_refused() >= refused_before + 9,
-            "every refused store is counted"
-        );
-
-        // Sessions are untouched: an account signs in.
-        let (name, _) = common::owned_login(&app, "b644ceiling", false).await;
-        assert!(!name.is_empty());
-
-        gauge.set_reading_for_test(Some(MemoryReading {
-            used: 512 * MIB - 1,
-            maxmemory: 0,
-        }));
-        let path = page(id);
-        assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("miss"));
-        assert_eq!(
-            marker(&get(&app, &path).await).as_deref(),
-            Some("hit"),
-            "storing resumes below the ceiling"
-        );
     });
 }
 
@@ -202,6 +249,7 @@ fn no_page_is_stored_at_the_memory_ceiling() {
 #[test]
 fn a_pending_purge_is_drained_at_shutdown() {
     run_test(async {
+        let _serial = SERIAL.lock().await;
         let app = app_with_page_cache().await;
         let id = create_item(&app, "B644 shutdown").await;
         trovato_kernel::edge_cache::drain_now(&app.state).await;
