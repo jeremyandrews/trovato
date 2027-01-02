@@ -143,6 +143,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libssl3 curl \
     && rm -rf /var/lib/apt/lists/*
 
+# The user the server runs as, by number, so that Kubernetes can check
+# runAsNonRoot. deploy/aws/kubernetes/site/ runs it as the same one.
+RUN groupadd --gid 10001 trovato \
+    && useradd --uid 10001 --gid 10001 --no-log-init --no-create-home \
+       --home-dir /nonexistent --shell /usr/sbin/nologin trovato
+
 WORKDIR /app
 
 COPY --from=builder /usr/src/trovato/target/release/trovato .
@@ -178,6 +184,22 @@ COPY templates/ templates/
 COPY static/ static/
 COPY themes/ themes/
 
+# What the server and its commands write, and nothing else under /app is theirs:
+#   uploads          uploaded files and their image styles (UPLOADS_DIR)
+#   static/pagefind  the search index (PAGEFIND_OUTPUT_DIR), built first in a
+#                    directory beside it. So the user may make entries in static/,
+#                    and the sticky bit keeps it from renaming or removing those
+#                    of root, the shipped files.
+#   config           where `trovato config export` writes unless told where
+#   /data, /shared   the volumes the documentation mounts. A new named volume
+#                    takes its owner from the directory it is mounted on.
+# Everything else stays root's, and readable whatever the umask of the checkout
+# this was built from. docs/deployment/container-user.md has the whole list.
+RUN mkdir -p uploads static/pagefind config /data/uploads /data/pagefind /shared \
+    && find /app \( -type d ! -perm -005 -o -type f ! -perm -004 \) -exec chmod a+rX {} + \
+    && chown -R 10001:10001 uploads static/pagefind config /data /shared \
+    && chgrp 10001 static && chmod 1775 static
+
 # Written by scripts/sync-version.sh, as crates/kernel/src/release.rs is: the
 # release, the one it upgrades from with servers running, and whether it is a
 # rollback floor (UPGRADING.md).
@@ -189,5 +211,10 @@ EXPOSE 3000
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s \
     CMD curl -f http://localhost:3000/health/live || exit 1
+
+# Last, so that every step above is root's. An image built FROM this one that
+# installs something says USER root first and this line again after
+# (docs/deployment/container-user.md).
+USER 10001:10001
 
 CMD ["./trovato"]

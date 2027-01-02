@@ -40,7 +40,7 @@ async fn listing(site: &ProfileSite, people: &[&Person], filter: Option<Value>) 
     site.within(gather.register_query(query)).await.unwrap();
     let (db, owned) = (site.app.db.clone(), id.clone());
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+        let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
             .bind(owned)
             .execute(&db)
             .await;
@@ -279,6 +279,30 @@ fn a_tool_answers_with_the_fields_its_caller_is_shown() {
                 assert_eq!(said(&told), said_all, "MCP, {query}: {told}");
             }
         }
+
+        // A profile has no title, so its words are saved without one.
+        let raw = common::tool_token(site.app, ada.id).await;
+        let words = json!({ "id": ada.profile, "language": "it",
+                            "fields": { "field_diary": "scritto per me" } });
+        let told = mcp(&site, &raw, "item_translation_save", words).await;
+        let (_, id) = told.rsplit_once("\"proposal_id\":\"").unwrap();
+        let id: Uuid = id[..36].parse().unwrap();
+        site.within(trovato_kernel::tools::proposals::apply(
+            &site.app.state,
+            ada.id,
+            id,
+            false,
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let saved: Option<String> = sqlx::query_scalar(
+            "SELECT fields->>'field_diary' FROM item WHERE host_id = $1 AND kind = 8",
+        )
+        .bind(ada.profile)
+        .fetch_optional(&site.app.db)
+        .await
+        .unwrap();
+        assert_eq!(saved.as_deref(), Some("scritto per me"), "{told}");
     });
 }
 

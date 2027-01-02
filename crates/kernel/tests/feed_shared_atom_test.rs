@@ -730,7 +730,7 @@ fn import_refuses_a_feed_path_another_gather_serves() {
             .expect("store the existing gather");
 
         let count = || async {
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM gather_query")
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM site_gather_query")
                 .fetch_one(db.pool())
                 .await
                 .unwrap()

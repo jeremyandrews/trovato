@@ -4,6 +4,12 @@
 {% block page_intro %}<p class="page-intro">{{ t(s="A gather query lists content: what it draws from, how it is filtered and sorted, and how the results are shown.") }}</p>{% endblock page_intro %}
 
 {% block content %}
+{% if restore %}
+<div class="admin-card">
+    <p>{{ t(s="This gather came with the system or a plugin, and this site has changed it.") }}</p>
+    <p><a class="button" href="/admin/gather/{{ restore }}/restore">{{ t(s="Put back as shipped") }}</a></p>
+</div>
+{% endif %}
 <div class="admin-card">
     {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </div>

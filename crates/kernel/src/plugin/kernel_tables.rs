@@ -219,6 +219,7 @@ mod tests {
             "public.\"Users\"",
             "comment",
             "gather_query",
+            "site_gather_query",
             "site_item_type",
             "item_embeddings",
             "_sqlx_migrations",

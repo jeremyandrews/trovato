@@ -427,7 +427,14 @@ plugin's own install code, written once by the plugin author and run by the
 kernel's migration runner when the plugin installs (above); it is not an
 instruction for a site builder to run by hand. The kernel has no YAML seeding
 path for a plugin install today, so a migration is the only way a plugin ships
-a stored gather. A site builder who wants to define one themselves, with no
+a stored gather. The table `gather_query` holds what the kernel and the plugins
+ship, and nothing else: a row your migration writes serves on every site that runs
+your plugin. A site that changes your gather gets a copy of its own in another table,
+which your migrations neither see nor change, so write by `query_id` as shown and
+do not look for a site's version. A later migration changes the shipped gather
+only; a site that changed it keeps its own and can put yours back. A site's own
+gather keeps an address (a route or a feed path) it already had when yours asks for the same one.
+A site builder who wants to define one themselves, with no
 plugin involved, instead uses the admin gather builder or a
 `gather_query.<id>.yml` file with `trovato config import`, which validates the
 definition the same way the builder does.
@@ -548,12 +555,9 @@ would produce counts too: `/author/alice/feed` and `/author/{user}/feed.xml`
 both give `/author/alice/feed.atom` for Alice. Rename one of the two paths.
 
 On a hosted network (`host` mode) feed paths are unique within a site, not
-across the install. A site's own gather is compared with the shared gathers and
-that site's own, so two sites may each declare `/rss.xml` and each serves its
-own feed there. A shared gather is served on every site, so its path is
-reserved on every site: a shared gather is compared with every gather, and is
-refused naming the site whose own gather holds the path. A refusal naming a
-gather of the same site says `on this site`. On a single site every gather is
+across the install. A site's own gather is compared with that site's own and
+with the shipped gathers the site has not changed, so two sites may each declare
+`/rss.xml` and each serves its own feed there. On a single site every gather is
 compared with every other.
 
 A page reached with an argument advertises only the argument feeds the router
@@ -621,9 +625,9 @@ same as its page: an anonymous aggregator gets what an anonymous visitor would
 see, and a gather that requires a permission answers 403 (see the table above).
 Nothing is cached on the server between viewers.
 
-**Polling.** Each response carries an `ETag` and a `Last-Modified`. The `ETag`
+**Polling.** Each response carries an `ETag`, and a feed of content a `Last-Modified`. The `ETag`
 hashes the entries' ids, `changed` timestamps, links and author names, the
-terms each entry carries, the resolved channel link, and the feed's config, so
+terms each entry carries, the names of the fields the reader is shown of each, the resolved channel link, and the feed's config, so
 it moves on any of those. `Last-Modified` is the latest of: the newest entry's
 `changed` (or `created`); the gather's own `changed`, so editing the feed's
 title, description or other config moves it too, not only the `ETag`; and,
@@ -631,7 +635,11 @@ when the channel link resolves through a `url_alias` row rather than a fixed
 path (tier 3 above), that row's own `changed`, so repointing the link moves it
 as well. A request whose `If-None-Match` (or, without one, `If-Modified-Since`)
 still matches gets `304 Not Modified` before terms are loaded or anything is
-rendered. The query itself still runs, as the viewer, because that is what
+rendered. A feed of profiles, comments or any other kind than content sends no
+`Last-Modified`, as nothing records when a field was closed to somebody: without an
+`If-None-Match` it is always answered in full. A feed of content asked by
+`If-Modified-Since` alone still answers `304` after a field was closed to its reader,
+until an entry or the gather changes; the `ETag` tells of it at once. The query itself still runs, as the viewer, because that is what
 decides what the viewer may see. An anonymous response is
 `Cache-Control: public, max-age=300`; a response to a signed-in session is
 `private, no-cache`, since it ran with that viewer's access.

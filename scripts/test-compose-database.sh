@@ -73,6 +73,21 @@ compose up -d --wait postgres
 plain_role new
 compose down -v > /dev/null 2>&1
 
+echo "== A new volume with a password that is no part of an address"
+export POSTGRES_PASSWORD='a/b:c@d#e?f%41 $g"h'
+compose up -d --wait postgres
+for service in trovato dev; do
+    # As the service connects: its own address and password, as Compose gives them,
+    # which prints a $ as $$.
+    env="$(compose --profile full --profile dev config --format json |
+        jq -c ".services.$service.environment | map_values(gsub(\"[$][$]\"; \"$\"))")"
+    expect "password: $service connects with it" trovato \
+        docker run --rm --network "${PROJECT}_default" -e PGPASSWORD="$(jq -r .PGPASSWORD <<< "$env")" --entrypoint psql "$POSTGRES_IMAGE" \
+        "$(jq -r .DATABASE_URL <<< "$env")" -X -At -c "SELECT session_user"
+done
+compose down -v > /dev/null 2>&1
+export POSTGRES_PASSWORD=trovato
+
 echo "== A new volume whose setup fails"
 # The app's role cannot be the superuser: the init file stops, the container is
 # started again, and the image then skips the init files.

@@ -96,17 +96,25 @@
         </tbody>
     </table>
 </div>
+{% elif library.searching %}
+<p class="media-library__searching">{{ t(s="No match yet among the media searched so far.") }}</p>
+{% elif library.filtered and (library.previous_url or library.next_url) %}
+<p class="media-library__searching">{{ t(s="No media on this page matches this filter.") }}</p>
 {% elif library.filtered %}
 {{ list::empty(message=t(s="No media matches this filter."), add_url=library.clear_url, add_label=t(s="Clear filter")) }}
 {% else %}
 {{ list::empty(message=t(s="No media files found.")) }}
 {% endif %}
 
+{% if library.searching and library.rows %}
+<p class="media-library__searching">{{ t(s="These are the matches among the media searched so far. Continue searching for more.") }}</p>
+{% endif %}
 {% if library.previous_url or library.next_url %}
 <nav class="pagination" aria-label="{{ t(s="Pages of media") }}">
     <ul class="pagination__list">
         {% if library.previous_url %}<li><a class="pagination__link" href="{{ library.previous_url }}" rel="prev">{{ t(s="Previous page") }}</a></li>{% endif %}
-        {% if library.next_url %}<li><a class="pagination__link" href="{{ library.next_url }}" rel="next">{{ t(s="Next page") }}</a></li>{% endif %}
+        {% if library.next_url and library.searching %}<li><a class="pagination__link" href="{{ library.next_url }}" rel="next">{{ t(s="Continue searching") }}</a></li>
+        {% elif library.next_url %}<li><a class="pagination__link" href="{{ library.next_url }}" rel="next">{{ t(s="Next page") }}</a></li>{% endif %}
     </ul>
 </nav>
 {% endif %}
