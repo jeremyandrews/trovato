@@ -1,15 +1,40 @@
-//! Cloudflare Turnstile CAPTCHA validation plugin for Trovato.
+//! Cloudflare Turnstile as the human check provider (the `form.human_check`
+//! slot).
 //!
-//! Validates `cf-turnstile-response` tokens on form submissions by calling
-//! the Turnstile siteverify API. The secret key is read from the site
-//! variable `turnstile_secret_key`.
+//! The operator chooses it with `SLOT_FORM_HUMAN_CHECK=plugin:trovato_captcha`
+//! (`docs/design/slots.md`); until then the kernel never calls it. `describe`
+//! tells the kernel which widget a marked form shows; `verify` asks Cloudflare's
+//! siteverify about the token the widget posted. It fails closed: any answer but
+//! Cloudflare's success refuses the submission.
+//!
+//! Site variables (`variables_get`):
+//! - `turnstile_site_key`: the public key the widget is drawn with.
+//! - `turnstile_secret_key`: the secret siteverify is asked with.
+//! - `turnstile_verify_url`: the siteverify endpoint, for a test double. Not a
+//!   declared setting; the default is Cloudflare's.
 
 use serde::Deserialize;
 use trovato_sdk::host;
 use trovato_sdk::prelude::*;
+use trovato_sdk::types::{
+    HumanCheckCsp, HumanCheckDescription, HumanCheckElement, HumanCheckRequest, HumanCheckResult,
+    HumanCheckVerdict,
+};
+
+/// The one origin the widget loads from, for its script and its frame.
+const TURNSTILE_ORIGIN: &str = "https://challenges.cloudflare.com";
+
+/// The widget's script.
+const TURNSTILE_SCRIPT: &str = "https://challenges.cloudflare.com/turnstile/v0/api.js";
 
 /// Turnstile siteverify API endpoint.
 const TURNSTILE_VERIFY_URL: &str = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+
+/// The field the widget's script adds to the form.
+const TOKEN_FIELD: &str = "cf-turnstile-response";
+
+/// Plugin name, for logs.
+const NAME: &str = "trovato_captcha";
 
 /// Response from the Turnstile siteverify API.
 #[derive(Debug, Deserialize)]
@@ -25,60 +50,106 @@ struct TurnstileResponse {
 pub fn tap_perm() -> Vec<PermissionDefinition> {
     vec![PermissionDefinition::new(
         "administer captcha",
-        "Configure CAPTCHA settings and bypass CAPTCHA on forms",
+        "Configure CAPTCHA settings",
     )]
 }
 
-/// Validate the Turnstile CAPTCHA token on form submission.
-///
-/// Reads the `cf-turnstile-response` field from form values and verifies
-/// it against Cloudflare's siteverify endpoint. Returns a JSON object with
-/// an `errors` array (empty on success, populated on failure).
+/// The slot tap: describe the widget, or verify a token.
 #[plugin_tap]
-pub fn tap_form_validate(input_json: String) -> String {
-    let input: serde_json::Value = match serde_json::from_str(&input_json) {
-        Ok(v) => v,
-        Err(_) => return r#"{"errors":[]}"#.to_string(),
-    };
+pub fn tap_slot_form_human_check(request: HumanCheckRequest) -> serde_json::Value {
+    match request {
+        HumanCheckRequest::Describe { .. } => describe(),
+        HumanCheckRequest::Verify {
+            token,
+            client_address,
+            ..
+        } => serde_json::to_value(verify(&token, &client_address)).unwrap_or_default(),
+    }
+}
 
-    let Some(values) = input.get("values") else {
-        return r#"{"errors":[]}"#.to_string();
-    };
+/// A site variable, trimmed; `None` when it is unset, blank or unreadable.
+fn variable(name: &str) -> Option<String> {
+    let value = host::variables_get(name, "").unwrap_or_default();
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
 
-    // Extract the Turnstile token from form values
-    let token = match values.get("cf-turnstile-response").and_then(|v| v.as_str()) {
-        Some(t) if !t.is_empty() => t,
-        _ => {
-            // No token present — skip validation (form may not have CAPTCHA enabled)
-            return r#"{"errors":[]}"#.to_string();
-        }
-    };
+/// An `error` verdict, its reason logged for the operator.
+fn error(reason: &str) -> HumanCheckVerdict {
+    host::log("error", NAME, reason);
+    HumanCheckVerdict {
+        result: HumanCheckResult::Error,
+        message: Some(reason.to_string()),
+    }
+}
 
-    // Read the secret key from site variables
-    let secret_key = match host::variables_get("turnstile_secret_key", "") {
-        Ok(key) if !key.is_empty() => key,
-        _ => {
-            host::log(
-                "warn",
-                "trovato_captcha",
-                "turnstile_secret_key not configured, skipping validation",
-            );
-            return r#"{"errors":[]}"#.to_string();
-        }
-    };
+/// The widget's description, or an `error` verdict with no site key set: the
+/// kernel cannot read that as a description, so the form refuses.
+fn describe() -> serde_json::Value {
+    match variable("turnstile_site_key") {
+        Some(site_key) => serde_json::to_value(description(&site_key)),
+        None => serde_json::to_value(error("turnstile_site_key is not set")),
+    }
+    .unwrap_or_default()
+}
 
-    // Build the verification request
-    let body = format!("secret={secret_key}&response={token}");
-    let request = HttpRequest::post(TURNSTILE_VERIFY_URL, body)
+/// The Turnstile widget for `site_key`.
+fn description(site_key: &str) -> HumanCheckDescription {
+    HumanCheckDescription {
+        script: TURNSTILE_SCRIPT.to_string(),
+        element: HumanCheckElement {
+            tag: "div".to_string(),
+            attributes: [
+                ("class".to_string(), "cf-turnstile".to_string()),
+                ("data-sitekey".to_string(), site_key.to_string()),
+            ]
+            .into(),
+        },
+        token_field: TOKEN_FIELD.to_string(),
+        csp: HumanCheckCsp {
+            script_src: vec![TURNSTILE_ORIGIN.to_string()],
+            frame_src: vec![TURNSTILE_ORIGIN.to_string()],
+            connect_src: Vec::new(),
+        },
+    }
+}
+
+/// Ask siteverify about `token`, posted from `client_address`.
+fn verify(token: &str, client_address: &str) -> HumanCheckVerdict {
+    if token.trim().is_empty() {
+        return HumanCheckVerdict {
+            result: HumanCheckResult::Fail,
+            message: None,
+        };
+    }
+    let Some(secret) = variable("turnstile_secret_key") else {
+        return error("turnstile_secret_key is not set");
+    };
+    let url = variable("turnstile_verify_url").unwrap_or_else(|| TURNSTILE_VERIFY_URL.to_string());
+    let request = HttpRequest::post(url, siteverify_body(&secret, token, client_address))
         .header("Content-Type", "application/x-www-form-urlencoded")
         .timeout(10_000);
 
     match host::http_request(&request) {
+        // An error status is not a verdict, whatever its body says. A wrong
+        // secret is one (400), so the log carries the answer.
+        Ok(response) if response.status != 200 => {
+            host::log(
+                "error",
+                NAME,
+                &format!(
+                    "Turnstile siteverify answered HTTP {}: {}",
+                    response.status,
+                    response.body.chars().take(200).collect::<String>()
+                ),
+            );
+            interpret_siteverify(None)
+        }
         Ok(response) => interpret_siteverify(Some(&response.body)),
         Err(code) => {
             host::log(
                 "error",
-                "trovato_captcha",
+                NAME,
                 &format!("Turnstile HTTP request failed with code {code}"),
             );
             interpret_siteverify(None)
@@ -86,35 +157,40 @@ pub fn tap_form_validate(input_json: String) -> String {
     }
 }
 
-/// Interpret a Turnstile siteverify outcome into the tap's `{"errors":[…]}` JSON.
-///
-/// Extracted from [`tap_form_validate`] so the accept/**reject** decision — the
-/// actual anti-spam behavior — is unit-testable without a live Cloudflare call
-/// (closes test-quality gap TQ-F3, the "injectable-verifier seam"). `body` is
-/// the siteverify response body, or `None` when the HTTP request itself failed.
-fn interpret_siteverify(body: Option<&str>) -> String {
+/// The siteverify form. The token is the visitor's, so every value is encoded:
+/// an `&` or `=` in it stays part of it.
+fn siteverify_body(secret: &str, token: &str, client_address: &str) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("secret", secret)
+        .append_pair("response", token)
+        .append_pair("remoteip", client_address)
+        .finish()
+}
+
+/// Map a siteverify outcome to the slot's verdict. `body` is the response body,
+/// or `None` when siteverify could not be asked. Kept apart from [`verify`] so the
+/// decision is tested without a live Cloudflare call.
+fn interpret_siteverify(body: Option<&str>) -> HumanCheckVerdict {
     let Some(body) = body else {
-        return r#"{"errors":["CAPTCHA service unavailable. Please try again later."]}"#
-            .to_string();
+        return error("Turnstile siteverify is unavailable");
     };
     match serde_json::from_str::<TurnstileResponse>(body) {
-        Ok(result) if result.success => r#"{"errors":[]}"#.to_string(),
+        Ok(result) if result.success => HumanCheckVerdict {
+            result: HumanCheckResult::Pass,
+            message: None,
+        },
         Ok(result) => {
             host::log(
                 "warn",
-                "trovato_captcha",
+                NAME,
                 &format!("Turnstile verification failed: {:?}", result.error_codes),
             );
-            r#"{"errors":["CAPTCHA verification failed. Please try again."]}"#.to_string()
+            HumanCheckVerdict {
+                result: HumanCheckResult::Fail,
+                message: Some("CAPTCHA verification failed. Please try again.".to_string()),
+            }
         }
-        Err(_) => {
-            host::log(
-                "error",
-                "trovato_captcha",
-                &format!("Failed to parse Turnstile response: {body}"),
-            );
-            r#"{"errors":["CAPTCHA verification error. Please try again."]}"#.to_string()
-        }
+        Err(_) => error("Turnstile siteverify gave an answer that cannot be read"),
     }
 }
 
@@ -122,6 +198,7 @@ fn interpret_siteverify(body: Option<&str>) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use trovato_sdk::types::HUMAN_CHECK_REQUEST_VERSION;
 
     fn verify(token: &str) -> HumanCheckVerdict {
         let request = HumanCheckRequest::Verify {
@@ -225,7 +302,12 @@ mod tests {
 
     #[test]
     fn interpret_rejects_unparseable_response() {
-        for body in ["<html>gateway error</html>", "{}", r#"{"success":"true"}"#, ""] {
+        for body in [
+            "<html>gateway error</html>",
+            "{}",
+            r#"{"success":"true"}"#,
+            "",
+        ] {
             let verdict = interpret_siteverify(Some(body));
             assert_eq!(verdict.result, HumanCheckResult::Error, "{body}");
         }

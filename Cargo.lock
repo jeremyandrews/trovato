@@ -7613,6 +7613,7 @@ dependencies = [
  "serde",
  "serde_json",
  "trovato-sdk",
+ "url",
 ]
 
 [[package]]

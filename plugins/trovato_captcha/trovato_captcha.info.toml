@@ -1,5 +1,5 @@
 name = "trovato_captcha"
-description = "Cloudflare Turnstile CAPTCHA validation for form submissions"
+description = "Cloudflare Turnstile on public forms, as the human check provider"
 version = "0.108.0"
 api_version = "0.108"
 default_enabled = true
@@ -8,9 +8,15 @@ dependencies = []
 [taps]
 implements = [
     "tap_perm",
-    "tap_form_validate",
+    "tap_slot_form_human_check",
 ]
 weight = 0
+
+# Offers to fill the slot. Only the operator chooses it:
+# SLOT_FORM_HUMAN_CHECK=plugin:trovato_captcha. Until then the kernel never
+# calls the slot tap. See docs/design/slots.md.
+[slots]
+provides = ["form.human_check"]
 
 # Declared plugin capabilities (WASM-1, deny-unless-declared). The kernel
 # builds this plugin's WASM linker from host_interfaces — it receives exactly
@@ -19,11 +25,15 @@ weight = 0
 [capabilities]
 host_interfaces = ["http", "logging", "variables"]
 
-# The one setting an operator must set: the Turnstile secret this plugin
-# reads through host::variables_get. Declaring it here (B358) gives it a
-# screen at /admin/plugins/trovato_captcha/settings and treats it as a
-# secret for config export and import, in place of the kernel's own
-# hardcoded SECRET_VARIABLE_KEYS entry.
+# The two keys an operator must set, on the plugin's settings screen
+# (/admin/plugins/trovato_captcha/settings). With either missing, the forms the
+# slot marks refuse every anonymous submission. The secret is left out of a
+# config export.
+[config.settings.turnstile_site_key]
+label = "Turnstile site key"
+type = "text"
+help = "The site key from the Cloudflare dashboard, under Turnstile. It is public: the widget on the page carries it."
+
 [config.settings.turnstile_secret_key]
 label = "Turnstile secret key"
 type = "secret"

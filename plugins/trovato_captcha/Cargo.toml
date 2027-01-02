@@ -3,7 +3,7 @@ name = "trovato_captcha"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Cloudflare Turnstile CAPTCHA validation for Trovato forms"
+description = "Cloudflare Turnstile as the human check provider (the form.human_check slot)"
 
 [lints]
 workspace = true
@@ -15,3 +15,4 @@ crate-type = ["cdylib"]
 trovato-sdk = { path = "../../crates/plugin-sdk" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+url = { workspace = true }
