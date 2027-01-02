@@ -141,16 +141,15 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
             .filter(|c| wanted.content_type(&c.item_type).is_none())
             .map(|c| c.item_type.clone())
             .collect();
-        if !dropped.is_empty() {
-            if let Some(t) =
+        if !dropped.is_empty()
+            && let Some(t) =
                 crate::group::service::content_in_groups(&mut run.tx, run.tenant, &name, &dropped)
                     .await?
-            {
-                anyhow::bail!(
-                    "items of type '{t}' are still in groups of type '{name}'; the record drops \
-                     that content type"
-                );
-            }
+        {
+            anyhow::bail!(
+                "items of type '{t}' are still in groups of type '{name}'; the record drops \
+                 that content type"
+            );
         }
     }
 

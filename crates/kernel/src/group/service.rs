@@ -347,12 +347,11 @@ impl GroupService {
                 .filter(|c| group_type.content_type(&c.item_type).is_none())
                 .map(|c| c.item_type.clone())
                 .collect();
-            if !dropped.is_empty() {
-                if let Some(t) =
+            if !dropped.is_empty()
+                && let Some(t) =
                     content_in_groups(&mut tx, site, &group_type.machine_name, &dropped).await?
-                {
-                    return Err(GroupError::ContentTypeInUse(t).into());
-                }
+            {
+                return Err(GroupError::ContentTypeInUse(t).into());
             }
         }
         let at = now();
