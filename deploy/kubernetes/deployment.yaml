@@ -35,6 +35,15 @@ spec:
       # of margin (1.5 s past the budget, and up to 3 s flushing trace export
       # when TRACING_EXPORT=otlp). Kubernetes sends SIGKILL when this runs out.
       terminationGracePeriodSeconds: 45
+      # The user the image runs as. fsGroup lets it write the shared volume where
+      # the volume's driver supports that; many NFS drivers do not, and then the
+      # volume is handed over by hand (docs/deployment/container-user.md).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
       containers:
         - name: trovato
           image: ghcr.io/jeremyandrews/trovato:0.107.0

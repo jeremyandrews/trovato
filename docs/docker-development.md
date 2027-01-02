@@ -150,15 +150,25 @@ redis-cli -u $REDIS_URL ping
 For evaluators who just want to see Trovato running without building anything.
 
 ```bash
-# Pull the nightly image and start everything (fast — no compilation)
+# Pull the newest release and start everything (fast — no compilation)
 docker compose --profile full up -d
 
 # Visit http://localhost:3001/install
 ```
 
-This pulls the `ghcr.io/jeremyandrews/trovato:nightly` image, which is built automatically from `main` on every push. The image includes the compiled kernel, all WASM plugins, templates, and static assets.
+This runs `ghcr.io/jeremyandrews/trovato:latest`, the newest release. The image includes the compiled kernel, all WASM plugins, templates, and static assets.
 
-To build locally instead of pulling the nightly:
+To run another build, set `TROVATO_TAG` in `.env`: `nightly` is built from `main` on every push, and a version such as `0.107.0` is that release. A database a newer build has migrated cannot go back to an older one, so start with new volumes (`docker compose --profile full down -v` deletes the old ones and everything in them).
+
+```bash
+TROVATO_TAG=nightly docker compose --profile full up -d
+```
+
+`docker compose --profile full pull` fetches a newer image of the same tag.
+
+The image runs as user 10001, not as root. [The user the container runs as](deployment/container-user.md) says what it may write and how to give it a volume of your own.
+
+To build locally instead of pulling:
 
 ```bash
 # Build from source (first time takes ~15 minutes for Rust compilation)
@@ -178,11 +188,25 @@ All images are published to `ghcr.io/jeremyandrews/trovato`.
 
 ---
 
+## Opening a database port
+
+`docker-compose.yml` publishes PostgreSQL and Redis on `127.0.0.1`, so only programs on this machine reach them. The default password is public and Redis has none. To reach one from another machine on purpose, set the address in `.env`, and give PostgreSQL a password of your own before its volume is made:
+
+```bash
+POSTGRES_PASSWORD=<output of openssl rand -hex 24>
+POSTGRES_BIND=0.0.0.0
+REDIS_BIND=0.0.0.0
+```
+
+The password is set when the volume is new; changing it in `.env` later does not change it in the database. One with a `$`, a `#` or a space goes between single quotes in `.env`. An address of one network card, such as `192.168.1.10`, opens the port on that network alone.
+
+---
+
 ## Troubleshooting
 
 ### Port 5432 already in use
 
-A local PostgreSQL is already running on port 5432. Either stop it or change the port mapping in `docker-compose.yml`.
+A local PostgreSQL is already running on port 5432. Either stop it or set `POSTGRES_PORT` in `.env` (`REDIS_PORT` for Redis).
 
 ### Port 3000 already in use
 

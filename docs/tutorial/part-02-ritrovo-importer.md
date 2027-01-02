@@ -167,6 +167,9 @@ container and create it again. Your content lives in Postgres and survives:
 ```bash
 docker rm -f ritrovo-kernel
 
+docker run --rm -v ritrovo-index:/index -v ritrovo-uploads:/uploads alpine \
+  chown -R 10001:10001 /index /uploads
+
 docker run -d --name ritrovo-kernel --network ritrovo -p 3000:3000 \
   -e DATABASE_URL=postgres://trovato:trovato@ritrovo-postgres:5432/ritrovo \
   -e REDIS_URL=redis://ritrovo-redis:6379/0 \
@@ -183,6 +186,9 @@ docker run -d --name ritrovo-kernel --network ritrovo -p 3000:3000 \
   -v ritrovo-uploads:/var/lib/ritrovo/uploads \
   ghcr.io/jeremyandrews/trovato:nightly-cad74d6
 ```
+
+The first command makes the two volumes and gives them to user 10001, the user a
+newer image runs as. The image named here runs as root and does not mind.
 
 The new settings:
 
