@@ -18,6 +18,7 @@ use crate::batch::BatchService;
 use crate::cache::CacheLayer;
 use crate::config::Config;
 use crate::config_storage::{ConfigStorage, DirectConfigStorage};
+use crate::content::page_builder_components::LIVE_TAP;
 use crate::content::{ContentTypeRegistry, ItemService, RecordTypeRegistry};
 use crate::cron::CronService;
 use crate::db;
@@ -733,14 +734,20 @@ impl AppState {
             .context("failed to load page builder components")?,
         );
         page_builder_components
-            .check_live(|plugin| {
-                discovered.get(plugin).is_some_and(|(info, _)| {
-                    info.taps
-                        .implements
-                        .iter()
-                        .any(|tap| tap == crate::content::page_builder_components::LIVE_TAP)
-                })
-            })
+            .check_live(
+                |plugin| {
+                    discovered.get(plugin).is_some_and(|(info, _)| {
+                        info.taps.implements.iter().any(|tap| tap == LIVE_TAP)
+                    })
+                },
+                // A module that did not load was skipped and logged by the
+                // loader, as any plugin's is.
+                |plugin| {
+                    plugin_runtime
+                        .get_plugin(plugin)
+                        .is_none_or(|loaded| loaded.module.get_export(LIVE_TAP).is_some())
+                },
+            )
             .context("failed to load page builder components")?;
         let plugin_static_dirs: std::collections::HashMap<String, PathBuf> = enabled_plugin_dirs
             .iter()

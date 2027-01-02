@@ -354,25 +354,38 @@ impl ComponentRegistry {
     }
 
     /// Refuse to start with a live component whose plugin does not implement
-    /// the tap that draws it (`implements` answers for a plugin's manifest).
-    pub fn check_live(&self, implements: impl Fn(&str) -> bool) -> Result<()> {
+    /// the tap that draws it: `implements` says whether its manifest lists the
+    /// tap, `exports` whether its compiled module holds it.
+    pub fn check_live(
+        &self,
+        implements: impl Fn(&str) -> bool,
+        exports: impl Fn(&str) -> bool,
+    ) -> Result<()> {
         for def in &self.components {
             let ComponentSource::Plugin(plugin) = &def.source else {
                 continue;
             };
-            if def.live && !implements(plugin) {
-                let file = self
-                    .index
-                    .get(&def.type_name)
-                    .map(|(_, file)| file.as_str())
-                    .unwrap_or_default();
-                bail!(
-                    "page builder component '{}' ({file}) has live = true, and {} does not \
-                     implement {LIVE_TAP}, which draws it: list it in [taps] implements",
-                    def.type_name,
-                    def.source,
-                );
+            if !def.live {
+                continue;
             }
+            let missing = if !implements(plugin) {
+                "list it in [taps] implements"
+            } else if !exports(plugin) {
+                "its manifest lists the tap, and its compiled module exports none"
+            } else {
+                continue;
+            };
+            let file = self
+                .index
+                .get(&def.type_name)
+                .map(|(_, file)| file.as_str())
+                .unwrap_or_default();
+            bail!(
+                "page builder component '{}' ({file}) has live = true, and {} does not \
+                     implement {LIVE_TAP}, which draws it: {missing}",
+                def.type_name,
+                def.source,
+            );
         }
         Ok(())
     }
@@ -452,22 +465,32 @@ impl ComponentRegistry {
         pages: impl IntoIterator<Item = (&'a str, &'a serde_json::Value, bool)>,
     ) -> Option<(&'a str, FieldError)> {
         use crate::content::page_builder::{MAX_LIVE_BLOCKS, PuckPage, count_live_blocks};
+        use serde::Deserialize as _;
         if !self.has_live() {
             return None;
         }
+        let count =
+            |page| PuckPage::deserialize(page).map_or(0, |page| count_live_blocks(&page, self));
         let mut total = 0;
         let mut last_changed = None;
+        let mut unchanged = Vec::new();
         for (field, page, changed) in pages {
-            let count = serde_json::from_value::<PuckPage>(page.clone())
-                .map_or(0, |page| count_live_blocks(&page, self));
-            if count > MAX_LIVE_BLOCKS {
+            if !changed {
+                unchanged.push(page);
+                continue;
+            }
+            let held = count(page);
+            if held > MAX_LIVE_BLOCKS {
                 return None;
             }
-            total += count;
-            if changed && count > 0 {
+            total += held;
+            if held > 0 {
                 last_changed = Some(field);
             }
         }
+        // The other fields count only beside a changed one that holds some.
+        last_changed?;
+        total += unchanged.into_iter().map(count).sum::<usize>();
         let message = crate::content::page_builder::live_limit_error(total)?;
         Some((last_changed?, page_error(&message)))
     }
@@ -1109,6 +1132,7 @@ required = true
                 "template",
             ),
             ("live-zones", "live = true\nzones = [\"main\"]\n", "zones"),
+            ("live-no-zones", "live = true\nzones = []\n", "zones"),
         ] {
             let err = one_live_file(tag, rest).unwrap_err();
             let msg = format!("{err:#}");
@@ -1123,14 +1147,19 @@ required = true
     fn a_live_component_needs_the_tap() {
         let registry = one_live_file("live-tap", "live = true\n").unwrap();
         registry
-            .check_live(|plugin| plugin == "site")
+            .check_live(|plugin| plugin == "site", |plugin| plugin == "site")
             .expect("the plugin implements the tap");
-        let msg = format!("{:#}", registry.check_live(|_| false).unwrap_err());
+        let unlisted = registry.check_live(|_| false, |_| true).unwrap_err();
+        let msg = format!("{unlisted:#}");
         assert!(msg.contains("plugin 'site'"), "{msg}");
         assert!(msg.contains("tap_component"), "{msg}");
         assert!(msg.contains("seats.component.toml"), "{msg}");
+        let not_exported = registry.check_live(|_| true, |_| false).unwrap_err();
+        let msg = format!("{not_exported:#}");
+        assert!(msg.contains("exports none"), "{msg}");
+        assert!(msg.contains("seats.component.toml"), "{msg}");
         ComponentRegistry::new()
-            .check_live(|_| false)
+            .check_live(|_| false, |_| false)
             .expect("no standard component is live");
     }
 

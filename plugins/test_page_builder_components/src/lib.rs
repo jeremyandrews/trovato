@@ -202,8 +202,10 @@ pub fn tap_page(request: ApiRequest) -> ApiResponse {
                "data": {"counter": counter, "email": email,
                         "note": request.form_value("note").unwrap_or_default()}}),
         json!({"op": "upsert", "table": "pb_live_counter",
-               "data": {"name": counter, "value": counter_value(counter) + 1},
-               "conflict": {"target": ["name"]}}),
+               "data": {"name": counter}, "conflict": {"target": ["name"]}}),
+        // Added in the database, so two signups at once both count.
+        json!({"op": "update", "table": "pb_live_counter", "guard": true,
+               "add": {"value": 1}, "where": {"name": counter}}),
     ]);
     if let Err(code) = stored {
         return ApiResponse::error(500, &format!("the signup was not stored ({code})"));

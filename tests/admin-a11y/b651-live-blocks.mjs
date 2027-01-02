@@ -12,11 +12,14 @@
 //   2. signed out: see the number, send the form with a mistake (the same page
 //      under 422 with the error and the text), then send it right and see the
 //      number go up by one;
-//   3. as gen_admin, the first task by keyboard alone.
+//   3. both tasks by keyboard alone: as gen_admin placing the blocks, then
+//      signed out sending the form wrong and right.
 //
 // It writes screenshots into docs/images/admin-ux/b651/ (1440 and 390 pixels,
-// light and dark), runs axe on the canvas and the page, and prints the ids of
-// the items it made. Any problem or violation fails the run.
+// light and dark) and runs axe on the canvas and the page. It deletes the items
+// it made; the signups and counters stay in the fixture plugin's own tables,
+// which have no screen, so give it a database of its own and drop that. Any
+// problem or violation fails the run.
 import { chromium } from 'playwright';
 import AxeBuilder from '@axe-core/playwright';
 import { mkdirSync } from 'node:fs';
@@ -196,6 +199,18 @@ async function savedItem(page) {
   return (href.match(/[0-9a-f-]{36}/) ?? [])[0];
 }
 
+/** Delete the items the walk made, as an administrator does. */
+async function removeMade(browser) {
+  if (!made.length) return;
+  const page = await signIn(browser);
+  for (const id of made) {
+    await page.goto(`/item/${id}/delete`);
+    await Promise.all([page.waitForNavigation(), page.locator('main form button[type=submit]').first().click()]);
+    const gone = await page.request.get(`/item/${id}`);
+    expect(gone.status() === 404, `item ${id} is still there (${gone.status()})`);
+  }
+}
+
 const number = async (page) => Number(await page.locator('.live-counter__value').innerText());
 
 const browser = await chromium.launch();
@@ -277,18 +292,18 @@ try {
 
   // 3. The first task by keyboard alone.
   const keys = new Tally();
-  const tabTo = async (locator, what) => {
+  const tabTo = async (locator, what, on = page, tally = keys) => {
     for (let n = 0; n < 150; n += 1) {
       if ((await locator.count()) && (await locator.evaluate((el) => el === document.activeElement))) return true;
-      await keys.press(page, 'Tab');
+      await tally.press(on, 'Tab');
     }
     problems.push(`keyboard: Tab never reached ${what}`);
     return false;
   };
-  const write = async (text) => {
-    await keys.press(page, 'ControlOrMeta+A');
-    await page.keyboard.type(text);
-    keys.keys += text.length;
+  const write = async (text, on = page, tally = keys) => {
+    await tally.press(on, 'ControlOrMeta+A');
+    await on.keyboard.type(text);
+    tally.keys += text.length;
   };
   await page.goto('/item/add/landing_page');
   await page.getByTestId('drawer-item:LiveCounter').waitFor();
@@ -315,9 +330,28 @@ try {
   made.push(typed);
   await other.goto(`/item/${typed}`);
   expect((await other.locator('.live-signup__heading').innerText()) === 'Typed by keyboard', 'the keyboard page is not published as typed');
+
+  // The published form, signed out, by keyboard: wrong, then right.
+  const sending = new Tally();
+  const send = async (address) => {
+    await tabTo(other.getByLabel('Email address'), 'the address', other, sending);
+    await write(address, other, sending);
+    await tabTo(other.getByRole('button', { name: 'Sign up' }), 'Sign up', other, sending);
+    const [answer] = await Promise.all([other.waitForNavigation(), sending.press(other, 'Enter')]);
+    return answer;
+  };
+  const start = await number(other);
+  expect((await send('grace')).status() === 422, 'keyboard: a mistake is not answered 422');
+  await other.getByText('Enter a full email address.').first().waitFor();
+  expect((await other.getByLabel('Email address').inputValue()) === 'grace', 'keyboard: the typed address is gone');
+  await send('grace@example.org');
+  await other.getByText('You are signed up.').waitFor();
+  expect((await number(other)) === start + 1, `keyboard: the number is ${await number(other)}, not ${start + 1}`);
+  counts.keyboardForm = sending.toString();
 } catch (error) {
   problems.push(String(error.stack ?? error));
 } finally {
+  await removeMade(browser).catch((error) => problems.push(`clean up: ${error.message}`));
   await browser.close();
 }
 

@@ -38,6 +38,8 @@ use trovato_kernel::tenant_scope::{self, Scope};
 use uuid::Uuid;
 
 const PLUGIN: &str = "test_page_builder_components";
+/// Another plugin with a live block, `RecentPeople`.
+const OTHER_PLUGIN: &str = "trovato_display_example";
 const TYPE: &str = "pb_landing";
 const HOST: &str = "live-blocks.test";
 const NETWORK_HOST: &str = "network.b651-live-blocks-test.invalid";
@@ -58,9 +60,11 @@ async fn own_database() -> &'static str {
     static URL: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
     URL.get_or_init(|| async {
         let db = common::migrated_db::migrated_scratch_db("b651_live").await;
-        trovato_kernel::plugin::status::install_plugin(db.pool(), PLUGIN, "1.0.0")
-            .await
-            .expect("put the fixture in the catalogue");
+        for plugin in [PLUGIN, OTHER_PLUGIN] {
+            trovato_kernel::plugin::status::install_plugin(db.pool(), plugin, "1.0.0")
+                .await
+                .expect("put the plugin in the catalogue");
+        }
         site_plugins::set_policy(db.pool(), PLUGIN, SitePolicy::OperatorAssigned)
             .await
             .expect("set its policy");
@@ -566,6 +570,100 @@ fn two_copies_of_one_form_do_not_mix() {
     });
 }
 
+/// An editor may type any id. One that reads as the place of another block
+/// keeps the two apart, in what they draw and in what comes back.
+#[test]
+fn an_id_that_names_another_blocks_place_mixes_nothing() {
+    run_test(async {
+        let app = app();
+        let (one, two) = (seed_counter(app, 0).await, seed_counter(app, 0).await);
+        let (mut first, mut second) = (signup(&one), signup(&two));
+        first["props"]["id"] = json!("0:content[1]");
+        second["props"].as_object_mut().unwrap().remove("id");
+        let id = create(vec![first, second]).await;
+
+        let response = get(&format!("/item/{id}"), "").await;
+        let cookies = common::extract_cookies(&response);
+        let html = body_of(response).await;
+        let forms = signup_forms(&html);
+        assert_eq!(forms.len(), 2, "{html}");
+        for (form, name) in forms.iter().zip([&one, &two]) {
+            assert_eq!(common::input_value_in(form, "counter").as_ref(), Some(name));
+        }
+        let hidden = hidden_fields(forms[1]);
+        let response = post(&cookies, format!("{hidden}&email=wrong")).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let html = body_of(response).await;
+        let forms = signup_forms(&html);
+        assert!(!forms[0].contains(r#"value="wrong""#), "{html}");
+        assert!(forms[1].contains(r#"value="wrong""#), "{html}");
+    });
+}
+
+/// `form`'s hidden fields, sent with the token of `other`: what someone
+/// holding another visitor's build id can send.
+fn with_token_of(form: &str, other: &str) -> String {
+    hidden_fields(form).replace(
+        &common::input_value_in(form, "_token").expect("a token"),
+        &common::input_value_in(other, "_token").expect("a token"),
+    )
+}
+
+/// A form is its visitor's: another anonymous session cannot send it with a
+/// token of its own, and is shown nothing of the page it was on.
+#[test]
+fn another_visitors_form_is_refused() {
+    run_test(async {
+        let app = app();
+        let name = seed_counter(app, 0).await;
+        let id = create(vec![text("Where Ann was."), signup(&name)]).await;
+        let path = format!("/item/{id}");
+        let ann = body_of(get(&path, "").await).await;
+        let response = get(&path, "").await;
+        let bo_cookies = common::extract_cookies(&response);
+        let bo = body_of(response).await;
+        let stolen = with_token_of(signup_forms(&ann)[0], signup_forms(&bo)[0]);
+        for email in ["wrong", "bo%40example.test"] {
+            let html = body_of(post(&bo_cookies, format!("{stolen}&email={email}")).await).await;
+            assert!(!html.contains("Where Ann was."), "{html}");
+            assert!(signups(app, &name).await.is_empty());
+        }
+    });
+}
+
+/// Signups at the same moment all count.
+#[test]
+fn signups_at_once_are_all_counted() {
+    run_test(async {
+        let app = app();
+        let name = seed_counter(app, 0).await;
+        let id = create(vec![signup(&name)]).await;
+        let mut ready = Vec::new();
+        for n in 0..8 {
+            let response = get(&format!("/item/{id}"), "").await;
+            let cookies = common::extract_cookies(&response);
+            let html = body_of(response).await;
+            let hidden = hidden_fields(signup_forms(&html)[0]);
+            ready.push((cookies, format!("{hidden}&email=v{n}%40example.test")));
+        }
+        let sent: Vec<_> = ready
+            .into_iter()
+            .map(|(cookies, body)| tokio::spawn(async move { post(&cookies, body).await }))
+            .collect();
+        for response in sent {
+            let response = response.await.expect("the submission is answered");
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        }
+        assert_eq!(signups(app, &name).await.len(), 8);
+        let value: i64 = sqlx::query_scalar("SELECT value FROM pb_live_counter WHERE name = $1")
+            .bind(&name)
+            .fetch_one(&app.db)
+            .await
+            .expect("read the counter");
+        assert_eq!(value, 8);
+    });
+}
+
 /// A visitor who may no longer see the page gets the answer the page itself
 /// gives, not the page; one who may gets it in the address they were on.
 #[test]
@@ -647,8 +745,8 @@ fn markup_a_plugin_should_not_send_does_not_reach_the_page() {
 // Failure
 // =============================================================================
 
-/// Each way a block can fail: a visitor sees the rest of the page and nothing
-/// of the block, and an account that may edit layouts sees a note there.
+/// Each way a block can fail: a visitor sees the rest of the page, another
+/// plugin's live block with it, and nothing of the block, and an account that may edit layouts sees a note there.
 #[test]
 fn a_block_that_fails_hides_only_itself() {
     run_test(async {
@@ -659,7 +757,7 @@ fn a_block_that_fails_hides_only_itself() {
         // The plugin is called once for the page, so what it cannot answer at
         // all (a trap, a timeout, an unreadable answer) takes its own blocks;
         // what it answers wrongly for one block takes that block.
-        for (act, with_counter) in [
+        for (act, keeps_siblings) in [
             ("trap", false),
             ("loop", false),
             ("bad answer", false),
@@ -667,10 +765,10 @@ fn a_block_that_fails_hides_only_itself() {
             ("missing", true),
             ("no action", true),
         ] {
-            let mut blocks = vec![text("Still here."), probe(act, "failed")];
-            if with_counter {
-                blocks.push(counter(&name));
-            }
+            let mut blocks = vec![text("Still here."), probe(act, "failed"), counter(&name)];
+            blocks.push(json!({ "type": "RecentPeople", "props": {
+                "id": unique("RecentPeople"), "heading": "Another plugin"
+            } }));
             blocks.push(json!({ "type": "PromoCards", "props": {
                 "id": unique("PromoCards"), "heading": "A card list",
                 "cards": [{ "title": "One" }]
@@ -679,11 +777,12 @@ fn a_block_that_fails_hides_only_itself() {
             let html = view(&format!("/item/{id}"), "").await;
             assert!(html.contains("Still here."), "{act}: {html}");
             assert!(html.contains("A card list"), "{act}: {html}");
+            assert!(html.contains("Another plugin"), "{act}: {html}");
             assert!(!html.contains("probe failed"), "{act}: {html}");
             assert!(!html.contains("pb-render-error"), "{act}: {html}");
             assert_eq!(
                 html.contains(r#"<p class="live-counter__value">5</p>"#),
-                with_counter,
+                keeps_siblings,
                 "{act}: {html}"
             );
             // One page is enough for the editor's note, and the loop is slow.
@@ -900,6 +999,35 @@ fn the_canvas_shows_the_real_block_and_changes_nothing() {
         );
         assert!(html(3).contains("Plain."), "{answer}");
         assert_eq!(states().await, before, "a preview saves no form");
+
+        // The editor of a page in another language asks under its prefix.
+        let response = app
+            .request_with_cookies(
+                Request::post("/it/api/v1/page-builder/preview")
+                    .header(header::HOST, HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "components": [probe("echo", "canvas")] }).to_string(),
+                    ))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let answer = body_of(response).await;
+        assert!(answer.contains("language it"), "{answer}");
+        let (_, writer) = common::user_holding(
+            app,
+            "live-writer",
+            &["access content", "edit any content", "use page builder"],
+        )
+        .await;
+        let id = create(vec![text("Ciao.")]).await;
+        let form = view(&format!("/it/item/{id}/edit"), &writer).await;
+        let named = form.replace("&#x2F;", "/");
+        assert!(
+            named.contains(r#"data-preview-url="/it/api/v1/page-builder/preview""#),
+            "{form}"
+        );
 
         // Typing in a field sends each version of the block: more of them than
         // a page may hold, each shown alone, and still one call.
@@ -1147,5 +1275,147 @@ fn a_failed_submission_from_the_front_page_comes_back_there() {
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(header_of(&response, "location"), "/");
         assert_eq!(signups(app, &name).await.len(), 1);
+    });
+}
+
+/// A form served on one site is not taken on another that runs the same
+/// plugin, whoever sends it.
+#[test]
+fn a_form_of_another_site_is_refused() {
+    run_test(async {
+        let app = host_app();
+        let (here, there) = (running_site(app).await, running_site(app).await);
+        let name = seed_counter(app, 0).await;
+        let mut pages = Vec::new();
+        for site in [&here, &there] {
+            let id = tenant_scope::scope(
+                site.scope,
+                Box::pin(create_on(app, site.owner, page(vec![signup(&name)]))),
+            )
+            .await
+            .expect("the page saves");
+            let response = app
+                .request(
+                    Request::get(format!("/item/{id}"))
+                        .header(header::HOST, &site.host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            let cookies = common::extract_cookies(&response);
+            pages.push((cookies, body_of(response).await));
+        }
+        let (cookies, there_html) = &pages[1];
+        let foreign = with_token_of(signup_forms(&pages[0].1)[0], signup_forms(there_html)[0]);
+        let response = app
+            .request_with_cookies(
+                Request::post(ACTION)
+                    .header(header::HOST, &there.host)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("x-forwarded-for", common::test_ip_for(cookies))
+                    .body(Body::from(format!("{foreign}&email=x%40example.test")))
+                    .unwrap(),
+                cookies,
+            )
+            .await;
+        assert_ne!(response.status(), StatusCode::SEE_OTHER);
+        assert!(signups(app, &name).await.is_empty());
+    });
+}
+
+/// A component file with a live block holding a listing, for a registry of
+/// this test's own.
+const LISTING: &str = r#"
+type = "LiveListing"
+label = "Live listing"
+category = "content"
+live = true
+[[fields]]
+name = "listing"
+type = "reference"
+target = "gather"
+label = "Listing"
+"#;
+
+/// A block of a plugin the site does not run refers to nothing there, so its
+/// listings are not read and take none of the page's allowance.
+#[test]
+fn a_block_not_drawn_here_refers_to_nothing() {
+    use trovato_kernel::content::page_builder::{PuckPage, collect_references};
+    use trovato_kernel::content::page_builder_components::{
+        ComponentRegistry, PluginComponentSource,
+    };
+    run_test(async {
+        let app = host_app();
+        let site = running_site(app).await;
+        let dir = tempfile::tempdir().expect("a directory");
+        std::fs::create_dir(dir.path().join("components")).unwrap();
+        std::fs::write(
+            dir.path().join("components/live-listing.component.toml"),
+            LISTING,
+        )
+        .unwrap();
+        let registry = ComponentRegistry::load(&[PluginComponentSource {
+            name: PLUGIN.to_string(),
+            dir: dir.path().to_path_buf(),
+        }])
+        .expect("the component loads");
+        let holds: PuckPage = serde_json::from_value(page(vec![json!({
+            "type": "LiveListing",
+            "props": { "id": "a", "listing": Uuid::now_v7().to_string() }
+        })]))
+        .unwrap();
+        let count = || {
+            tenant_scope::scope(
+                site.scope,
+                Box::pin(async { collect_references(&holds, &registry).len() }),
+            )
+        };
+        assert_eq!(count().await, 1, "while the site runs the plugin");
+        site_plugins::set_for_site(&app.db, &site.machine, PLUGIN, false)
+            .await
+            .expect("stop running it on the site");
+        assert_eq!(count().await, 0, "once it does not");
+    });
+}
+
+/// A plugin whose manifest lists `tap_component` and whose module has none
+/// stops the start, naming the component file.
+#[test]
+fn a_module_without_the_tap_stops_the_start() {
+    const NAME: &str = "b651_no_tap";
+    run_test(async {
+        let db = common::migrated_db::migrated_scratch_db("b651_no_tap").await;
+        trovato_kernel::plugin::status::install_plugin(db.pool(), NAME, "1.0.0")
+            .await
+            .expect("enable the plugin");
+        let plugins = tempfile::tempdir().expect("a directory");
+        let dir = plugins.path().join(NAME);
+        std::fs::create_dir_all(dir.join("components")).unwrap();
+        std::fs::write(
+            dir.join(format!("{NAME}.info.toml")),
+            format!(
+                "name = \"{NAME}\"\ndescription = \"test\"\nversion = \"1.0.0\"\n\
+                 api_version = \"{}.{}\"\n[taps]\nimplements = [\"tap_component\"]\n",
+                trovato_kernel::plugin::KERNEL_API_VERSION.0,
+                trovato_kernel::plugin::KERNEL_API_VERSION.1,
+            ),
+        )
+        .unwrap();
+        // A module that holds nothing.
+        std::fs::write(dir.join(format!("{NAME}.wasm")), b"\0asm\x01\0\0\0").unwrap();
+        std::fs::write(
+            dir.join("components/seats.component.toml"),
+            "type = \"Seats\"\nlabel = \"Seats\"\ncategory = \"c\"\nlive = true\n",
+        )
+        .unwrap();
+        let mut config = trovato_kernel::config::Config::from_env().expect("load the config");
+        config.database_url = db.url();
+        config.plugins_dirs = vec![plugins.path().to_path_buf()];
+        let started = Box::pin(trovato_kernel::state::AppState::new(&config)).await;
+        let message = format!("{:#}", started.err().expect("the start is refused"));
+        for part in ["seats.component.toml", "tap_component", "exports none"] {
+            assert!(message.contains(part), "{message}");
+        }
     });
 }

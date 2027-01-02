@@ -1618,6 +1618,34 @@ const FORM_PAGE: &str = "page";
 /// ([`super::live_blocks`]), in place of [`FORM_PAGE`].
 pub(super) const FORM_LIVE: &str = "live";
 
+/// The saved form state key recording the site the form was served on.
+const FORM_SITE: &str = "site";
+
+/// The saved form state key recording the browser session the form was served
+/// to, by the session's [`visitor`] value: every anonymous visitor has one user
+/// id, and the saved state holds the address and query of their page.
+const FORM_VISITOR: &str = "visitor";
+
+/// The session key of [`visitor`].
+const SESSION_VISITOR: &str = "form_visitor";
+
+/// The value the forms of `session` are saved under, made on first use.
+async fn visitor(session: &Session) -> String {
+    if let Ok(Some(known)) = session.get::<String>(SESSION_VISITOR).await {
+        return known;
+    }
+    let new = uuid::Uuid::new_v4().simple().to_string();
+    if let Err(e) = session.insert(SESSION_VISITOR, &new).await {
+        tracing::error!(error = %e, "failed to keep a session's form visitor; its forms will read as expired");
+    }
+    new
+}
+
+/// The site a request is for, as a saved form records it.
+fn form_site() -> uuid::Uuid {
+    crate::tenant_scope::site_host_tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID)
+}
+
 /// A submission that failed its checks, to show on the form again.
 #[derive(Clone, Copy)]
 struct FailedForm<'a> {
@@ -1656,8 +1684,8 @@ fn plugin_form_post(headers: &HeaderMap, body: &[u8]) -> Option<PostedForm> {
 }
 
 /// Check a submission of a plugin's form with `FormService::process`: its
-/// token, that the saved state was built for this visitor by `plugin`, its
-/// required inputs, then `tap_form_validate`.
+/// token, that the saved state was built by `plugin` on this site for this
+/// visitor's session, its required inputs, then `tap_form_validate`.
 async fn check_plugin_form(
     state: &AppState,
     session: &Session,
@@ -1666,10 +1694,16 @@ async fn check_plugin_form(
     tap_state: &RequestState,
 ) -> FormCheck {
     let build_id = posted.get("_form_build_id").unwrap_or_default();
+    let (site, visitor) = (form_site().to_string(), visitor(session).await);
     let result = state
         .forms()
         .process(build_id, posted, session, tap_state, |form_state| {
-            if form_state.extra.get(FORM_PLUGIN).and_then(|v| v.as_str()) != Some(plugin) {
+            let saved = |key: &str| form_state.extra.get(key).and_then(|v| v.as_str());
+            // A form served by a release that recorded no site or session has
+            // neither, and is gone within hours.
+            let elsewhere = saved(FORM_SITE).is_some_and(|s| s != site)
+                || saved(FORM_VISITOR).is_some_and(|v| v != visitor);
+            if saved(FORM_PLUGIN) != Some(plugin) || elsewhere {
                 return Err(vec![ValidationError::form(crate::form::FORM_EXPIRED)]);
             }
             let errors = missing_required(form_state, posted);
@@ -1900,6 +1934,13 @@ pub(super) async fn draw_plugin_form(
     form_state
         .extra
         .insert(FORM_REQUIRED.to_string(), serde_json::json!(required));
+    form_state
+        .extra
+        .insert(FORM_SITE.to_string(), serde_json::json!(form_site()));
+    form_state.extra.insert(
+        FORM_VISITOR.to_string(),
+        serde_json::json!(visitor(session).await),
+    );
     let (kind, record) = shown_on;
     form_state.extra.insert(kind.to_string(), record);
 
@@ -1912,36 +1953,68 @@ pub(super) async fn draw_plugin_form(
         .render_form_with_errors(&form, failed.map(|(_, errors)| errors).unwrap_or_default())
 }
 
-/// Whether a `POST` to `action`, an address on this site, reaches one of
-/// `plugin`'s own `route` entries here: the closest route serves it, and of the
-/// plugins sharing that route `plugin` is the one that answers
-/// ([`SharedRoute::choose`]).
-pub(super) fn posts_to_own_route(state: &AppState, plugin: &str, action: &str) -> bool {
-    let path = action.split(['?', '#']).next().unwrap_or_default();
-    // A browser drops these, or walks up at a dot segment, and posts to
-    // another address than the one read here.
-    if action.chars().any(|c| c.is_whitespace() || c.is_control())
-        || path.split('/').any(is_dot_segment)
-    {
-        return false;
+/// The plugins' `route` entries this site serves, read once for all the live
+/// blocks of a page: what the `action` of each form is checked against.
+pub(super) struct FormTargets(Vec<FormTarget>);
+
+/// One method of one served route.
+struct FormTarget {
+    method: String,
+    /// The route's shape ([`route_shape`]).
+    shape: String,
+    /// The plugins that share it, in the order [`SharedRoute::choose`] asks.
+    plugins: Vec<String>,
+}
+
+impl FormTargets {
+    /// The routes the current site serves.
+    pub(super) fn here(state: &AppState) -> Self {
+        let menus: Vec<MenuDefinition> = state.menu_registry().all().cloned().collect();
+        Self::among(&menus, &state.plugin_route_skips().on(form_site()))
     }
-    let menus: Vec<MenuDefinition> = state.menu_registry().all().cloned().collect();
-    let (served, _) = served_api_entries(&menus);
-    let site =
-        crate::tenant_scope::site_host_tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
-    let skipped = state.plugin_route_skips().on(site);
-    served
-        .iter()
-        .filter(|entry| entry.method == "POST" && !not_routed(entry, &skipped))
-        .filter_map(|entry| Some((closeness(&entry.shape, path)?, entry)))
-        .min_by(|(a, _), (b, _)| a.cmp(b))
-        .and_then(|(_, entry)| {
-            entry
-                .entries
-                .iter()
-                .find(|menu| state.is_plugin_enabled(&menu.plugin))
-        })
-        .is_some_and(|menu| menu.plugin == plugin)
+
+    fn among(menus: &[MenuDefinition], skipped: &[SkippedRoute]) -> Self {
+        let (served, _) = served_api_entries(menus);
+        Self(
+            served
+                .into_iter()
+                .filter(|entry| !not_routed(entry, skipped))
+                .map(|entry| FormTarget {
+                    plugins: entry.entries.iter().map(|m| m.plugin.clone()).collect(),
+                    method: entry.method,
+                    shape: entry.shape,
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether a `POST` to `action`, an address on this site, reaches one of
+    /// `plugin`'s own entries: the closest route, whatever its methods, takes
+    /// a `POST`, and of the plugins sharing it `plugin` is the one that
+    /// answers, the first that `runs` here.
+    pub(super) fn posts_to(&self, plugin: &str, action: &str, runs: impl Fn(&str) -> bool) -> bool {
+        let path = action.split(['?', '#']).next().unwrap_or_default();
+        // A browser drops these, or walks up at a dot segment, and posts to
+        // another address than the one read here.
+        if action.chars().any(|c| c.is_whitespace() || c.is_control())
+            || path.split('/').any(is_dot_segment)
+        {
+            return false;
+        }
+        let matching: Vec<(Vec<u8>, &FormTarget)> = self
+            .0
+            .iter()
+            .filter_map(|target| Some((closeness(&target.shape, path)?, target)))
+            .collect();
+        let Some(closest) = matching.iter().map(|(closeness, _)| closeness).min() else {
+            return false;
+        };
+        matching
+            .iter()
+            .find(|(closeness, target)| closeness == closest && target.method == "POST")
+            .and_then(|(_, target)| target.plugins.iter().find(|name| runs(name)))
+            .is_some_and(|name| name == plugin)
+    }
 }
 
 /// Whether a browser reads `segment` as `.` or `..`.
@@ -2809,6 +2882,33 @@ mod tests {
         }
         assert!(closeness("/a/b", "/a/b") < closeness("/a/{}", "/a/b"));
         assert!(closeness("/a/{}", "/a/b") < closeness("/a/{*}", "/a/b"));
+    }
+
+    /// The router picks a path before it looks at the method, so a literal
+    /// route that takes no `POST` hides a parameter route that does.
+    #[test]
+    fn a_form_posts_only_where_the_router_takes_a_post() {
+        let route = |plugin: &str, method: &str, path: &str| -> MenuDefinition {
+            serde_json::from_value(serde_json::json!({
+                "plugin": plugin, "method": method, "path": path, "title": "t",
+                "callback": "c", "handler_type": API_HANDLER_TYPE,
+            }))
+            .unwrap()
+        };
+        let menus = [
+            route("seats", "GET", "/events/new"),
+            route("seats", "POST", "/events/:id"),
+            route("other", "POST", "/events/:slug"),
+            route("other", "POST", "/events/list"),
+        ];
+        let targets = FormTargets::among(&menus, &[]);
+        let all = |_: &str| true;
+        assert!(targets.posts_to("seats", "/events/7?a=1", all));
+        assert!(!targets.posts_to("seats", "/events/new", all));
+        assert!(!targets.posts_to("seats", "/events/list", all));
+        assert!(!targets.posts_to("seats", "/events/../x", all));
+        assert!(!targets.posts_to("other", "/events/7", all));
+        assert!(targets.posts_to("other", "/events/7", |name| name == "other"));
     }
 
     #[test]

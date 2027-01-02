@@ -25,6 +25,7 @@
 //! (`middleware::edge_cache::record_live_page`).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::http::StatusCode;
@@ -35,6 +36,7 @@ use trovato_sdk::types::{LiveBlock, LiveBlockOutput, LiveBlockRequest};
 use uuid::Uuid;
 
 use super::helpers::PageReferences;
+use super::plugin_api::FormTargets;
 use crate::content::page_builder::{self, LiveBlockCall, LiveOutcome, MAX_LIVE_BLOCKS, PuckPage};
 use crate::content::page_builder_components::LIVE_TAP;
 use crate::content::submission::PostedForm;
@@ -157,11 +159,7 @@ pub async fn draw(
         for call in
             page_builder::collect_live_blocks(source.page, registry, &source.references.resolved)
         {
-            let key = match &call.id {
-                Some(id) if id.len() <= MAX_KEY && !keys.contains(id) => id.clone(),
-                _ => format!("{n}:{}", call.path),
-            };
-            keys.insert(key.clone());
+            let key = own_key(&mut keys, call.id.as_deref(), format!("{n}:{}", call.path));
             waiting.push(Waiting {
                 source: n,
                 key,
@@ -190,6 +188,20 @@ pub async fn draw(
                 .insert_live(block.call.path, outcome);
         }
     }
+}
+
+/// The key of a block: the `id` an editor gave it, or its `place` on the page
+/// when it has none, a long one or one already in `keys`. An editor may have
+/// typed any id, a place among them, so a taken place is made longer.
+fn own_key(keys: &mut HashSet<String>, id: Option<&str>, place: String) -> String {
+    let mut key = match id {
+        Some(id) if id.len() <= MAX_KEY && !keys.contains(id) => id.to_string(),
+        _ => place,
+    };
+    while !keys.insert(key.clone()) {
+        key.push('+');
+    }
+    key
 }
 
 /// What came of each of `waiting`, one call for each plugin among them.
@@ -246,6 +258,8 @@ async fn ask_plugins(
             super::helpers::read_stages(state, viewer, stage).await,
             super::gather::query_language(state, language),
         );
+    // Read when the first form is drawn, for all of them.
+    let targets = OnceLock::new();
     for (plugin, blocks) in plugins {
         let mut request = LiveBlockRequest::default();
         request.path = path.clone();
@@ -279,7 +293,11 @@ async fn ask_plugins(
                     LiveOutcome::Failed
                 }
                 Some(Some(answer)) => {
-                    match settle(state, &plugin, &tap_state, mode, n, &block.key, answer).await {
+                    match settle(
+                        state, &plugin, &tap_state, mode, &targets, n, &block.key, answer,
+                    )
+                    .await
+                    {
                         Ok(html) => LiveOutcome::Drawn(html),
                         Err(reason) => {
                             tracing::warn!(
@@ -329,12 +347,15 @@ async fn call_plugin(
 }
 
 /// The finished HTML of one block from what its plugin answered for it: `n` is
-/// its number on the page, `key` what the plugin knows it by.
+/// its number on the page, `key` what the plugin knows it by, `targets` the
+/// routes a form may post to, read on first use.
+#[allow(clippy::too_many_arguments)] // One block's place in the page's one call.
 async fn settle(
     state: &AppState,
     plugin: &str,
     tap_state: &RequestState,
     mode: LiveMode<'_>,
+    targets: &OnceLock<FormTargets>,
     n: usize,
     key: &str,
     answer: Value,
@@ -347,7 +368,8 @@ async fn settle(
     let Some(form) = output.form.filter(|f| !f.is_null()) else {
         return Ok(html);
     };
-    let form = block_form(state, plugin, form)?;
+    let targets = targets.get_or_init(|| FormTargets::here(state));
+    let form = block_form(state, targets, plugin, form)?;
     let drawn = match mode {
         LiveMode::Preview | LiveMode::Canvas => {
             switched_off(&state.theme().render_form_with_errors(&form, &[])?)?
@@ -395,7 +417,12 @@ fn clean_body(body: &str) -> anyhow::Result<String> {
 /// The form a live block answered with, as the kernel will build it: read by
 /// the rules of a `tap_page` form, cleaned, and posting to one of the plugin's
 /// own routes.
-fn block_form(state: &AppState, plugin: &str, value: Value) -> anyhow::Result<Form> {
+fn block_form(
+    state: &AppState,
+    targets: &FormTargets,
+    plugin: &str,
+    value: Value,
+) -> anyhow::Result<Form> {
     let has_action = value
         .get("action")
         .and_then(Value::as_str)
@@ -404,7 +431,7 @@ fn block_form(state: &AppState, plugin: &str, value: Value) -> anyhow::Result<Fo
     let mut form =
         super::plugin_api::plugin_form(plugin, value, "").map_err(|e| anyhow::anyhow!(e))?;
     anyhow::ensure!(
-        super::plugin_api::posts_to_own_route(state, plugin, &form.action),
+        targets.posts_to(plugin, &form.action, |name| state.is_plugin_enabled(name)),
         "its form's action {:?} is not one of the plugin's own POST routes",
         form.action
     );
@@ -603,6 +630,23 @@ pub(super) async fn show_failed(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// An editor may type any id, the place of another block among them.
+    #[test]
+    fn every_block_has_a_key_of_its_own() {
+        let mut keys = HashSet::new();
+        let place = |n: usize| format!("0:content[{n}]");
+        let long = "x".repeat(MAX_KEY + 1);
+        let given = [
+            (Some("0:content[1]"), place(0)),
+            (None, place(1)),
+            (Some("0:content[1]+"), place(2)),
+            (Some(long.as_str()), place(3)),
+        ]
+        .map(|(id, place)| own_key(&mut keys, id, place));
+        assert_eq!(given[0], "0:content[1]");
+        assert_eq!(keys.len(), 4, "{given:?}");
+    }
 
     #[test]
     fn a_body_keeps_the_page_its_one_heading() {

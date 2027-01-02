@@ -4147,9 +4147,10 @@ and of its type, a field left alone absent, and `<name>_html` beside a
 `escape_html`. The form values a visitor sends are that visitor's to change,
 hidden ones too, so check in `tap_page` whatever matters.
 
-**The body** is cleaned as `tap_item_view` output is: a script, an event
-handler, a `style` attribute or a hand written `<form>` does not reach the
-page, and there is no switch for raw HTML. An `<h1>` becomes an `<h2>`, because
+**The body** is cleaned as `tap_item_view` output is: a script that runs, an
+event handler, a `style` attribute or a hand written `<form>` does not reach the
+page, and there is no switch for raw HTML. Structured data in a valid
+`<script type="application/ld+json">` is kept, as it is there. An `<h1>` becomes an `<h2>`, because
 the page has its heading already. The kernel puts the block in an element with
 the component's classes. An `id` you write is kept, so build it from
 `block.key` when a page may hold the block twice. An empty body with no form
@@ -4164,7 +4165,8 @@ logged, and its block is hidden. And an AJAX callback, a scripted widget, an
 `on` attribute or markup the cleaner refuses does not work in one. Your route gets
 a good submission in `form_values`. One that fails comes back in its block, on
 the page it was sent from, under status 422, with the errors and what the
-visitor typed, and the rest of the page as it is now.
+visitor typed, and the rest of the page as it is now. A form works only on the site,
+and for the browser session, it was drawn for.
 
 **Never stale.** A page holding a live block is stored neither by the page
 cache nor by a CDN: it is sent as `private, no-store` to everyone. Put a live

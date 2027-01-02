@@ -6,7 +6,7 @@
 //! error with an [`AppError`](crate::error::AppError) body.
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Query, State},
     http::StatusCode,
     response::IntoResponse,
@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use super::api::{ApiRoutes, doc};
 use crate::file::service::{BrowseCursor, BrowseSort, FileStatus, MediaScope};
+use crate::middleware::language::ResolvedLanguage;
 use crate::pagination::{Page, PageParams};
 use crate::state::AppState;
 
@@ -883,6 +884,9 @@ fn parse_preview_page(
 /// at most 20 a component as on a page, and each reference (a gather with
 /// its row limit) at most once a request.
 ///
+/// A live block is drawn in the language of this request, which the editor
+/// sends to the address under its own page's language prefix.
+///
 /// Requires `use page builder`. It takes no CSRF token: it changes nothing,
 /// and CSRF tokens are single use, so checking one would spend the token the
 /// item form it sits in is about to post (the editor reads the page's token).
@@ -892,6 +896,7 @@ fn parse_preview_page(
 async fn preview_page_builder_component(
     State(state): State<AppState>,
     session: Session,
+    Extension(language): Extension<ResolvedLanguage>,
     Json(request): Json<PreviewRequest>,
 ) -> axum::response::Response {
     let viewer = crate::routes::item::get_user_context(&session, &state).await;
@@ -938,7 +943,7 @@ async fn preview_page_builder_component(
     super::live_blocks::draw(
         &state,
         &viewer,
-        &state.default_language(),
+        &language.0,
         None,
         super::live_blocks::LiveMode::Canvas,
         &mut sources,

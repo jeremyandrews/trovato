@@ -2620,7 +2620,8 @@ impl LiveBlockAnswer {
 #[non_exhaustive]
 pub struct LiveBlockOutput {
     /// The block's HTML. The kernel cleans it as it cleans what
-    /// `tap_item_view` answers: no scripts, no event handlers, no `<form>`.
+    /// `tap_item_view` answers: no script that runs, no event handler, no
+    /// `<form>`; a valid `application/ld+json` element is kept.
     /// Empty, with no form, the block takes no place on the page.
     #[serde(default)]
     pub body: String,

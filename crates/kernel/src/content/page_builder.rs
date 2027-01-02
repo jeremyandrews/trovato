@@ -483,6 +483,10 @@ pub fn collect_references(page: &PuckPage, registry: &ComponentRegistry) -> Vec<
             return;
         }
         if let Some(def) = registry.get(&component.component_type) {
+            // What is not drawn here refers to nothing.
+            if ComponentRegistry::is_absent_here(def) {
+                return;
+            }
             let lens = component_lens(&def.fields, &component.props);
             collect_in(&def.fields, &component.props, lens, out);
         }
@@ -958,7 +962,8 @@ fn render_page(
         zone_slots,
         heading_claimed: std::cell::Cell::new(false),
         drawn: std::cell::Cell::new(0),
-        live_marker: format!("pblive{}", uuid::Uuid::new_v4().simple()),
+        live_marker: (!references.live.is_empty())
+            .then(|| format!("pblive{}", uuid::Uuid::new_v4().simple())),
         live_drawn: std::cell::RefCell::new(Vec::new()),
     };
     let root = page_root_values(page.root.as_ref(), registry, references);
@@ -968,7 +973,8 @@ fn render_page(
     };
     let mut parts = Vec::with_capacity(page.content.len());
     for (n, component) in page.content.iter().enumerate() {
-        let html = renderer.render_component(component, content_path(n), 0, &mut assets)?;
+        let path = renderer.path(|| content_path(n));
+        let html = renderer.render_component(component, path, 0, &mut assets)?;
         parts.push(html);
     }
     let rendered = renderer.place_live_blocks(parts.join("\n"));
@@ -1146,13 +1152,23 @@ struct Renderer<'a> {
     /// Stands in for each live block until the page is put together, followed
     /// by its place in `live_drawn`: a block is finished HTML, the kernel's own
     /// form in it, which cleaning the component it sits in would take out.
-    /// Random, so nothing an editor or a plugin writes can name one.
-    live_marker: String,
+    /// Random, so nothing an editor or a plugin writes can name one. `None` on
+    /// a page with no live block.
+    live_marker: Option<String>,
     /// The finished HTML of the live blocks drawn.
     live_drawn: std::cell::RefCell<Vec<String>>,
 }
 
 impl Renderer<'_> {
+    /// Where a component is, which only a page with a live block asks.
+    fn path(&self, place: impl FnOnce() -> String) -> String {
+        if self.live_marker.is_some() {
+            place()
+        } else {
+            String::new()
+        }
+    }
+
     /// Render a single Puck component to HTML, recursively rendering zone children.
     fn render_component(
         &self,
@@ -1317,7 +1333,7 @@ impl Renderer<'_> {
                     .iter()
                     .enumerate()
                     .map(|(n, child)| {
-                        let path = child_path(&path, zone_key, n);
+                        let path = self.path(|| child_path(&path, zone_key, n));
                         self.render_component(child, path, depth + 1, assets)
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -1370,6 +1386,9 @@ impl Renderer<'_> {
         path: &str,
         assets: &mut Assets,
     ) -> String {
+        let Some(marker) = &self.live_marker else {
+            return self.placeholder(def);
+        };
         let html = match self.references.live.get(path) {
             Some(LiveOutcome::Drawn(html)) => html,
             Some(LiveOutcome::Absent) => return String::new(),
@@ -1403,15 +1422,29 @@ impl Renderer<'_> {
         let mut drawn = self.live_drawn.borrow_mut();
         let n = drawn.len();
         drawn.push(format!(r#"<div class="{class}">{html}</div>"#));
-        format!("<div>{}x{n}x</div>", self.live_marker)
+        format!("<div>{marker}x{n}x</div>")
     }
 
     /// `html` with each live block in the place its marker holds.
-    fn place_live_blocks(&self, mut html: String) -> String {
-        for (n, block) in self.live_drawn.borrow().iter().enumerate() {
-            html = html.replace(&format!("<div>{}x{n}x</div>", self.live_marker), block);
+    /// One pass, which never reads what a block drew.
+    fn place_live_blocks(&self, html: String) -> String {
+        let blocks = self.live_drawn.borrow();
+        let Some(marker) = self.live_marker.as_ref().filter(|_| !blocks.is_empty()) else {
+            return html;
+        };
+        let size: usize = blocks.iter().map(String::len).sum();
+        let mut out = String::with_capacity(html.len() + size);
+        let opening = format!("<div>{marker}x");
+        let mut parts = html.split(&opening);
+        out.push_str(parts.next().unwrap_or_default());
+        for part in parts {
+            let (n, rest) = part.split_once("x</div>").unwrap_or((part, ""));
+            if let Some(block) = n.parse::<usize>().ok().and_then(|n| blocks.get(n)) {
+                out.push_str(block);
+            }
+            out.push_str(rest);
         }
-        html
+        out
     }
 
     /// What a component that could not be drawn renders to: nothing for a

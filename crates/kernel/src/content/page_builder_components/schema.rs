@@ -116,7 +116,7 @@ struct RawComponent {
     #[serde(default)]
     scripts: Vec<String>,
     #[serde(default)]
-    zones: Vec<String>,
+    zones: Option<Vec<String>>,
     #[serde(default)]
     classes: Vec<String>,
     #[serde(default = "yes")]
@@ -385,7 +385,8 @@ pub fn parse_component(
     if let Some(class) = raw.classes.iter().find(|c| !is_class_name(c)) {
         bail!("component '{type_name}': '{class}' is not a CSS class name");
     }
-    for zone in &raw.zones {
+    let zones = raw.zones.as_deref().unwrap_or_default();
+    for zone in zones {
         if zone.is_empty()
             || !zone
                 .chars()
@@ -404,7 +405,7 @@ pub fn parse_component(
                  tap_component draws a live component, so remove the template"
             );
         }
-        if !raw.zones.is_empty() {
+        if raw.zones.is_some() {
             bail!(
                 "component '{type_name}' has live = true and zones: a live component holds \
                  no other components, so remove the zones"
@@ -462,8 +463,8 @@ pub fn parse_component(
         category: raw.category,
         description: raw.description,
         fields,
-        has_zones: !raw.zones.is_empty(),
-        zone_names: raw.zones,
+        has_zones: !zones.is_empty(),
+        zone_names: zones.to_vec(),
         classes: raw.classes,
         template,
         live: raw.live,
