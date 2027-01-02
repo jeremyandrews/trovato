@@ -413,7 +413,7 @@ fn a_filter_offers_the_values_of_the_comments_its_viewer_may_see() {
 }
 
 /// A copy of a feed is good no more when who is shown a field of it changes: a field of
-/// a comment or of an item is limited to roles, or a role loses it.
+/// a comment or of an item is limited to roles, a role loses it, or it is deleted.
 #[test]
 fn a_kept_feed_is_not_good_once_a_field_is_hidden() {
     use axum::http::{Request, header};
@@ -422,17 +422,19 @@ fn a_kept_feed_is_not_good_once_a_field_is_hidden() {
         let app = shared_app().await;
         let s = secret(app).await;
         let types = app.state.content_types();
-        types
-            .add_field(&s.host_name, "place", "Place", "text")
-            .await
-            .expect("a field");
-        sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
-            .bind(s.host)
-            .bind(json!({ "place": "Ameland" }))
-            .execute(&app.db)
-            .await
-            .unwrap();
-        app.state.items().invalidate(s.host);
+        for (name, id) in [(&s.host_name, s.host), (&s.comments, s.comment)] {
+            types
+                .add_field(name, "place", "Place", "text")
+                .await
+                .expect("a field");
+            sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+                .bind(id)
+                .bind(json!({ "place": "Ameland" }))
+                .execute(&app.db)
+                .await
+                .unwrap();
+            app.state.items().invalidate(id);
+        }
         let sessions = trovato_kernel::session::create_session_layer(
             &trovato_test_utils::env::redis_url(),
             tower_sessions::cookie::SameSite::Strict,
@@ -504,7 +506,15 @@ fn a_kept_feed_is_not_good_once_a_field_is_hidden() {
                     .await
                     .expect("limit the field");
             }
-            assert_eq!(ask(&tag).await.0, StatusCode::OK, "{kind}");
+            let (status, tag) = ask(&tag).await;
+            assert_eq!(status, StatusCode::OK, "{kind}");
+            if kind == "comment" {
+                types
+                    .delete_field(of, "place")
+                    .await
+                    .expect("delete the field");
+                assert_eq!(ask(&tag).await.0, StatusCode::OK, "a field deleted");
+            }
         }
     });
 }

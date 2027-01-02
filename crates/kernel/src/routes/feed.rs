@@ -112,9 +112,10 @@
 //! them.
 //!
 //! Who is shown a field is no time of an entry either: its visibility, the roles it is
-//! limited to, what those roles may do, and whether the type still has it. So the names
-//! of the fields this viewer is shown of each entry go into the `ETag`, from the rows,
-//! which hold no others. None of that has a time, so `Last-Modified` cannot tell of it.
+//! limited to and what those roles may do. So the names of the fields this viewer is
+//! shown of each entry go into the `ETag`, from the rows, which hold no others: of a
+//! profile or a comment none its type has no more either, of content also a value
+//! whose field was deleted. None of that has a time, so `Last-Modified` cannot tell of it.
 //! Where the entries are of a kind whose fields are somebody's own to close, as of
 //! profiles and comments (any but content), the answer has no `Last-Modified`, and
 //! `If-Modified-Since` alone is always answered with the document.
@@ -1282,10 +1283,7 @@ async fn serve_feed(
         &terms,
     )
     .with_lens_versions(&feed_lens_versions(item_type.as_deref(), &rows))
-    .with_shown_fields(
-        &shown_fields(&state, item_type.as_deref(), &rows),
-        of_content,
-    );
+    .with_shown_fields(&shown_fields(&rows), of_content);
     let cache_headers = validators.headers(&cache_control);
     if validators.matches(&headers) {
         return (StatusCode::NOT_MODIFIED, cache_headers).into_response();
@@ -1706,30 +1704,12 @@ fn feed_lens_versions(item_type: Option<&str>, rows: &[&serde_json::Value]) -> V
         .collect()
 }
 
-/// The fields of each entry that `rows`, read for the viewer, hold and its type has, a
-/// line each.
-fn shown_fields(
-    state: &AppState,
-    item_type: Option<&str>,
-    rows: &[&serde_json::Value],
-) -> Vec<String> {
-    let mut types = HashMap::new();
+/// The fields of each entry that `rows`, read for the viewer, hold, a line each.
+fn shown_fields(rows: &[&serde_json::Value]) -> Vec<String> {
     rows.iter()
         .map(|row| {
-            let of = row.get("type").and_then(|t| t.as_str()).or(item_type);
-            let definition = types
-                .entry(of)
-                .or_insert_with(|| of.and_then(|name| state.content_types().get(name)));
-            let mut names: Vec<&String> = row
-                .get("fields")
-                .and_then(|fields| fields.as_object())
-                .into_iter()
-                .flat_map(|fields| fields.keys())
-                .filter(|name| {
-                    (definition.as_ref())
-                        .is_none_or(|d| d.fields.iter().any(|f| f.field_name == **name))
-                })
-                .collect();
+            let fields = row.get("fields").and_then(|fields| fields.as_object());
+            let mut names: Vec<&String> = fields.into_iter().flat_map(|f| f.keys()).collect();
             names.sort();
             format!("{}={names:?}", row_id(row).unwrap_or_default())
         })
