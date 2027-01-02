@@ -860,6 +860,7 @@ fn an_owner_changes_their_own_topics_and_never_the_stages() {
         assert!(!of_main.is_empty());
         assert!(tags_on(&a, "stages").await.is_empty(), "it made none");
         let own = a.on(common::create_test_stage(app(), "s9cat")).await;
+        common::settle_cache_generations().await;
         let label: String =
             sqlx::query_scalar("SELECT label::text FROM category_tag WHERE id = $1")
                 .bind(own)
