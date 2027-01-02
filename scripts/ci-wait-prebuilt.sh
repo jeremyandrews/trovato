@@ -26,9 +26,12 @@
 #                     later, prints a line saying the gate builds them, writes
 #                     `found=0` and exits 0; found, it writes `found=1`.
 #
-# Polls the run's artifacts every 20 s and Build tests' conclusion every
-# third poll: about 30 calls for a build of eight minutes, so several runs at
-# once stay inside the token's 1,000 calls an hour. An artifact counted or
+# Polls the run's artifacts every 20 s and Build tests' conclusion every third
+# poll: about 30 calls for a build of eight minutes. A Test shard (ATTEMPT
+# given) polls every 60 s from the 61st poll, after 20 minutes: 160 calls for a
+# wait of 79, where six shards at 20 s would make 1,440 an hour and the token
+# has 1,000. The Flake gate keeps to 20 s, since the time it takes to notice the
+# artifact comes off what it may spend on tests. An artifact counted or
 # listed but not shown finished, and a call that fails (a 5xx, a rate limit),
 # are asked again on the next poll. Exits 1 when Build tests ends without
 # success, when the artifact is past its expires_at, when the step's timeout
@@ -223,7 +226,7 @@ while :; do
     fi
   fi
   # In the background, so the step's timeout signal ends the wait at once.
-  sleep 20 &
+  if [ -n "$attempt" ] && [ "$n" -gt 60 ]; then sleep 60 & else sleep 20 & fi
   wait $!
 done
 trap - INT TERM

@@ -19,8 +19,8 @@ TROVATO="${TROVATO:-target/debug/trovato}"
 
 "$TROVATO" migrate
 "$TROVATO" generate --demo themes --admin-password "$THEME_A11Y_PASSWORD"
-# Gathers are the network's; the tiles that show them are the farm stay's.
-"$TROVATO" config import assets/demo/venue/network
+# The gathers and the tiles that show them are the farm stay's own: a gather of
+# the main site is served on no other.
 "$TROVATO" config import --site venue assets/demo/venue/site
 "$TROVATO" locale import --language it assets/demo/it.po
 "$TROVATO" config import "$(dirname "$0")/../config"
