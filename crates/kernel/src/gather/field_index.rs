@@ -18,7 +18,10 @@
 //! unmarked, then its statistics while nothing reads `item` (it waits 200 ms
 //! at a time for that), and the copy keeps the field until then. Both run in the
 //! background ([`spawn_reconcile`]): at startup, after a field or a gather is
-//! saved, after a config import, and on every cron run.
+//! saved, after a config import, and on every cron run. A fill writes only
+//! the copy, which no page shows, so the static search index queue skips it.
+//! `trovato generate` runs [`prepare`] before it writes any item, so the copy
+//! trigger writes each generated item's copy and its first serve fills none.
 //!
 //! Gather reads a field from the copy only once its build is done
 //! ([`GatherService::refresh_served`]); until then, and for every field that
