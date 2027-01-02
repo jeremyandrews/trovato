@@ -949,14 +949,16 @@ fn the_indexed_lists_follow_the_same_rule() {
             "UPDATE item SET title = 'last' WHERE kind = 1 AND fields->>'color' = 'beta'",
             "CREATE POLICY slow ON item USING (CASE WHEN kind = 1 \
              AND fields->>'color' = 'beta' AND current_setting('statement_timeout') <> '0' \
-             THEN pg_sleep(1.2) IS NOT NULL ELSE TRUE END)",
+             THEN pg_sleep(3.1) IS NOT NULL ELSE TRUE END)",
             "ALTER TABLE item ENABLE ROW LEVEL SECURITY",
             "ALTER TABLE item FORCE ROW LEVEL SECURITY",
         ] {
             sqlx::query(sql).execute(&app.db).await.expect(sql);
         }
+        // The read ends after two thirds of the time, when no more is asked, and well before
+        // all of it, when the database would cancel it.
         // What was found is offered; then nothing is asked for a while.
-        let short = || access.clone().with_time_left(Duration::from_millis(1700));
+        let short = || access.clone().with_time_left(Duration::from_millis(4500));
         assert_eq!(choices(short()).await, ["alpha"]);
         assert!(choices(short()).await.is_empty());
         // The page is shown, here with all its lists to read.
