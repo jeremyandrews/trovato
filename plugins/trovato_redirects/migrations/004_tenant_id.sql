@@ -25,6 +25,17 @@ DELETE FROM redirect
     WHERE rank > 1
  );
 
-ALTER TABLE redirect
-    ADD CONSTRAINT uq_redirect_tenant_source_language
-    UNIQUE (tenant_id, source, language);
+-- Since BG15w the kernel's own migration may have made the table, with this
+-- constraint already on it; it is added only when it is not there.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'redirect'::regclass
+           AND conname = 'uq_redirect_tenant_source_language'
+    ) THEN
+        ALTER TABLE redirect
+            ADD CONSTRAINT uq_redirect_tenant_source_language
+            UNIQUE (tenant_id, source, language);
+    END IF;
+END $$;
