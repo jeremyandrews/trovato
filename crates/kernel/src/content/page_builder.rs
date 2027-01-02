@@ -34,7 +34,7 @@
 //! item's `rendered`) is its own, drawn and cleaned by the display layer, and
 //! is not cleaned again, which would strip the `data-` attributes and
 //! buttons its behaviours need. A template receives a marker in its place
-//! ([`Drawn`]): random for each render, made of a private use character
+//! (`Drawn`): random for each render, made of a private use character
 //! [`Policy::PageBuilder`](crate::content::Policy::PageBuilder) keeps only as
 //! text. Once the page is assembled, a marker standing as a text node of its
 //! own is replaced with the markup, its ids prefixed `pb-`; any other marker,
