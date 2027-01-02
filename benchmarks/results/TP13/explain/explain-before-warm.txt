@@ -1,0 +1,46 @@
+# 2027-01-02T09:14:54Z database tp13_explain
+items: 201504; indexes on item: 45
+triggers on item: comment_type_held, group_relationship_item_deleted, item_comments_deleted, item_comments_inserted, item_comments_updated, item_filter_values, item_language_is_not_a_translations, item_menu_is_there, item_menu_link_address, item_menu_link_stage, item_own_author, item_placed_keeps_its_site, item_profile_keeps_its_author, item_reference_published, item_search_index_queue_delete, item_search_index_queue_insert, item_search_index_queue_update, item_set_kind, item_tile_menu, item_translation_is_beside_insert, item_translation_is_beside_update, item_translation_of_insert, item_translation_of_update, item_type_known, item_url_alias_adopt, trg_item_search, trg_item_search_comment, vote_purge_comment_item, vote_purge_item
+queue trigger WHEN: CREATE TRIGGER item_search_index_queue_update AFTER UPDATE ON public.item FOR EACH ROW WHEN (((new.kind = 0) AND (((old.status = 1) AND (old.stage_id = '0193a5a0-0000-7000-8000-000000000001'::uuid)) OR ((new.status = 1) AND (new.stage_id = '0193a5a0-0000-7000-8000-000000000001'::uuid))) AND (old.* IS DISTINCT FROM new.*))) EXECUTE FUNCTION search_index_queue_item()
+
+## type blog (100000 items), slice 7f
+queue rows before: 100000
+wal lsn before: 1/99E1A000
+Update on public.item  (cost=0.42..8.47 rows=0 width=0) (actual time=349.932..349.934 rows=0 loops=1)
+  Buffers: shared hit=28596 read=144 dirtied=193 written=69
+  WAL: records=10581 bytes=1644814
+  ->  Index Scan using item_pkey on public.item  (cost=0.42..8.47 rows=1 width=38) (actual time=0.078..7.741 rows=424 loops=1)
+        Output: jsonb_strip_nulls(jsonb_build_object('field_tags', COALESCE(((fields -> 'field_tags'::text) -> 'value'::text), (fields -> 'field_tags'::text)))), ctid
+        Index Cond: ((item.id >= '7f000000-0000-0000-0000-000000000000'::uuid) AND (item.id < '80000000-0000-0000-0000-000000000000'::uuid))
+        Filter: (((item.type)::text = 'blog'::text) AND (item.filter_values IS DISTINCT FROM jsonb_strip_nulls(jsonb_build_object('field_tags', COALESCE(((item.fields -> 'field_tags'::text) -> 'value'::text), (item.fields -> 'field_tags'::text))))))
+        Rows Removed by Filter: 378
+        Buffers: shared hit=1235
+Planning:
+  Buffers: shared hit=1071
+Planning Time: 6.939 ms
+Trigger item_comments_updated: time=2.066 calls=1
+Trigger item_search_index_queue_update: time=185.699 calls=424
+Execution Time: 538.378 ms
+queue rows in the transaction: 100000
+wal lsn after: 1/99FD4000
+
+## type blog (100000 items), slice 80
+queue rows before: 100000
+wal lsn before: 1/99FD4000
+Update on public.item  (cost=0.42..8.47 rows=0 width=0) (actual time=267.377..267.379 rows=0 loops=1)
+  Buffers: shared hit=26524 read=55 dirtied=93 written=66
+  WAL: records=9815 fpi=673 bytes=5026526
+  ->  Index Scan using item_pkey on public.item  (cost=0.42..8.47 rows=1 width=38) (actual time=0.214..6.213 rows=390 loops=1)
+        Output: jsonb_strip_nulls(jsonb_build_object('field_tags', COALESCE(((fields -> 'field_tags'::text) -> 'value'::text), (fields -> 'field_tags'::text)))), ctid
+        Index Cond: ((item.id >= '80000000-0000-0000-0000-000000000000'::uuid) AND (item.id < '81000000-0000-0000-0000-000000000000'::uuid))
+        Filter: (((item.type)::text = 'blog'::text) AND (item.filter_values IS DISTINCT FROM jsonb_strip_nulls(jsonb_build_object('field_tags', COALESCE(((item.fields -> 'field_tags'::text) -> 'value'::text), (item.fields -> 'field_tags'::text))))))
+        Rows Removed by Filter: 399
+        Buffers: shared hit=1186
+Planning:
+  Buffers: shared hit=1071
+Planning Time: 5.186 ms
+Trigger item_comments_updated: time=62.529 calls=1
+Trigger item_search_index_queue_update: time=137.306 calls=390
+Execution Time: 467.863 ms
+queue rows in the transaction: 100000
+wal lsn after: 1/9A714000
