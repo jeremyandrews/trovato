@@ -45,33 +45,49 @@ const BASE_DOMAIN: &str = "b651-live-blocks-test.invalid";
 const CACHE_HEADER: &str = "x-trovato-page-cache";
 const ACTION: &str = "/pb-live/signup";
 
-/// Maintenance mode answers every page 503, in both processes.
-static MAINTENANCE: common::SiteLock = common::SiteLock::new("maintenance_mode");
-
 // =============================================================================
 // Apps
 // =============================================================================
 
-/// An app with the fixture loaded at startup and its tables made, whose
-/// plugin status is put back once it is built. Its content type is removed
-/// when the binary is done.
+/// The address of this process's own database, with the fixture in its
+/// catalogue for the operator to assign. Both apps use it: which site runs a
+/// plugin is one snapshot for the process. Nothing else sees it, so no other
+/// process can take the fixture or its content type away while a test uses
+/// them, and it is dropped whole when the process exits.
+async fn own_database() -> &'static str {
+    static URL: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    URL.get_or_init(|| async {
+        let db = common::migrated_db::migrated_scratch_db("b651_live").await;
+        trovato_kernel::plugin::status::install_plugin(db.pool(), PLUGIN, "1.0.0")
+            .await
+            .expect("put the fixture in the catalogue");
+        site_plugins::set_policy(db.pool(), PLUGIN, SitePolicy::OperatorAssigned)
+            .await
+            .expect("set its policy");
+        let url = db.url();
+        db.keep_until_exit().await;
+        url
+    })
+    .await
+}
+
+/// An app on [`own_database`] with the fixture loaded and its tables made.
 fn build(customize: impl FnOnce(&mut trovato_kernel::config::Config) + Send + 'static) -> TestApp {
     let handle = common::shared_runtime_handle();
     let app = std::thread::spawn(move || {
-        handle.block_on(common::plugin_turns::in_plugin_status_turns(
-            &[PLUGIN],
-            common::boot_with_plugins_enabled(&[PLUGIN], |config| {
-                if std::env::var_os("PLUGINS_DIR").is_none() {
-                    config.plugins_dirs = vec![common::project_root().join("plugins")];
-                }
+        handle.block_on(async {
+            let url = own_database().await;
+            TestApp::with_config(|config| {
+                config.database_url = url.to_string();
+                config.plugins_dirs = vec![common::project_root().join("plugins")];
                 customize(config);
-            }),
-        ))
+            })
+            .await
+        })
     })
     .join()
     .expect("live blocks app init thread panicked");
     common::ensure_plugin_tables(&app, PLUGIN);
-    app.cleanup_content_type_on_exit(TYPE);
     app
 }
 
@@ -336,7 +352,6 @@ async fn post(cookies: &str, body: String) -> Response {
 #[test]
 fn a_live_block_shows_what_the_plugin_says_now_and_no_cache_keeps_it() {
     run_test(async {
-        MAINTENANCE.hold_shared().await;
         let app = app();
         let name = seed_counter(app, 41).await;
         let live = create(vec![text("Before."), counter(&name)]).await;
@@ -379,7 +394,6 @@ fn a_live_block_shows_what_the_plugin_says_now_and_no_cache_keeps_it() {
 #[test]
 fn a_live_block_is_styled_scripted_and_told_who_looks() {
     run_test(async {
-        MAINTENANCE.hold_shared().await;
         let app = app();
         let name = seed_counter(app, 1).await;
         let id = create(vec![counter(&name), counter(&name), probe("echo", "here")]).await;
@@ -428,7 +442,6 @@ fn a_live_block_is_styled_scripted_and_told_who_looks() {
 #[test]
 fn a_live_form_stores_a_good_submission_and_shows_a_bad_one_on_its_page() {
     run_test(async {
-        MAINTENANCE.hold_shared().await;
         let app = app();
         let name = seed_counter(app, 7).await;
         let id = create(vec![text("Other block."), counter(&name), signup(&name)]).await;
@@ -506,7 +519,6 @@ fn a_live_form_stores_a_good_submission_and_shows_a_bad_one_on_its_page() {
 #[test]
 fn two_copies_of_one_form_do_not_mix() {
     run_test(async {
-        MAINTENANCE.hold_shared().await;
         let app = app();
         let (one, two) = (seed_counter(app, 0).await, seed_counter(app, 0).await);
         let id = create(vec![signup(&one), signup(&two)]).await;
@@ -559,7 +571,6 @@ fn two_copies_of_one_form_do_not_mix() {
 #[test]
 fn a_failed_submission_shows_only_what_the_page_shows_now() {
     run_test(async {
-        MAINTENANCE.hold_shared().await;
         let app = app();
         let name = seed_counter(app, 0).await;
         let id = create(vec![text("Secret plan."), signup(&name)]).await;
@@ -607,7 +618,6 @@ fn a_failed_submission_shows_only_what_the_page_shows_now() {
 #[test]
 fn markup_a_plugin_should_not_send_does_not_reach_the_page() {
     run_test(async {
-        MAINTENANCE.hold_shared().await;
         let id = create(vec![probe("markup", "one"), probe("dirty form", "two")]).await;
         let html = view(&format!("/item/{id}"), "").await;
         assert!(html.contains("probe one"), "{html}");
@@ -642,7 +652,6 @@ fn markup_a_plugin_should_not_send_does_not_reach_the_page() {
 #[test]
 fn a_block_that_fails_hides_only_itself() {
     run_test(async {
-        MAINTENANCE.hold_shared().await;
         let app = app();
         let name = seed_counter(app, 5).await;
         let (_, editor) =
@@ -694,7 +703,6 @@ fn a_block_that_fails_hides_only_itself() {
 #[test]
 fn ten_live_blocks_are_one_call() {
     run_test(async {
-        MAINTENANCE.hold_shared().await;
         let mut blocks: Vec<Value> = (0..8).map(|n| probe("echo", &format!("n{n}"))).collect();
         blocks.push(json!({
             "type": "Columns",
@@ -817,7 +825,6 @@ fn the_limit_is_for_all_the_fields_of_a_page() {
 #[test]
 fn the_canvas_shows_the_real_block_and_changes_nothing() {
     run_test(async {
-        MAINTENANCE.hold_shared().await;
         let app = app();
         let name = seed_counter(app, 12).await;
         let (editor, cookies) =
@@ -1000,31 +1007,8 @@ struct RunningSite {
     scope: Scope,
 }
 
-/// Put the fixture in the network's catalogue and run it on a new site, until
-/// the test ends. Holds the fixture's network wide rows until then.
+/// A new site that runs the fixture, until the test ends.
 async fn running_site(app: &TestApp) -> RunningSite {
-    // The rows below are the fixture's network wide ones.
-    common::plugin_turns::plugin_status_turn(PLUGIN)
-        .hold()
-        .await;
-    let db = app.db.clone();
-    defer_cleanup(move || async move {
-        for sql in [
-            "DELETE FROM plugin_tenant WHERE plugin = $1",
-            "DELETE FROM plugin_site_policy WHERE plugin = $1",
-            "DELETE FROM plugin_status WHERE name = $1",
-        ] {
-            let _ = sqlx::query(sql).bind(PLUGIN).execute(&db).await;
-        }
-        let _ = site_plugins::reload(&db).await;
-    });
-    trovato_kernel::plugin::status::install_plugin(&app.db, PLUGIN, "1.0.0")
-        .await
-        .expect("put the fixture in the catalogue");
-    site_plugins::set_policy(&app.db, PLUGIN, SitePolicy::OperatorAssigned)
-        .await
-        .expect("set its policy");
-
     let owner = common::username("b651-owner");
     app.create_test_user(&owner, "test-password-123", &format!("{owner}@example.com"))
         .await;
