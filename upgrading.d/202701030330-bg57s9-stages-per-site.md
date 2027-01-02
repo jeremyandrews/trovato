@@ -7,7 +7,10 @@ single site install has nothing to do and sees no change.
 (content, changes to content, addresses, menu links, deletions, configuration, or a publish
 that can be undone), with the stage's name, visibility and order, and moves what the site
 had there to the copy. When the network's default stage is not Live, every site gets a copy
-of it as its own default, so new content lands where it did. Nothing is published and
+of it as its own default, so new content lands where it did. Every site also gets a copy of
+each stage that a transition of the editorial workflow (`workflow.editorial`) names, also
+where it has nothing in it: the workflow applies on a site between Live and these copies, so
+its editors keep the moves they have. A stage nobody needs there can be deleted. Nothing is published and
 nothing on Live changes. The stages themselves stay the main site's, with what the main
 site has in them. A publish of several sites becomes one record for each, which each site
 undoes by itself.
@@ -19,12 +22,26 @@ possible: its owner does it on the site's own address, or an operator with
 on a site, and a grant of `use stages` or `publish stages` that a site's role held without
 effect is removed: give it again on the site if it is wanted.
 
-**The migration** moves rows 5,000 at a time, each batch committed by itself, and goes on
-where it stopped if it is interrupted. It needs no downtime. Run it while nobody publishes a
-stage: a publish of a site's content from the main site by the release before finds nothing
-of the site there any more.
+**The migration** moves content 5,000 items at a time, each with its translations, addresses,
+references and pending changes, and each batch committed by itself. Three steps are one
+statement or one transaction each, whatever their size: what items on Live still hold for a
+stage, the publish records, and the last step, which waits for the saves under way and holds
+new ones back while it looks for leftovers (0.1 seconds with 100,000 items). It goes on where
+it stopped if it is interrupted, and it took 11 seconds for 100 sites with 100,000 items in
+one stage.
+
+It needs no downtime. The release before can go on serving and saving: what it saves for a
+site into a network stage is kept in the site's copy. Until it is replaced it shows the
+content of sites under the copies' generated names (below), and a save waits while its batch
+is moved. Do not publish or undo a stage meanwhile: a publish from the main site finds nothing
+any more of the sites that have moved, and an undo that holds a site's content is refused. Once
+the migration is done, a save of the release before from a form that was opened earlier and
+names a network stage is refused.
 
 **Going back to the release before** needs no step. It lists the stages of every site
 together on the main site, a site's own under a generated name (`s_` and 32 letters and
-digits), and can publish them. New content of a site goes to that site's own default. Do not rename or
+digits), and can publish them. New content of a site goes to that site's own default. The
+editorial workflow names none of those stages there, so on a site only somebody the workflow
+does not bind can move content out of one, and a move of a site's content into a network
+stage is refused, until you go forward again. Do not rename or
 delete those stages there.

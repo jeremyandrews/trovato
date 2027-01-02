@@ -1,6 +1,6 @@
--- BG57s9: every site has its own stages, 3 of 3: the publish records.
+-- BG57s9: every site has its own stages, 3 of 4: the publish records.
 --
--- trovato:contract 0.107.0: no release reads these but the two files before it
+-- trovato:contract 0.107.0: no release reads these but the files beside it
 --
 -- A publish of a network stage carried what every site had in it, and is recorded
 -- once, with what an undo puts back. The record becomes one for each site it
@@ -193,7 +193,6 @@ WHERE c.tag_id = t.id AND c.machine_name LIKE 'undo\_%' AND NOT c.is_default
 CREATE INDEX stage_publish_site ON stage_publish (tenant_id, finished);
 
 DROP TABLE stage_undo_ready;
-DROP PROCEDURE stages_to_their_sites(INT);
 DROP FUNCTION stage_ids_of_site(TEXT, UUID);
 DROP FUNCTION stage_undo_digest(UUID);
 DROP FUNCTION stage_publish_entities(JSONB, JSONB, JSONB);

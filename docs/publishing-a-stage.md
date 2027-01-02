@@ -258,7 +258,8 @@ and nothing else: it cannot be published or discarded from on its own, and an
 undo whose stage was changed after it was prepared is refused.
 
 Publish records are kept forever; `trovato stage prune-publishes --older-than
-<days>` deletes old ones, which can then no longer be undone. A revision the
+<days>` deletes old ones, of every site or with `--site` of that one, which can
+then no longer be undone. A revision the
 retention policy removed does not come back with an undo, and erasing an
 account removes what the records kept of that account's content.
 

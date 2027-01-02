@@ -651,25 +651,41 @@ impl StageService {
     /// What every committed publish must do after its commit: drop what the
     /// caches hold of the stage and of Live.
     ///
-    /// On a site that is what is the site's, so that its publish never empties every
-    /// site's caches; the menus, which no cache holds by site, only when `steps` changed
-    /// what one may show.
+    /// On a site that is what is the site's, and what an ordinary save there tells of:
+    /// the items, and the pages that list any, which may be another site's. Its publish
+    /// never empties every site's caches; the menus, which no cache holds by site, only
+    /// when `steps` changed what one may show.
     async fn after_publish_commit(&self, source: Uuid, steps: &[plan::PublishStep]) {
         self.cache.invalidate_stage(source).await;
         if let Some(site) = crate::tenant_scope::site_host_tenant() {
             use plan::PublishStep as Step;
             crate::cache::generation::bump_tenant(crate::cache::generation::CacheKind::Items, site);
             crate::edge_cache::purge_of_site(site);
-            // A menu shows nothing of a publish that only moved items and their versions.
-            let menus = steps.iter().any(|step| {
-                !matches!(
-                    step,
-                    Step::MoveItem { .. }
-                        | Step::PublishRevision { .. }
-                        | Step::DiscardDeletion { .. }
-                )
-            });
-            if menus {
+            let mut items = Vec::new();
+            let mut menus = false;
+            for step in steps {
+                match step {
+                    Step::MoveItem { id } => items.push(*id),
+                    Step::PublishRevision { item, .. } => items.push(*item),
+                    Step::DeleteItem { id } => {
+                        items.push(*id);
+                        menus = true;
+                    }
+                    Step::DiscardDeletion { .. } => {}
+                    _ => menus = true,
+                }
+            }
+            if !items.is_empty() {
+                crate::edge_cache::purge(
+                    items
+                        .iter()
+                        .map(|id| crate::edge_cache::tags::item_tag(*id))
+                        .chain([crate::edge_cache::tags::ITEMS.to_string()]),
+                );
+            }
+            // A menu shows a link by the page it leads to: its title, and whether it is
+            // on Live.
+            if menus || self.menu_links_lead_to(site, &items).await {
                 crate::menu::invalidate_config_menus();
             }
             return;
@@ -681,6 +697,26 @@ impl StageService {
         // Items, aliases and menus all moved onto Live at once: tell the CDN
         // everything changed rather than naming each one.
         crate::edge_cache::purge_everything();
+    }
+
+    /// Whether a menu link of `site` leads to one of `items`: also when the database does
+    /// not say.
+    async fn menu_links_lead_to(&self, site: Uuid, items: &[Uuid]) -> bool {
+        if items.is_empty() {
+            return false;
+        }
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM item l WHERE l.tenant_id = $2 AND l.kind = 7 \
+             AND menu_link_page($2, l.fields) = ANY($1))",
+        )
+        .bind(items)
+        .bind(site)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "failed to read which menu links lead to the published items");
+            true
+        })
     }
 
     /// The audit row of a successful publish: what it wrote, how many

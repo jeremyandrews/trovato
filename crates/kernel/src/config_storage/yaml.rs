@@ -1666,9 +1666,13 @@ async fn stages_as_the_sites_own(
     Ok(table)
 }
 
-/// Fail each file that puts a row in a stage of another site than the one the set is
-/// imported into, or, on a site's own import, in one that is neither stored nor in the
-/// set: the database refuses the row, with part of the set written.
+/// Fail each file that puts a row in a stage of another site than the row's own, or, on a
+/// site's own import, in one that is neither stored nor in the set: the database refuses
+/// the row, with part of the set written.
+///
+/// A row is of the site the set is imported into, but one that is stored stays where it is:
+/// the main site's import may hold other sites' rows, as an export of every site's has them.
+/// Such a row in a stage of the main site's goes to the copy its site has of it.
 async fn refuse_stages_of_other_sites(
     pool: &PgPool,
     site: Option<Uuid>,
@@ -1684,19 +1688,46 @@ async fn refuse_stages_of_other_sites(
             _ => None,
         })
         .collect();
-    let mut named: Vec<(String, Uuid)> = Vec::new();
+    let mut named: Vec<(&str, Uuid, &mut Uuid)> = Vec::new();
     for pe in parsed.values_mut().flatten() {
+        let row = match &pe.entity {
+            ConfigEntity::UrlAlias(alias) => alias.id,
+            ConfigEntity::MenuLink(link) => link.id,
+            ConfigEntity::Tile(tile) => tile.id,
+            _ => continue,
+        };
         if let Some(stage) = stage_named_by(&mut pe.entity)
             && *stage != crate::models::stage::LIVE_STAGE_ID
         {
-            named.push((pe.filename.clone(), *stage));
+            named.push((&pe.filename, row, stage));
         }
     }
     if named.is_empty() {
         return Ok(());
     }
     let into = site.unwrap_or(DEFAULT_TENANT_ID);
-    let ids: Vec<Uuid> = named.iter().map(|(_, stage)| *stage).collect();
+    let rows: Vec<Uuid> = named.iter().map(|(_, row, _)| *row).collect();
+    let site_of: HashMap<Uuid, Uuid> = sqlx::query_as(
+        "SELECT id, tenant_id FROM url_alias WHERE id = ANY($1) \
+         UNION ALL SELECT id, tenant_id FROM item WHERE id = ANY($1)",
+    )
+    .bind(&rows)
+    .fetch_all(pool)
+    .await
+    .context("failed to read which sites the rows of the set are of")?
+    .into_iter()
+    .collect();
+    let ids: Vec<Uuid> = named.iter().map(|(_, _, stage)| **stage).collect();
+    let copies: HashMap<(Uuid, Uuid), Uuid> = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
+        "SELECT tenant_id, copied_from, tag_id FROM site_stage WHERE copied_from = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await
+    .context("failed to read the sites' copies of the stages the set names")?
+    .into_iter()
+    .map(|(site, from, copy)| ((site, from), copy))
+    .collect();
     let held: HashMap<Uuid, Uuid> =
         sqlx::query_as("SELECT id, tenant_id FROM category_tag_rows WHERE id = ANY($1)")
             .bind(&ids)
@@ -1705,14 +1736,24 @@ async fn refuse_stages_of_other_sites(
             .context("failed to read which sites hold the stages the set names")?
             .into_iter()
             .collect();
-    for (filename, stage) in named {
+    for (filename, row, named) in named {
+        let stage = *named;
+        let of = site_of.get(&row).copied().unwrap_or(into);
         let open = match held.get(&stage) {
-            Some(holder) => *holder == into,
+            Some(holder) if *holder == of => true,
+            _ if of != into => match copies.get(&(of, stage)) {
+                Some(copy) => {
+                    *named = *copy;
+                    true
+                }
+                None => false,
+            },
+            Some(_) => false,
             None => site.is_none() || arriving.contains(&stage),
         };
         if !open {
             failures.push(ConfigImportFailure {
-                filename,
+                filename: filename.to_string(),
                 error: format!("it is in the stage {stage}, which the site does not have"),
             });
         }

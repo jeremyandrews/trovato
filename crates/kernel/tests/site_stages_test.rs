@@ -1103,9 +1103,10 @@ async fn emptied_for_all() -> Vec<(CacheKind, Option<i64>)> {
 
 /// Which of those kinds `work` empties for every site. Other test processes count in the
 /// same Redis, so it runs again until each kind was seen untouched once: one that `work`
-/// empties itself never is.
-async fn empties_for_all(mut work: impl AsyncFnMut()) -> Vec<&'static str> {
+/// empties itself never is. What it is to empty is believed after three times more.
+async fn empties_for_all(expected: &[&str], mut work: impl AsyncFnMut()) -> Vec<&'static str> {
     let mut left = vec![CacheKind::Items, CacheKind::Categories, CacheKind::Menus];
+    let mut as_expected = 0;
     for _ in 0..20 {
         let before = emptied_for_all().await;
         work().await;
@@ -1116,7 +1117,11 @@ async fn empties_for_all(mut work: impl AsyncFnMut()) -> Vec<&'static str> {
                 .zip(&after)
                 .any(|(b, a)| b.0 == *kind && b.1 != a.1)
         });
-        if left.is_empty() {
+        let now: Vec<&str> = left.iter().map(|kind| kind.as_str()).collect();
+        if now == expected {
+            as_expected += 1;
+        }
+        if left.is_empty() || as_expected > 3 {
             break;
         }
     }
@@ -1129,7 +1134,7 @@ fn work_in_a_sites_stage_empties_no_other_sites_caches() {
         // It counts what this process empties for every site.
         let _beside = BESIDE.write().await;
         let a = Place::of(&seed_site("caches").await).await;
-        let made = empties_for_all(async || {
+        let made = empties_for_all(&[], async || {
             let stage = a.make("incoming", &[]).await;
             a.edit(
                 stage,
@@ -1166,7 +1171,7 @@ fn work_in_a_sites_stage_empties_no_other_sites_caches() {
             assert_eq!(status, StatusCode::OK, "{body}");
         };
         let live = item(&a, LIVE_STAGE_ID, "On Live", "plain").await;
-        let discarded = empties_for_all(async || {
+        let discarded = empties_for_all(&[], async || {
             let page = item(&a, stage, "Staged", "plain").await;
             let pending = version(&a, live, Some(stage), "On Live", "changed").await;
             sqlx::query(
@@ -1189,12 +1194,179 @@ fn work_in_a_sites_stage_empties_no_other_sites_caches() {
         );
 
         // What a menu may show still empties the menus, which know no site.
-        let links = empties_for_all(async || {
+        let links = empties_for_all(&["menus"], async || {
             let shown = link(&a, stage, "/somewhere", "Staged link").await;
             discard(format!("menu_link:{shown}")).await;
         })
         .await;
         assert_eq!(links, ["menus"], "a menu link discarded");
+    });
+}
+
+/// A menu shows a link by the page it leads to, so a publish that puts that page on Live, or
+/// changes it there, empties the menus. Any other publish of a site leaves them.
+#[test]
+fn publishing_the_page_of_a_menu_link_empties_the_menus() {
+    run_test(async {
+        let _beside = BESIDE.write().await;
+        let a = Place::of(&seed_site("links").await).await;
+        let stage = a.make("incoming", &[]).await;
+        let plain = empties_for_all(&[], async || {
+            item(&a, stage, "No link leads here", "plain").await;
+            a.publish(stage).await;
+        })
+        .await;
+        assert!(plain.is_empty(), "a page no link leads to: {plain:?}");
+
+        let led = empties_for_all(&["menus"], async || {
+            let page = item(&a, stage, "A link leads here", "plain").await;
+            link(&a, LIVE_STAGE_ID, &format!("/item/{page}"), "A link").await;
+            a.publish(stage).await;
+        })
+        .await;
+        assert_eq!(led, ["menus"], "a page that comes to Live");
+
+        let live = item(&a, LIVE_STAGE_ID, "On Live", "plain").await;
+        link(&a, LIVE_STAGE_ID, &format!("/item/{live}"), "On Live").await;
+        let changed = empties_for_all(&["menus"], async || {
+            let pending = version(&a, live, Some(stage), "Called otherwise", "changed").await;
+            sqlx::query(
+                "INSERT INTO stage_item_revision (stage_id, item_id, revision_id, \
+                                                  base_revision_id, staged_at) \
+                 SELECT $1, id, $3, current_revision_id, 1000 FROM item WHERE id = $2",
+            )
+            .bind(stage)
+            .bind(live)
+            .bind(pending)
+            .execute(&app().db)
+            .await
+            .unwrap();
+            a.publish(stage).await;
+        })
+        .await;
+        assert_eq!(changed, ["menus"], "a page that changes on Live");
+    });
+}
+
+/// A listing of the whole network on the main site is a page that other sites' content is
+/// on: a site's publish ends the copy that is kept of it, as a save on the site does.
+#[test]
+fn a_sites_publish_reaches_a_network_wide_listing() {
+    run_test(async {
+        let _beside = BESIDE.write().await;
+        let a = Place::of(&seed_site("wide").await).await;
+        let stage = a.make("incoming", &[]).await;
+        let (id, word) = (format!("s9_wide_{}", suffix()), format!("wide{}", suffix()));
+        let wide = serde_json::from_value(json!({
+            "query_id": id, "label": "Everybody", "description": null,
+            "definition": {
+                "base_table": "item", "item_type": "page", "network_wide": true,
+                "filters": [{ "field": "title", "operator": "contains", "value": word }],
+            },
+            "display": { "items_per_page": 50 }, "plugin": "admin",
+        }))
+        .expect("a gather");
+        tenant_scope::scope(
+            scope_of(DEFAULT_TENANT_ID),
+            app().state.gather().register_query(wide),
+        )
+        .await
+        .expect("make the listing");
+        let database: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(&app().db)
+            .await
+            .unwrap();
+        let server = common::TestApp::with_config(move |config| {
+            let (server, _) = config.database_url.rsplit_once('/').expect("a database");
+            config.database_url = format!("{server}/{database}");
+            config.database_max_connections = 4;
+            config.runtime.tenant_resolution = trovato_kernel::middleware::TenantResolution::Host;
+            config.runtime.network_host = Some(NETWORK_HOST.to_string());
+            config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+            config.runtime.page_cache.ttl_secs = 900;
+        })
+        .await;
+        let get = async || {
+            let response = server
+                .request(
+                    Request::get(format!("/it/gather/{id}"))
+                        .header(header::HOST, NETWORK_HOST)
+                        .header("accept", "text/html")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            let kept = response
+                .headers()
+                .get("x-trovato-page-cache")
+                .map(|v| v.to_str().unwrap().to_string());
+            let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+                .await
+                .unwrap();
+            (kept, String::from_utf8_lossy(&bytes).into_owned())
+        };
+        let title = format!("{word} of a site");
+        item(&a, stage, &title, "plain").await;
+        trovato_kernel::edge_cache::drain_now(&server.state).await;
+        // Another test process may purge between the two.
+        let mut shown = get().await;
+        for _ in 0..50 {
+            if shown.0.as_deref() == Some("hit") {
+                break;
+            }
+            shown = get().await;
+        }
+        assert_eq!(shown.0.as_deref(), Some("hit"), "{}", shown.1);
+        assert!(!shown.1.contains(&title), "{}", shown.1);
+
+        a.publish(stage).await;
+        trovato_kernel::edge_cache::drain_now(&server.state).await;
+        let shown = get().await;
+        assert!(shown.1.contains(&title), "{:?} {}", shown.0, shown.1);
+        server.db.close().await;
+    });
+}
+
+/// `trovato stage prune-publishes` deletes old records of every site, and with `--site`
+/// that site's alone.
+#[test]
+fn old_publish_records_go_for_every_site_or_for_the_one_named() {
+    run_test(async {
+        let _beside = BESIDE.write().await;
+        let (a, b) = (
+            Place::of(&seed_site("prune-a").await).await,
+            Place::of(&seed_site("prune-b").await).await,
+        );
+        let mut ids = Vec::new();
+        for place in [&a, &b] {
+            let stage = place.make("incoming", &[]).await;
+            for n in 0..2 {
+                item(place, stage, &format!("Old {n}"), "plain").await;
+                ids.push(place.publish(stage).await);
+            }
+        }
+        let (old_a, new_a, old_b, new_b) = (ids[0], ids[1], ids[2], ids[3]);
+        sqlx::query("UPDATE stage_publish SET started = 1, finished = 1 WHERE id = ANY($1)")
+            .bind([old_a, old_b])
+            .execute(&app().db)
+            .await
+            .unwrap();
+        let left = async || -> Vec<Uuid> {
+            let held: Vec<Uuid> =
+                sqlx::query_scalar("SELECT id FROM stage_publish WHERE id = ANY($1)")
+                    .bind(&ids)
+                    .fetch_all(&app().db)
+                    .await
+                    .unwrap();
+            ids.iter().copied().filter(|id| held.contains(id)).collect()
+        };
+        let stages = app().state.stage();
+        tenant_scope::scope(scope_of(a.tenant), stages.prune_publishes(30))
+            .await
+            .unwrap();
+        assert_eq!(left().await, [new_a, old_b, new_b], "of the site named");
+        stages.prune_publishes(30).await.unwrap();
+        assert_eq!(left().await, [new_a, new_b], "of every site");
     });
 }
 
@@ -1933,6 +2105,11 @@ fn a_new_sites_other_roles_have_none_of_them() {
 // ---------------------------------------------------------------------------
 
 async fn export(place: &Place) -> tempfile::TempDir {
+    export_of(place, "stage.").await
+}
+
+/// The files of an export whose names begin with `kind`.
+async fn export_of(place: &Place, kind: &str) -> tempfile::TempDir {
     let whole = tempfile::tempdir().unwrap();
     let storage = DirectConfigStorage::new(app().db.clone());
     tenant_scope::scope(
@@ -1945,7 +2122,7 @@ async fn export(place: &Place) -> tempfile::TempDir {
     for entry in std::fs::read_dir(whole.path()).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if name.starts_with("stage.") {
+        if name.starts_with(kind) {
             std::fs::copy(&path, stages.path().join(name)).unwrap();
         }
     }
@@ -2030,6 +2207,103 @@ fn configuration_files_carry_each_sites_own_stages() {
         .await
         .unwrap();
         assert_eq!(on_main, 0);
+    });
+}
+
+/// The main site's files may hold other sites' rows: an export of 0.108.0 has every site's
+/// menu links, in the network's stages. Such a row stays in its site's copy of the stage,
+/// and where there is none the set is refused with nothing written.
+#[test]
+fn the_main_sites_files_keep_another_sites_row_in_its_own_stage() {
+    run_test(async {
+        let _beside = BESIDE.read().await;
+        let main = Place::main().await;
+        let a = Place::of(&seed_site("old-files").await).await;
+        let (copied, other) = (
+            format!("copied_{}", suffix()),
+            format!("other_{}", suffix()),
+        );
+        let (copied, other) = (main.make(&copied, &[]).await, main.make(&other, &[]).await);
+        let own = a.make("incoming", &[]).await;
+        sqlx::query("UPDATE site_stage SET copied_from = $2 WHERE tag_id = $1")
+            .bind(own)
+            .bind(copied)
+            .execute(&app().db)
+            .await
+            .unwrap();
+        let shown = link(&a, own, "/somewhere", "Of a site").await;
+        let address = alias(
+            &main,
+            LIVE_STAGE_ID,
+            "/somewhere",
+            &format!("/to-{}", suffix()),
+        )
+        .await;
+
+        // What the export of then had of the two.
+        let set = tempfile::tempdir().unwrap();
+        let file_of = |dir: &std::path::Path, id: Uuid| {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.to_string_lossy().contains(&id.to_string()))
+                .unwrap_or_else(|| panic!("no file of {id}"))
+        };
+        for (place, id) in [(&a, shown), (&main, address)] {
+            let files = export_of(place, "").await;
+            let file = file_of(files.path(), id);
+            std::fs::copy(&file, set.path().join(file.file_name().unwrap())).unwrap();
+        }
+        let of_link = file_of(set.path(), shown);
+        let text = std::fs::read_to_string(&of_link).unwrap();
+        assert!(text.contains(&own.to_string()), "{text}");
+        let forget = async || {
+            sqlx::query("DELETE FROM url_alias WHERE id = $1")
+                .bind(address)
+                .execute(&app().db)
+                .await
+                .unwrap();
+        };
+        let written = async || -> bool {
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM url_alias WHERE id = $1)")
+                .bind(address)
+                .fetch_one(&app().db)
+                .await
+                .unwrap()
+        };
+        let import_it = async || {
+            let storage = DirectConfigStorage::new(app().db.clone());
+            tenant_scope::scope(
+                scope_of(DEFAULT_TENANT_ID),
+                config_yaml::import_config(&storage, &app().db, set.path(), false),
+            )
+            .await
+            .map(|_| ())
+        };
+
+        std::fs::write(&of_link, text.replace(&own.to_string(), &other.to_string())).unwrap();
+        forget().await;
+        assert!(
+            import_it().await.is_err(),
+            "the site has no copy of that one"
+        );
+        assert!(!written().await, "a refused set writes nothing");
+
+        std::fs::write(
+            &of_link,
+            text.replace(&own.to_string(), &copied.to_string())
+                .replace("Of a site", "From the file"),
+        )
+        .unwrap();
+        import_it().await.expect("the set imports");
+        assert!(written().await);
+        let now: (String, Uuid, Uuid) =
+            sqlx::query_as("SELECT title, stage_id, tenant_id FROM item WHERE id = $1")
+                .bind(shown)
+                .fetch_one(&app().db)
+                .await
+                .unwrap();
+        assert_eq!(now, ("From the file".to_string(), own, a.tenant));
     });
 }
 

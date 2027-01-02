@@ -858,7 +858,8 @@ undoable. Nothing in it writes Live except `plan_publish` and its executor.
   A URL alias or menu link the publish made keeps the version of its row
   (`md5` of the row less its stage and times). A later group kind adds its own pair
   of functions; the record does not change. Records are kept until an
-  operator runs `trovato stage prune-publishes --older-than <days>`.
+  operator runs `trovato stage prune-publishes --older-than <days>`, for
+  every site or with `--site` for one.
 - **The inverse is a stage.** `StageService::prepare_undo` (and
   `undo_review`, with a resolution) makes a generated stage, "Undo: <stage
   label>, <publish time>", once per publish (`stage_publish.undo_stage_id`),
