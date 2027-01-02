@@ -47,7 +47,71 @@
 [data-puck-dragging] * {
   user-select: none !important;
 }
-/* Puck's inputs set a white background and no text colour, so under a dark
-   site scheme their text inherits the page's light colour, about 1.2:1 on
-   white (WCAG 1.4.3): they take Puck's own text colour. */
-.pb-editor [class*="_Input-input_"] { color: var(--puck-color-black, #000); }
+/* The third block dnd-kit inserts, blocked the same way: the rules that place
+   what is dragged under the pointer. Without them it sits in the middle of the
+   window and is dropped nowhere (B651). Copied as they are from @dnd-kit/dom;
+   drag-styles.test.ts fails when an upgrade changes them. */
+:root [data-dnd-dragging] {
+  position: fixed !important;
+  pointer-events: none !important;
+  touch-action: none;
+  z-index: calc(infinity);
+  will-change: translate;
+  top: var(--dnd-top, 0px) !important;
+  left: var(--dnd-left, 0px) !important;
+  right: unset !important;
+  bottom: unset !important;
+  width: var(--dnd-width, auto);
+  max-width: var(--dnd-width, auto);
+  height: var(--dnd-height, auto);
+  max-height: var(--dnd-height, auto);
+  transition: var(--dnd-transition) !important;
+}
+
+:root [data-dnd-placeholder] {
+  transition: none;
+}
+
+:root [data-dnd-placeholder='hidden'] {
+  visibility: hidden;
+}
+
+[data-dnd-dragging] * {
+  pointer-events: none !important;
+}
+
+[data-dnd-dragging]:not([data-dnd-dropping]) {
+  translate: var(--dnd-translate) !important;
+}
+
+[data-dnd-dragging][style*='--dnd-scale'] {
+  scale: var(--dnd-scale) !important;
+  transform-origin: var(--dnd-transform-origin) !important;
+}
+
+@layer {
+  :where([data-dnd-dragging][popover]) {
+    overflow: visible;
+    background: unset;
+    border: unset;
+    margin: unset;
+    padding: unset;
+    color: inherit;
+
+    &:is(input, button) {
+      border: revert;
+      background: revert;
+    }
+  }
+}
+[data-dnd-dragging]::backdrop, [data-dnd-overlay]:not([data-dnd-dragging]) {
+  display: none;
+  visibility: hidden;
+}
+/* A dark site scheme gives a form's inputs its own dark background and light
+   text, and either one alone is unreadable with Puck's: in the white panel
+   they keep both of Puck's (WCAG 1.4.3). */
+.pb-editor [class*="_Input-input_"] {
+  color: var(--puck-color-black, #000);
+  background-color: var(--puck-color-white, #fff);
+}

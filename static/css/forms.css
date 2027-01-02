@@ -15,7 +15,9 @@
     border-radius: 0.375rem;
     padding: 1rem;
     margin-bottom: 1rem;
-    color: var(--danger);
+    /* Fixed like the background: a dark scheme's --danger is a light red,
+       under 4.5:1 on it (WCAG 1.4.3). */
+    color: #b91c1c;
 }
 
 .form__errors ul {

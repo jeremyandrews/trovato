@@ -1264,8 +1264,8 @@ theorem layer_hit_eq_miss (cfg : Config) (p : Pending) (resp : Response) (r : Re
     simp only [decisionInput, hitInput_prepare, hcc] at hsh ⊢
     simp only [edgeInput, hitInput] at hsh ⊢
     simp only [hct, Option.map_some, Option.getD_some, hs] at hsh ⊢
-    obtain ⟨⟨⟨h1, h2⟩, h3⟩, ⟨⟨⟨h4, h5⟩, h6⟩, h7⟩⟩ := hsh
-    simp [h1, h2, h3, h6, h7, hr.1.1, hr.1.2, hr.2]
+    obtain ⟨⟨⟨h1, h2⟩, h3⟩, ⟨⟨⟨⟨h4, h5⟩, h6⟩, h7⟩, h8⟩⟩ := hsh
+    simp [h1, h2, h3, h6, h7, h8, hr.1.1, hr.1.2, hr.2]
   unfold EdgeCache.layer
   rw [hdi, hitInput_prepare, hcc, hv]
   rfl

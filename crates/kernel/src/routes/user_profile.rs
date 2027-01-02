@@ -19,13 +19,14 @@
 use std::collections::HashSet;
 
 use crate::routes::routing::get;
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::{Extension, Router};
 use tower_sessions::Session;
 
 use crate::content::kind::PROFILE_TYPE;
 use crate::display::load::Rendered;
+use crate::middleware::RequestedPath;
 use crate::middleware::language::ResolvedLanguage;
 use crate::models::User;
 use crate::state::AppState;
@@ -39,17 +40,65 @@ use super::helpers::{
 /// The permission that lets a visitor read other users' profiles.
 pub const ACCESS_USER_PROFILES: &str = "access user profiles";
 
+/// How a visitor asked for an account page: what its live page builder blocks,
+/// if its fields hold any, are told of it ([`super::live_blocks::LivePage`]).
+struct Asked<'a> {
+    path: &'a str,
+    query: Option<&'a str>,
+    failed: Option<&'a super::live_blocks::FailedBlock<'a>>,
+}
+
+impl<'a> Asked<'a> {
+    fn of(requested: &'a Option<Extension<RequestedPath>>, query: &'a RawQuery) -> Self {
+        Self {
+            path: requested
+                .as_ref()
+                .map_or("/user", |Extension(RequestedPath(path))| path),
+            query: query.0.as_deref(),
+            failed: None,
+        }
+    }
+}
+
+/// The page of the account `id` again, for the visitor of `session`, with the
+/// live block form they sent from it that failed its checks: the page as they
+/// see it now, or the answer it gives one who may not.
+pub(super) async fn page_again(
+    state: &AppState,
+    session: &Session,
+    language: &str,
+    id: uuid::Uuid,
+    path: &str,
+    query: Option<&str>,
+    failed: &super::live_blocks::FailedBlock<'_>,
+) -> Response {
+    let viewer = get_user_context(session, state).await;
+    if let Err(refusal) = may_read_profiles(&viewer, Some(id)) {
+        return refusal;
+    }
+    let target = state.users().find_by_id(id).await.ok().flatten();
+    let asked = Asked {
+        path,
+        query,
+        failed: Some(failed),
+    };
+    show(state, session, &viewer, target, language, &asked).await
+}
+
 /// GET /user: the signed-in user's own account page; the login form for
 /// nobody, as Drupal's `/user` is.
 async fn my_account(
     State(state): State<AppState>,
     session: Session,
     Extension(language): Extension<ResolvedLanguage>,
+    requested: Option<Extension<RequestedPath>>,
+    query: RawQuery,
 ) -> Response {
     match super::helpers::session_user(&state, &session).await {
         Some(me) => {
             let viewer = get_user_context(&session, &state).await;
-            render_account(&state, &session, &viewer, &me, &language.0).await
+            let asked = Asked::of(&requested, &query);
+            render_account(&state, &session, &viewer, &me, &language.0, &asked).await
         }
         None => Redirect::to("/user/login").into_response(),
     }
@@ -60,6 +109,8 @@ async fn profile_by_id(
     State(state): State<AppState>,
     session: Session,
     Extension(language): Extension<ResolvedLanguage>,
+    requested: Option<Extension<RequestedPath>>,
+    query: RawQuery,
     Path(id): Path<String>,
 ) -> Response {
     let viewer = get_user_context(&session, &state).await;
@@ -70,7 +121,8 @@ async fn profile_by_id(
         return refusal;
     }
     let target = state.users().find_by_id(id).await.ok().flatten();
-    show(&state, &session, &viewer, target, &language.0).await
+    let asked = Asked::of(&requested, &query);
+    show(&state, &session, &viewer, target, &language.0, &asked).await
 }
 
 /// GET /users/{name}: an account by its name, Drupal's `users/[user:name]`.
@@ -78,6 +130,8 @@ async fn profile_by_name(
     State(state): State<AppState>,
     session: Session,
     Extension(language): Extension<ResolvedLanguage>,
+    requested: Option<Extension<RequestedPath>>,
+    query: RawQuery,
     Path(name): Path<String>,
 ) -> Response {
     let viewer = get_user_context(&session, &state).await;
@@ -88,7 +142,8 @@ async fn profile_by_name(
     if !own && let Err(refusal) = may_read_profiles(&viewer, None) {
         return refusal;
     }
-    show(&state, &session, &viewer, target, &language.0).await
+    let asked = Asked::of(&requested, &query);
+    show(&state, &session, &viewer, target, &language.0, &asked).await
 }
 
 /// Whether `viewer` may read profiles at all (their own always).
@@ -139,6 +194,7 @@ async fn show(
     viewer: &UserContext,
     target: Option<User>,
     language: &str,
+    asked: &Asked<'_>,
 ) -> Response {
     let Some(target) = target.filter(|t| !t.is_service()) else {
         return render_not_found();
@@ -146,7 +202,7 @@ async fn show(
     if !may_open(viewer, &target) {
         return refuse(viewer);
     }
-    render_account(state, session, viewer, &target, language).await
+    render_account(state, session, viewer, &target, language, asked).await
 }
 
 /// What `target`'s profile says to `viewer`, through the type's `full` lens; `None`
@@ -157,9 +213,11 @@ async fn show(
 /// nothing is read.
 async fn rendered_profile(
     state: &AppState,
+    session: &Session,
     viewer: &UserContext,
     target: &User,
     language: &str,
+    asked: &Asked<'_>,
 ) -> Option<(String, Rendered)> {
     let mut definitions = state.content_types().get(PROFILE_TYPE)?.fields;
     definitions.retain(|f| crate::content::profile_kind::is_told_on_a_page(&f.field_name));
@@ -215,6 +273,14 @@ async fn rendered_profile(
     {
         item.fields = settled;
     }
+    let page = super::live_blocks::LivePage {
+        session,
+        shown: super::live_blocks::Shown::Account(target.id),
+        path: asked.path,
+        query: asked.query,
+        stage: None,
+        failed: asked.failed,
+    };
     let rendered = super::item::render_item_fields(
         state,
         viewer,
@@ -229,6 +295,7 @@ async fn rendered_profile(
             stage: Some(item.stage_id),
             created: Some(item.created),
             changed: Some(item.changed),
+            live: super::live_blocks::LiveMode::Page(&page),
         },
     )
     .await;
@@ -268,6 +335,7 @@ async fn render_account(
     viewer: &UserContext,
     target: &User,
     language: &str,
+    asked: &Asked<'_>,
 ) -> Response {
     let own = viewer.is_author(target.id);
     let administers = viewer.can("administer users");
@@ -291,7 +359,10 @@ async fn render_account(
         }),
     );
     // Boxed: a large future, which most of these pages never run.
-    let profile = Box::pin(rendered_profile(state, viewer, target, language)).await;
+    let profile = Box::pin(rendered_profile(
+        state, session, viewer, target, language, asked,
+    ))
+    .await;
     if let Some((html, profile)) = profile {
         context.insert("profile", &html);
         insert_assets(state, &mut context, profile);

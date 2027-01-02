@@ -6,7 +6,7 @@
 //! error with an [`AppError`](crate::error::AppError) body.
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Query, State},
     http::StatusCode,
     response::IntoResponse,
@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use super::api::{ApiRoutes, doc};
 use crate::file::service::{BrowseCursor, BrowseSort, FileStatus, MediaScope};
+use crate::middleware::language::ResolvedLanguage;
 use crate::pagination::{Page, PageParams};
 use crate::state::AppState;
 
@@ -883,6 +884,9 @@ fn parse_preview_page(
 /// at most 20 a component as on a page, and each reference (a gather with
 /// its row limit) at most once a request.
 ///
+/// A live block is drawn in the language of this request, which the editor
+/// sends to the address under its own page's language prefix.
+///
 /// Requires `use page builder`. It takes no CSRF token: it changes nothing,
 /// and CSRF tokens are single use, so checking one would spend the token the
 /// item form it sits in is about to post (the editor reads the page's token).
@@ -892,6 +896,7 @@ fn parse_preview_page(
 async fn preview_page_builder_component(
     State(state): State<AppState>,
     session: Session,
+    Extension(language): Extension<ResolvedLanguage>,
     Json(request): Json<PreviewRequest>,
 ) -> axum::response::Response {
     let viewer = crate::routes::item::get_user_context(&session, &state).await;
@@ -912,6 +917,7 @@ async fn preview_page_builder_component(
     // for the request, so a reference several hold is resolved once.
     let mut cache = crate::routes::helpers::ReferenceCache::default();
     let mut references = Vec::with_capacity(components.len());
+    let mut pages = Vec::with_capacity(components.len());
     for component in &components {
         let mut resolved_from = component.clone();
         // In a batch the zones are the canvas's slots: their children are
@@ -919,17 +925,30 @@ async fn preview_page_builder_component(
         if batch && let Some(obj) = resolved_from.as_object_mut() {
             obj.remove("zones");
         }
-        let resolved = match parse_preview_page(resolved_from) {
-            Some(page) => {
-                crate::routes::helpers::resolve_page_references_cached(
-                    &state, &viewer, &page, &mut cache,
-                )
-                .await
-            }
-            None => crate::routes::helpers::PageReferences::default(),
-        };
-        references.push(resolved);
+        let page = parse_preview_page(resolved_from).unwrap_or_default();
+        references.push(
+            crate::routes::helpers::resolve_page_references_cached(
+                &state, &viewer, &page, &mut cache,
+            )
+            .await,
+        );
+        pages.push(page);
     }
+    // The batch's live blocks together, so it calls each plugin once.
+    let mut sources: Vec<_> = pages
+        .iter()
+        .zip(&mut references)
+        .map(|(page, references)| super::live_blocks::LiveSource { page, references })
+        .collect();
+    super::live_blocks::draw(
+        &state,
+        &viewer,
+        &language.0,
+        None,
+        super::live_blocks::LiveMode::Canvas,
+        &mut sources,
+    )
+    .await;
     // The addresses the public page links, version included, so the canvas
     // holds one link for a sheet both name.
     let addressed = |list: &[String]| -> Vec<String> {

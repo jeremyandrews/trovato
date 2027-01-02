@@ -67,7 +67,7 @@ take every release of the major at once.
 Every entry names a root cause, not a symptom. The section heading is
 `## vX.Y.Z — YYYY-MM-DD`, and the date is the day it is tagged.
 
-Entries no longer accumulate under `## Unreleased` as work merges. Each pull
+Entries do not accumulate under `## Unreleased` as work merges. Each pull
 request writes its own entry to `changelog.d/<branch-name>.md`, so two open
 branches never conflict over the same lines of this file. The release is what
 collects them:

@@ -12,7 +12,7 @@ has one home. The other documents link to it and do not repeat it.
 
 | Topic | Home | The others |
 | :- | :- | :- |
-| Running the kernel, the installer, a first content type, gather, alias and pathauto pattern | Tutorial Part 1 | `building-your-first-site.md` links to Part 1 for the install and no longer repeats it |
+| Running the kernel, the installer, a first content type, gather, alias and pathauto pattern | Tutorial Part 1 | `building-your-first-site.md` links to Part 1 for the install and does not repeat it |
 | A site with no code: pages, the bundled blog, the front page, menus | `building-your-first-site.md` | The tutorial links to it from Part 1 and Part 3 for pages and the blog |
 | Template names, suggestions and the search path | Tutorial Part 3 | `building-your-first-site.md` keeps one paragraph and links to Part 3 |
 | Writing a plugin from nothing: the SDK, taps, host calls, migrations, tests | `plugin-development.md` | The tutorial reads Ritrovo's real plugins and links here for writing your own |

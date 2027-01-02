@@ -644,10 +644,10 @@ theorem layer_cases (i : Input) :
 
 theorem decide_unset_private (d : DecisionInput) (h : d.handler_set_cache_control = false)
     (hp : d.has_session_cookie = true ∨ d.has_authorization = true ∨
-      d.method_is_get_or_head = false ∨ d.sets_cookie = true) :
+      d.method_is_get_or_head = false ∨ d.sets_cookie = true ∨ d.live = true) :
     decide d = .PrivateNoStore := by
   unfold decide DecisionInput.couldBeShared DecisionInput.requestPart DecisionInput.responsePart requestMayBeShared
-  rcases hp with hp | hp | hp | hp <;> simp [h, hp]
+  rcases hp with hp | hp | hp | hp | hp <;> simp [h, hp]
 
 theorem decide_unset (d : DecisionInput) (h : d.handler_set_cache_control = false) :
     decide d = .Public ∨ decide d = .PrivateNoStore ∨ decide d = .Nothing := by
@@ -663,10 +663,10 @@ theorem write_unset (d : Decision) (i : Input) (hd : d ≠ .LeaveAlone) :
 
 theorem privateRequired_iff (i : Input) : privateRequired i = true ↔
     (i.has_session_cookie = true ∨ i.has_authorization = true ∨
-      i.method_is_get_or_head = false ∨ i.sets_cookie = true) := by
+      i.method_is_get_or_head = false ∨ i.sets_cookie = true ∨ i.live = true) := by
   unfold privateRequired
   cases i.has_session_cookie <;> cases i.has_authorization <;> cases i.method_is_get_or_head <;>
-    cases i.sets_cookie <;> simp
+    cases i.sets_cookie <;> cases i.live <;> simp
 
 theorem handlerLines_of_no_cookie {i : Input} (h : i.sets_cookie = false) :
     handlerLines i = i.cache_control := by
@@ -959,13 +959,14 @@ def rank (ds : List Directive) : Nat :=
 def AllParse (lines : List (List Char)) : Prop := ∀ m ∈ ccMembers lines, parseDirective m ≠ none
 
 /-- Theorem 1, privacy: when the request carries a session cookie or
-`Authorization`, its method is not GET or HEAD, or the response sets a cookie,
+`Authorization`, its method is not GET or HEAD, or the response sets a cookie
+or holds a live block,
 the response carries exactly `private, no-store` (so `private` and `no-store`,
 and no `public`, `s-maxage`, `stale-while-revalidate` or `stale-if-error`),
 whatever the plugin sent; a kernel handler's own header is theorem 6's. -/
 theorem privacy (i : Input) (h : fromKernelHandler i = false)
     (hp : i.has_session_cookie = true ∨ i.has_authorization = true ∨
-      i.method_is_get_or_head = false ∨ i.sets_cookie = true) :
+      i.method_is_get_or_head = false ∨ i.sets_cookie = true ∨ i.live = true) :
     (layer i).cache_control = [render privateNoStore] ∧
     .Private ∈ parseDirectives (layer i).cache_control ∧
     .NoStore ∈ parseDirectives (layer i).cache_control ∧
@@ -1001,7 +1002,7 @@ theorem only_tightens (i : Input) (hp : i.plugin_body = true) (hl : i.cache_cont
     have hsc : i.sets_cookie = false := by
       cases hs : i.sets_cookie
       · rfl
-      · have := (privateRequired_iff i).mpr (.inr (.inr (.inr hs))); rw [hr] at this; cases this
+      · have := (privateRequired_iff i).mpr (.inr (.inr (.inr (.inl hs)))); rw [hr] at this; cases this
     have hH := handlerLines_of_no_cookie hsc
     generalize hds : parseDirectives i.cache_control = ds
     have hm : mergePlugin (handlerLines i) = (collect ds).tightened := by
@@ -1073,20 +1074,21 @@ theorem coherence (i : Input) (h : fromKernelHandler i = false)
     have := parseDirectives_render c (toDirectives_bounded hcb)
     exact ⟨c, rfl, this, this ▸ hcoh⟩
 
-/-- Theorem 4, preservation: an anonymous, cookie free GET or HEAD whose
+/-- Theorem 4, preservation: an anonymous, cookie free GET or HEAD of a page
+with no live block whose
 plugin header parses, is on the allowlist and is already coherent (no
 contradicting pair, no duration given two values) keeps exactly the
 plugin's directives. -/
 theorem preservation (i : Input) (hp : i.plugin_body = true)
     (hanon : i.has_session_cookie = false ∧ i.has_authorization = false ∧
-      i.method_is_get_or_head = true ∧ i.sets_cookie = false)
+      i.method_is_get_or_head = true ∧ i.sets_cookie = false ∧ i.live = false)
     (_hparse : AllParse i.cache_control) (hne : parseDirectives i.cache_control ≠ [])
     (hcoh : Coherent (parseDirectives i.cache_control))
     (huniq : Unique (parseDirectives i.cache_control)) :
     ∃ c : CacheControl, (layer i).cache_control = [render c] ∧
       ∀ d, d ∈ parseDirectives (layer i).cache_control ↔ d ∈ parseDirectives i.cache_control := by
-  obtain ⟨h1, h2, h3, h4⟩ := hanon
-  have hr : privateRequired i = false := by simp [privateRequired, h1, h2, h3, h4]
+  obtain ⟨h1, h2, h3, h4, h5⟩ := hanon
+  have hr : privateRequired i = false := by simp [privateRequired, h1, h2, h3, h4, h5]
   have hH := handlerLines_of_no_cookie h4
   generalize hds : parseDirectives i.cache_control = ds at hne hcoh huniq ⊢
   have hm : mergePlugin (handlerLines i) = collect ds := by

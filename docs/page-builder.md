@@ -61,6 +61,23 @@ logs the failure once per render with the component type, and the item id
 when the item page renders it. In the canvas, the note sits beside the
 component's validation errors, which say what to fix.
 
+## Live blocks
+
+Some components a plugin adds are live: a number of seats left, today's price,
+a signup form. Add one, move it and fill in its settings like any other
+component. What it shows comes from the plugin each time somebody opens the
+page, so it is up to date without editing the page again. The canvas shows what
+it says now, and a form in it is drawn switched off there: it works on the
+published page. A visitor who sends such a form with a mistake in it gets the
+same page back, with the mistake named and what they typed still there.
+
+A live block that has nothing to show leaves no gap on the page; the canvas
+says "This block shows nothing right now." One that fails hides only itself, as
+described above. A page may hold up to 20. A page with a live block is not kept
+by the page cache or a CDN, so it costs the site a little more on every visit
+than an ordinary page: put one where it earns its place. See
+[plugin-development.md](plugin-development.md#live-blocks) to write one.
+
 ## The page heading, anchors and alt text
 
 A page's title is its one `<h1>`. When the **Hero** is the real heading, set

@@ -15,7 +15,9 @@
  * normalization and sanitizer, and in place of a component that cannot be
  * drawn, the placeholder the page shows an editor. There is no React copy of
  * any template. A component's drop zones are Puck's, mounted in the empty
- * slots the kernel draws where the zone's children go.
+ * slots the kernel draws where the zone's children go. A live component
+ * (`live` in its entry) is drawn by its plugin's code, which the preview calls
+ * as the page does, with the controls of its form switched off.
  *
  * Convention: component type names use PascalCase ("CardGrid", "Cta").
  * All-caps acronyms like "CTA" become "Cta" for clean kebab-case conversion.
@@ -152,12 +154,16 @@ export function ServerPreview(props: {
   // A component the kernel could not draw is its placeholder alone, as on
   // the page, which draws none of its zones' children either.
   const isPlaceholder = /^\s*<div class="pb-render-error"/.test(html);
+  // A live component may draw nothing for now (no upcoming event, say), and
+  // what cannot be seen cannot be selected.
+  const isQuiet = def.live === true && preview !== undefined && html.trim() === "";
   const sheets = useMemo(() => JSON.stringify(preview?.stylesheets ?? []), [preview]);
 
   return (
     // The frame links the sheets each preview carries (canvas.ts).
     <div className="pb-server-preview" data-component={def.type_name} {...{ [SHEETS_ATTR]: sheets }}>
       {failed ? <p className="pb-server-preview__note">{tr("Preview unavailable.")}</p> : null}
+      {isQuiet ? <p className="pb-server-preview__note">{tr("This block shows nothing right now.")}</p> : null}
       {preview && preview.errors.length > 0 ? (
         <ul className="pb-server-preview__errors" role="alert">
           {preview.errors.map((e, i) => (

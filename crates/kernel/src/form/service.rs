@@ -103,7 +103,9 @@ pub struct FormService {
 
 /// Take every human check element out of `elements`: only the kernel adds
 /// one, after the plugins have had the form.
-fn strip_human_checks(elements: &mut std::collections::BTreeMap<String, super::FormElement>) {
+pub(super) fn strip_human_checks(
+    elements: &mut std::collections::BTreeMap<String, super::FormElement>,
+) {
     elements.retain(|_, e| !matches!(e.element_type, super::ElementType::HumanCheck { .. }));
     for element in elements.values_mut() {
         strip_human_checks(&mut element.children);

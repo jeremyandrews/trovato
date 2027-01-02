@@ -52,6 +52,10 @@ export type ComponentDefinition = {
   classes: string[];
   template: string;
   stylesheets: string[];
+  /** ES modules the page links where the component is used. */
+  scripts?: string[];
+  /** Drawn by its plugin's code on every view, so it has no template. */
+  live?: boolean;
   in_editor: boolean;
   source: ComponentSource;
 };
