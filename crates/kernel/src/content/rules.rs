@@ -251,6 +251,9 @@ pub struct TypeRules {
     /// The links the form of the write showed, by field: one to the same item is not
     /// looked up again, so the answer does not tell a hidden item from one that is gone.
     pub shown: Map<String, Value>,
+    /// Whether each value a write changes must be of its field's kind
+    /// ([`crate::content::field_value::check_kinds`]): of a comment type.
+    pub kinds_kept: bool,
 }
 
 impl TypeRules {
@@ -293,6 +296,7 @@ impl TypeRules {
             unseen: Vec::new(),
             kept: Vec::new(),
             shown: Map::new(),
+            kinds_kept: false,
         }
     }
 

@@ -550,7 +550,7 @@ open these screens.
 | `/admin/structure/stages` and all its routes | GET, POST | `administer site` |
 | `/admin/structure/tiles` and all its routes | GET, POST | `administer site`; on a site's own host `administer site tiles`, over that site's own tiles only |
 | `/admin/structure/aliases` and all its routes | GET, POST | `administer site` |
-| `/admin/gather` and all its routes | GET, POST | `administer site` |
+| `/admin/gather` and all its routes, `/admin/gather/{id}/restore`, which puts a gather the site changed back as shipped, among them | GET, POST | `administer site`; on a site's own host `administer site gathers`, over the gathers that site has |
 | `POST /api/v1/gather/query`, the ad hoc gather the builder preview calls | POST | `administer site` |
 | `/admin/config/site` | GET, POST | `administer site`; on a site's own host `administer site settings`, over that site's own name, slogan, email address for replies, front page and `llms.txt` text only |
 | `/admin/config/site/test-email` | POST | `administer site`; not found on a site's own host |

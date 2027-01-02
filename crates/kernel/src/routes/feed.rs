@@ -85,7 +85,7 @@
 //!
 //! # Polling
 //!
-//! Every response carries an `ETag` and a `Last-Modified`. The `ETag` hashes
+//! Every response carries an `ETag`, and one of content a `Last-Modified`. The `ETag` hashes
 //! the entries' ids, their `changed` timestamps, links and author names, a
 //! stamp for the taxonomy terms the entries carry (B172), the resolved
 //! channel link, and the feed's config. `Last-Modified` is the latest of the
@@ -110,6 +110,15 @@
 //! install, so no feed would ever see two polls with the same `ETag` while
 //! anyone edits tags; the labels themselves move only the feeds that print
 //! them.
+//!
+//! Who is shown a field is no time of an entry either: its visibility, the roles it is
+//! limited to and what those roles may do. So the names of the fields this viewer is
+//! shown of each entry go into the `ETag`, from the rows, which hold no others: of a
+//! profile or a comment none its type has no more either, of content also a value
+//! whose field was deleted. None of that has a time, so `Last-Modified` cannot tell of it.
+//! Where the entries are of a kind whose fields are somebody's own to close, as of
+//! profiles and comments (any but content), the answer has no `Last-Modified`, and
+//! `If-Modified-Since` alone is always answered with the document.
 //!
 //! A change to what a feed carries that no stored row records, as when the
 //! full text became the default (B664), moves every feed by its gather's
@@ -497,7 +506,7 @@ pub fn feed_path_conflicts(
 ) -> Vec<String> {
     feed_path_collisions(query_id, display, others)
         .iter()
-        .map(|collision| collision.message(""))
+        .map(FeedPathCollision::message)
         .collect()
 }
 
@@ -535,35 +544,28 @@ pub struct FeedPathCollision<'a> {
 }
 
 impl FeedPathCollision<'_> {
-    /// The refusal, with `place` written after the other gather's name
-    /// (`" on this site"`, `" on site 'x'"`, or empty for a shared gather,
-    /// whose message reads as it always has).
-    pub fn message(&self, place: &str) -> String {
+    /// The refusal, as the form and an import show it.
+    pub fn message(&self) -> String {
         let (path, other) = (&self.path, &self.other.query_id);
         match &self.clash {
             FeedPathClash::SamePath => format!(
-                "Feed path {path} is already the feed path of gather '{other}'{place}. Rename \
+                "Feed path {path} is already the feed path of gather '{other}'. Rename \
                  one of the two."
             ),
             FeedPathClash::SameAtom { atom, theirs } => format!(
-                "Feed path {path} gives the Atom path {atom}, which gather '{other}'{place} \
+                "Feed path {path} gives the Atom path {atom}, which gather '{other}' \
                  already gives from its feed path {theirs}. Rename one of the two paths."
             ),
-            FeedPathClash::Crossed { theirs } if place.is_empty() => format!(
+            FeedPathClash::Crossed { theirs } => format!(
                 "Feed path {path} collides with gather '{other}''s feed path {theirs}. Rename \
                  one of the two."
-            ),
-            FeedPathClash::Crossed { theirs } => format!(
-                "Feed path {path} collides with the feed path {theirs} of gather \
-                 '{other}'{place}. Rename one of the two."
             ),
         }
     }
 }
 
 /// The collisions behind [`feed_path_conflicts`], each once, in the other
-/// gathers' query id order: what a caller that says where each other gather
-/// lives formats itself.
+/// gathers' query id order.
 pub fn feed_path_collisions<'a>(
     query_id: &str,
     display: &QueryDisplay,
@@ -626,6 +628,15 @@ pub fn feed_path_collisions<'a>(
         }
     }
     collisions
+}
+
+/// The paths `query`'s feeds are served at, each with its Atom path: those a
+/// router can serve ([`usable_paths`]).
+pub(crate) fn served_paths(query: &GatherQuery) -> Vec<String> {
+    usable_paths(query, false)
+        .into_iter()
+        .flat_map(|feed| [feed.path.clone(), feed.atom])
+        .collect()
 }
 
 /// Whether two route keys can answer one URL: the same number of segments,
@@ -1183,6 +1194,8 @@ async fn serve_feed(
     // The gather's own item type, for rows that do not carry theirs: what
     // the `feed` lens is resolved for, and what its version is read for.
     let item_type = stored.definition.item_type.clone();
+    let of_content =
+        (stored.definition.kinds.iter()).all(|k| k == crate::content::kind::CONTENT_KIND);
     let params = ExecuteParams::new(1, LIVE_STAGE_ID.to_string(), url_args);
     let mut result = match crate::routes::gather::execute_gather_only(
         &state,
@@ -1271,7 +1284,8 @@ async fn serve_feed(
         &meta,
         &terms,
     )
-    .with_lens_versions(&feed_lens_versions(item_type.as_deref(), &rows));
+    .with_lens_versions(&feed_lens_versions(item_type.as_deref(), &rows))
+    .with_shown_fields(&shown_fields(&rows), of_content);
     let cache_headers = validators.headers(&cache_control);
     if validators.matches(&headers) {
         return (StatusCode::NOT_MODIFIED, cache_headers).into_response();
@@ -1692,6 +1706,18 @@ fn feed_lens_versions(item_type: Option<&str>, rows: &[&serde_json::Value]) -> V
         .collect()
 }
 
+/// The fields of each entry that `rows`, read for the viewer, hold, a line each.
+fn shown_fields(rows: &[&serde_json::Value]) -> Vec<String> {
+    rows.iter()
+        .map(|row| {
+            let fields = row.get("fields").and_then(|fields| fields.as_object());
+            let mut names: Vec<&String> = fields.into_iter().flat_map(|f| f.keys()).collect();
+            names.sort();
+            format!("{}={names:?}", row_id(row).unwrap_or_default())
+        })
+        .collect()
+}
+
 /// The validators for one feed response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Validators {
@@ -1704,6 +1730,9 @@ struct Validators {
     /// `config.query_changed` is always a real timestamp, so a feed with no
     /// entries still has a `Last-Modified`.
     last_modified: Option<i64>,
+    /// Whether `last_modified` tells of every change of the document, so that it is sent
+    /// and asked by; see "Polling" above.
+    dated: bool,
 }
 
 impl Validators {
@@ -1792,6 +1821,7 @@ impl Validators {
         Validators {
             etag: format!("\"{hex}\""),
             last_modified: Some(newest),
+            dated: true,
         }
     }
 
@@ -1813,6 +1843,24 @@ impl Validators {
         Validators {
             etag: format!("\"{hex}\""),
             last_modified: newest,
+            dated: self.dated,
+        }
+    }
+
+    /// These validators moved by the fields the viewer is shown of each entry, and with
+    /// a time only when `dated`.
+    fn with_shown_fields(self, shown: &[String], dated: bool) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(self.etag.as_bytes());
+        for entry in shown {
+            hasher.update(format!("\nshown:{entry}").as_bytes());
+        }
+        let digest = hasher.finalize();
+        let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+        Validators {
+            etag: format!("\"{hex}\""),
+            last_modified: self.last_modified,
+            dated,
         }
     }
 
@@ -1825,6 +1873,7 @@ impl Validators {
         }
         if let Some(v) = self
             .last_modified
+            .filter(|_| self.dated)
             .and_then(http_date)
             .and_then(|d| HeaderValue::from_str(&d).ok())
         {
@@ -1849,6 +1898,9 @@ impl Validators {
         else {
             return false;
         };
+        if !self.dated {
+            return false;
+        }
         ims.to_str()
             .ok()
             .and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
@@ -2332,10 +2384,8 @@ mod tests {
         );
     }
 
-    /// BG55: a message says where the other gather lives, when it is a
-    /// site's own; a shared one reads as before.
     #[test]
-    fn a_collision_message_says_where_the_other_gather_lives() {
+    fn a_collision_message_names_the_other_gather_and_the_paths() {
         let own = query("own", "Own", Some(feed("/own/feed")));
         let display = |f: GatherFeed| QueryDisplay {
             feed: Some(f),
@@ -2344,20 +2394,13 @@ mod tests {
         let same = feed_path_collisions("mine", &display(feed("/own/feed")), [&own]);
         assert_eq!(same.len(), 1, "{same:?}");
         assert_eq!(
-            same[0].message(""),
+            same[0].message(),
             "Feed path /own/feed is already the feed path of gather 'own'. Rename one of the two."
-        );
-        assert_eq!(
-            same[0].message(" on this site"),
-            "Feed path /own/feed is already the feed path of gather 'own' on this site. Rename \
-             one of the two."
         );
         let atom = feed_path_collisions("mine", &display(feed("/own/feed.xml")), [&own]);
         assert_eq!(atom.len(), 1, "{atom:?}");
         assert!(
-            atom[0]
-                .message(" on site 'one'")
-                .contains("gather 'own' on site 'one' already gives"),
+            atom[0].message().contains("gather 'own' already gives"),
             "{atom:?}"
         );
         let crossed = FeedPathCollision {
@@ -2368,13 +2411,8 @@ mod tests {
             },
         };
         assert_eq!(
-            crossed.message(""),
+            crossed.message(),
             "Feed path /x collides with gather 'own''s feed path /own/feed. Rename one of the two."
-        );
-        assert_eq!(
-            crossed.message(" on site 'one'"),
-            "Feed path /x collides with the feed path /own/feed of gather 'own' on site 'one'. \
-             Rename one of the two."
         );
         let feedless = QueryDisplay::default();
         assert!(feed_path_collisions("mine", &feedless, [&own]).is_empty());
@@ -2950,6 +2988,7 @@ mod tests {
         let v = Validators {
             etag: "\"abc\"".to_string(),
             last_modified: Some(1_700_000_000),
+            dated: true,
         };
         let with = |name: header::HeaderName, value: &str| {
             let mut h = HeaderMap::new();

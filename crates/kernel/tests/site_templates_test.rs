@@ -988,7 +988,13 @@ fn adopt_template_refuses_what_it_cannot_copy() {
                 "no such site",
             ),
             (
-                &["site", "adopt-template", &site.machine, "gather", &name],
+                &[
+                    "site",
+                    "adopt-template",
+                    &site.machine,
+                    "text_format",
+                    &name,
+                ],
                 "the kinds are: role",
             ),
             (
@@ -1209,9 +1215,13 @@ fn the_catalogue_reports_an_edited_gather_and_keeps_the_edit() {
         }
 
         sqlx::query(
-            "UPDATE gather_query SET label = 'Everything we have' \
-             WHERE query_id = 'core.all_items' AND tenant_id IS NULL",
+            "INSERT INTO site_gather_query (tenant_id, query_id, label, definition, display, \
+                                            plugin, created, changed) \
+             SELECT $1, query_id, 'Everything we have', definition, display, plugin, created, \
+                    changed \
+               FROM gather_query WHERE query_id = 'core.all_items'",
         )
+        .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
         .execute(&first.db)
         .await
         .unwrap();
@@ -1236,11 +1246,12 @@ fn the_catalogue_reports_an_edited_gather_and_keeps_the_edit() {
         }
         drop(first);
         let second = start_on(&db, plugins.path()).await;
-        let label: String =
-            sqlx::query_scalar("SELECT label FROM gather_query WHERE query_id = 'core.all_items'")
-                .fetch_one(&second.db)
-                .await
-                .unwrap();
+        let label: String = sqlx::query_scalar(
+            "SELECT label FROM site_gather_query WHERE query_id = 'core.all_items'",
+        )
+        .fetch_one(&second.db)
+        .await
+        .unwrap();
         assert_eq!(
             label, "Everything we have",
             "a start keeps the operator's edit"

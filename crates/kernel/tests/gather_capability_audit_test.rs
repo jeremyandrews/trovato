@@ -351,7 +351,7 @@ fn author_route_param_resolves_an_account_name_to_their_posts() {
             "a post by a different author is not: {html}"
         );
 
-        sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+        sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
             .bind(&query.query_id)
             .execute(&app.db)
             .await

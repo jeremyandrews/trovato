@@ -124,11 +124,15 @@ CDN itself is not modeled.
 
 ## The tag vocabulary
 
-Five kinds of tag, carried in the configured tag header:
+Six kinds of tag, carried in the configured tag header:
 
 - `site`: every response this layer marks public carries it. Menus, tiles,
   aliases, site settings, the theme and the language all render on every
   page, so a write to any of them purges every cached page at once.
+- `site:<uuid>`: beside `site`, which of the sites of a hosted network the
+  response is of (`TENANT_RESOLUTION=host` only). A change that concerns one
+  site's pages alone, a gather of its own, purges this tag and leaves every
+  other site's pages cached.
 - `items`: carried by a response that ran a listing query (a Gather
   listing, the default front page when it is one, or the search page, even
   when it reports no results).
@@ -170,7 +174,8 @@ reason: a page large enough to hit this cap may have already lost its own
 | Tile create, update, delete | `site` |
 | Menu link write, URL alias write, config import of either | `site` |
 | Site setting write (`site_config`), except a runtime-state key (`installed`, the update check's own state) or a plugin variable (`plugin.<name>.<key>`) | `site` |
-| Theme choice, language write, redirect write, Gather query definition write, category/term write, text format write, content type write | `site` |
+| Theme choice, language write, redirect write, category/term write, text format write, content type write | `site` |
+| Gather query definition write | `site`; on a hosted network `site:<uuid>` of the site it is of |
 | A role's permissions changed | `site` |
 | Stage publish | everything (items, aliases and menus all moved onto Live at once) |
 | Manual purge from the admin | whatever the operator named, or everything |

@@ -40,6 +40,9 @@ TROVATO="$TROVATO" "$(dirname "$0")/admin-without-second-factor.sh"
 # which it sets.
 "$TROVATO" config import tests/admin-a11y/fixtures/bg57s5/config
 
+# The same of a shipped gather, core.all_items.
+"$TROVATO" config import tests/admin-a11y/fixtures/bg57s7/config
+
 # Room for form posts at the pace of the checks.
 "$TROVATO" config import tests/admin-a11y/fixtures/limits/config
 

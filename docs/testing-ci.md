@@ -830,7 +830,7 @@ runner taken from a context value alone, such as `${{ inputs.runner }}`.
 `/cache`, checks the commit out in it, installs the toolchain
 `rust-toolchain.toml` pins (with `wasm32-wasip1`) and keeps `target/` warm
 between jobs; the step prints `/cache`'s owner and mode and `nproc` before
-it. The test binaries carry their build's paths (`CARGO_MANIFEST_DIR` and
+it, and how long the claim took after it, with a warning over 5 minutes. The test binaries carry their build's paths (`CARGO_MANIFEST_DIR` and
 `CARGO_BIN_EXE_<name>` are compiled in) and the shards run them at
 `/home/runner/work/trovato/trovato`, so the next step copies the slot's
 sources to that path with their times, links `target/` there to the slot's
@@ -885,7 +885,7 @@ their slot. The incremental data also added 13 GiB to `target/`, which the
 slot script deletes whole over 40 GiB. It would be worth another look if a
 slot were ever tied to a branch.
 
-**A cold slot does not reliably fit the job's 21 minutes.** Measured on
+**A cold slot takes the job up to about 24 minutes.** Measured on
 2027-01-01 from empty target directories, the same sources one build after the
 other on a runner that shared its machine, in both orders (B686):
 
@@ -897,12 +897,13 @@ other on a runner that shared its machine, in both orders (B686):
 | 53086527769, second | Before B686 | 58 s | 1001 s | 5371 s |
 
 The claim, the pack and the upload are about 170 s more, so a cold job took 18.5
-to 20.5 minutes before B686 and 20 to 23.5 with it: some do not fit. Two pairs
+to 20.5 minutes before B686 and 20 to 23.5 with it. Some did not fit the job's
+limit of then, 21 minutes; it is 60 since B691 ("The budgets", below). Two pairs
 cannot say how much of the difference is B686's. On a machine with 32 cores the
 integration build took 1331 and 1418 s of CPU time with the profile before, and
 1350, 1353 and 1455 s with this one: 1% more on average, where the same sources
 differ by 7% from one build to the next. Optimizing the two `sqlx` crates at level
-1 instead of 3 saved nothing (1373 and 1402 s). What would end it is a slot that
+1 instead of 3 saved nothing (1373 and 1402 s). What would end cold builds is a slot that
 never starts empty, such as one seeded from another slot's `target/`, and that is
 the runner image's `claim-slot.sh`, not this repository's.
 
@@ -1708,12 +1709,26 @@ What a job may take:
 
 | Job | Budget | Where |
 | --- | --- | --- |
-| A Test shard | 70 minutes: 40 to wait for Build tests (its own step cancel: Build tests' 21 and 19 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
+| A Test shard | 109 minutes: 79 to wait for Build tests (its own step cancel: Build tests' 60 and 19 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
-| Build tests | 21 minutes: expected 8, 14 with a cold cache, 11 to 14 on the self hosted runner when it shares its machine, plus half | `timeout-minutes` on the Build tests job |
-| The integration build | 12 minutes, expected 9 to 11 on a shared machine: over it a warning, never a failure | `WARN_OVER_SECONDS` in Build tests, `scripts/ci-slow-build.sh` |
+| Build tests | 60 minutes, to catch a hang only: the slowest slot claim seen (14) and the slowest cold job seen (24) fit with room to spare. Expected 8, 14 with a cold cache, 11 to 14 on the self hosted runner when it shares its machine | `timeout-minutes` on the Build tests job |
+| The claim of a build slot | 5 minutes, expected under half a minute: over it a warning, never a failure | `WARN_OVER_SECONDS` in Build tests' *Claim a cache slot* step |
+| The integration build | 12 minutes, expected 9 to 11 on a shared machine: over it a warning, never a failure | `WARN_OVER_SECONDS` in Build tests' *Build the integration tests* step, `scripts/ci-slow-build.sh` |
+| The Flake gate's wait for Build tests | 89 minutes: a Test shard's 79, and 10 for the CI run to appear | `timeout-minutes` on its *Wait for Build tests of the CI run* step in `flake-gate.yml` |
 | Cluster image | 40 minutes: expected up to 30 (a change to a dependency; under 20 when none changed) | `timeout-minutes` on the Cluster image job |
 | Cluster | 40 minutes: expected under 10 | `timeout-minutes` on the Cluster job |
+
+A job that waits for Build tests must not give up before Build tests is
+cancelled, or a slow build fails every shard. So the waits are derived from the
+Build tests limit, and move with it: `scripts/ci-scripts-test.sh` fails when a
+step that runs `scripts/ci-wait-prebuilt.sh` has less than that limit and 19
+minutes of queueing (and 10 more where it first looks for the CI run), or its
+job less than 30 minutes after the wait. The 19 minutes cover the longest queue
+seen (18.5), not any queue: when Build tests starts later than that after a
+shard, and then takes close to its whole limit, the shard gives up first. Until B691 the limit was 21 minutes,
+the usual time plus half. On 2027-01-01 and 02 it cancelled four builds that
+were only slow: two had waited 14 minutes for a slot (runs 53204063944 and
+53204109548), and two built for 17 (runs 53217374000 and 53221503129).
 
 nextest marks a unit test SLOW in the log after 10 s (`slow-timeout` in the
 `ci` profile, `.config/nextest.toml`). The 30 s limit is the gate's, and it
@@ -2156,7 +2171,8 @@ weights only need to be right relative to each other.
 
 The timeouts are budgets for a hang, not for a slow run: if the expected times
 move, move them too, to the new expected time plus half, and say so in their
-comments. A cold dependency cache (a new toolchain, a change to the dev
+comments. Build tests is the exception: its time varies too much for that, so
+its limit holds the slowest job seen, and the waits for it follow. A cold dependency cache (a new toolchain, a change to the dev
 profile) adds about six minutes to a Test shard. Caches are saved on `main`
 only: the repository has 10 GB of cache storage, and when pull requests saved
 their own copies they pushed `main`'s out, so `main`'s next run started cold.

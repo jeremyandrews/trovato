@@ -50,7 +50,7 @@ account; the content importer keeps each record's own author.
 | `trovato site role add <machine_name> <role> [--permission <p>]...` | Add a role of the site's own, or permissions to one; a network only permission is refused. Prints `grants added: <n>`. |
 | `trovato site role list <machine_name> [<role>] [--json]` | List the site's own roles and their permissions, one grant a line, sorted. |
 | `trovato site role remove <machine_name> <role> [--permission <p>]...` | Take permissions from a site role (prints `grants removed: <n>`), or with no `--permission` delete a role the site added. |
-| `trovato site adopt-template <machine_name> <kind> <id> [--replace]` | Give an existing site its own copy of a network template; the kinds are `role`, `item_type` and `category`. Run again it changes nothing; `--replace` makes the copy as the template is now and prints what it added and removed. |
+| `trovato site adopt-template <machine_name> <kind> <id> [--replace]` | Give an existing site its own copy of a network template; the kinds are `role`, `item_type`, `category` and `gather`. Run again it changes nothing; `--replace` makes the copy as the template is now and prints what it added and removed. |
 | `trovato site catalogue [--json]` | List what the kernel and the enabled plugins ship (item types, gathers, text formats): owner, kind, id and `shipped`, `edited` or `missing`. |
 | `trovato site item list <machine_name> [--type <t>] [--status published\|unpublished] [--after <id>] [--limit <n>] [--json]` | List one site's items, read only, by id, a page at a time. |
 | `trovato site disable <machine_name>` / `enable <machine_name>` | Disable a site (503 "not available" to all but its members) or enable it again, live. |
@@ -440,8 +440,11 @@ Hosted tenancy part S4, through `services::site_templates` and `catalogue`.
 
 - `adopt-template` gives an existing site its own copy of a network template.
   The kinds are `role`, whose `<id>` is the network role's machine name,
-  `item_type`, whose `<id>` is the machine name of a type the main site wrote, and
-  `category`, whose `<id>` is the machine name of a category of the main site. A
+  `item_type`, whose `<id>` is the machine name of a type the main site wrote,
+  `category`, whose `<id>` is the machine name of a category of the main site, and
+  `gather`, whose `<id>` is the id of a gather the main site marked "Copy to new
+  sites". A gather whose route or feed path another gather of the site has is refused,
+  naming it. A
   category is copied without its tags; `--replace` gives the site's own the main
   site's name, description, hierarchy, weight and tag type, prints which changed and
   keeps its tags. It is refused, and changes nothing, when the tag type would change
@@ -981,8 +984,8 @@ request on the site's own host runs: an import writes every row to that
 site (its own item types, gathers, text formats, categories, tags, aliases,
 menu links, tiles, files, items, translations, its own settings, and the
 rows of a plugin config table that has `tenant_id`), and an export writes
-that site's own rows only, never another site's, nor a shipped item type the
-site has not changed, nor a format or gather it merely inherits. A name no site has, and the
+that site's own rows only, never another site's, nor a shipped item type or gather
+the site has not changed, nor a format it merely inherits. A name no site has, and the
 main site's (`default`, whose config the commands without the
 flag handle), are refused before anything is written. An import into a
 site runs no plugin migrations and resolves no `env:` value.
@@ -1038,7 +1041,7 @@ Without `--site`:
   types, their search weights and lenses, text formats, categories, tags, gathers, aliases, files, items and their
   translations, menus, menu links, tiles, settings and the rows of a plugin table that
   names a site. What the network has for every site (roles, languages, stages, plugins,
-  a gather of no site) is in it too. A fresh install that has the same plugins
+  the gathers the code ships) is in it too. A fresh install that has the same plugins
   enabled takes the set. The command then
   prints one line for each other site, with the command that exports it. **To copy a
   whole install, use a database backup**; to have every site as files, export each one
@@ -1051,8 +1054,9 @@ Without `--site`:
   To change them from files, import a folder that holds only that site's own files
   into the site. Do not give `--site` the whole set: it refuses the main site's tags,
   and copies those of a third site into the one you name. A tag whose parent is
-  another site's stops the import before it writes anything, and the dry run too. Any
-  other row stored on another site is changed there, as it always was.
+  another site's stops the import before it writes anything, and the dry run too. A
+  gather, like an item type, is written as the main site's own, whatever other sites have of
+  its id. Any other row stored on another site is changed there, as it always was.
 
 With or without `--site`, an import keeps what it replaces: every item it
 creates or changes gets a version in its history, by the `system` account with

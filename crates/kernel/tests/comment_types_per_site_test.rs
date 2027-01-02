@@ -1104,9 +1104,9 @@ async fn register(id: &str, comments: &str, more: Value) {
     app()
         .state
         .gather()
-        .register_query(query)
+        .ship_query(query)
         .await
-        .expect("register the gather");
+        .expect("ship the gather");
 }
 
 /// A gather over every site shows a comment's added fields to an administrator
@@ -1749,6 +1749,7 @@ fn an_archive_is_decided_when_its_document_is_written() {
 #[test]
 fn an_archive_says_that_fields_were_left_out_undecided() {
     run_test(async {
+        common::hold_across_processes(&app().db, ARCHIVES).await;
         let (_, writer, _) = a_felt_comment().await;
         let said = json!("Some fields of your comments.");
         let whole = archive_of(writer, None).await;

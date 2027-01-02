@@ -1453,14 +1453,34 @@ impl AppState {
             Some(ai_providers.clone()),
             metrics.clone(),
         );
-        gather
-            .load_queries()
+        // Once, at the first start after the upgrade to it: which gathers are the
+        // catalogue's, and which every site has of its own from now on (hosted
+        // tenancy part S7). Before they are loaded and any request is answered.
+        if writes {
+            // On the heap: this future is a part of the one that starts the server,
+            // whose size is the stack every start takes.
+            Box::pin(async {
+                let behind = crate::plugin::migration::with_pending(&db, discovered)
+                    .await
+                    .context("failed to read which plugins are behind")?;
+                let divided = crate::services::catalogue_split::gathers(&db, &behind, discovered)
+                    .await
+                    .context("failed to give every site its own gathers")?;
+                if divided.is_some() {
+                    // A page the release before kept names no site, so a site's change
+                    // would not reach it: every kept page goes, this once.
+                    crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
+                }
+                anyhow::Ok(())
+            })
+            .await?;
+        }
+        Box::pin(gather.load_queries())
             .await
             .context("failed to load gather queries")?;
 
         // Register core default gather queries (only adds if not already in DB)
-        gather
-            .register_default_views()
+        Box::pin(gather.register_default_views())
             .await
             .context("failed to register default gather queries")?;
 
@@ -2448,6 +2468,14 @@ impl AppState {
                 let reloaded = self.content_types().reload_site(tenant).await;
                 if let Err(e) = &reloaded {
                     warn!(error = %e, "failed to reload a site's content types after a bump");
+                }
+                self.reconcile_field_indexes();
+                reloaded.is_ok()
+            }
+            Invalidation::Tenant(CacheKind::Gather, tenant) => {
+                let reloaded = self.gather().reload_site(tenant).await;
+                if let Err(e) = &reloaded {
+                    warn!(error = %e, "failed to reload a site's gathers after a bump");
                 }
                 self.reconcile_field_indexes();
                 reloaded.is_ok()

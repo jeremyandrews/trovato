@@ -195,7 +195,7 @@ fn a_declared_weaker_permission_is_refused_at_the_page_and_the_api() {
             assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
         }
 
-        sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+        sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
             .bind(&query_id)
             .execute(&app.db)
             .await
