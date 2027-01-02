@@ -183,6 +183,36 @@ const KINDS: &[Kind] = &[
         ],
     },
     Kind {
+        tables: &["gather_query", "site_gather_query"],
+        instead: "A site is served its own gathers and the catalogue's, its own first. Use the \
+                  registry (`gather().get_query`, `list_queries`), or `gather::store::served_to` \
+                  in a command without one; change one through the gather service.",
+        since: "20270103020042",
+        allowed: &[
+            (
+                "crates/kernel/src/gather/store.rs",
+                15,
+                "the model: what is shipped, each site's own by its tenant id, and the rule that \
+                 puts the two together",
+            ),
+            (
+                "crates/kernel/src/services/catalogue_split.rs",
+                4,
+                "the first start, which divides the rows between the two tables",
+            ),
+            (
+                "crates/kernel/src/catalogue.rs",
+                2,
+                "the main site's definition of each catalogue gather beside what is shipped",
+            ),
+            (
+                "crates/kernel/src/config_storage/site.rs",
+                1,
+                "which sites have a gather of an id, read with each site",
+            ),
+        ],
+    },
+    Kind {
         tables: &["category"],
         instead: "Every site has a category of one machine name. In SQL over tags join \
               `category c ON c.id = i.category_id AND c.tenant_id = i.tenant_id`; find one by its \

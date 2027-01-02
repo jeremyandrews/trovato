@@ -78,7 +78,7 @@ async fn register(app: &TestApp, query: &GatherQuery) {
     let pool = app.db.clone();
     let id = query.query_id.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+        let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
             .bind(&id)
             .execute(&pool)
             .await;
@@ -261,9 +261,9 @@ fn the_blog_tag_page_is_headed_by_its_tag() {
         // The seeded row, into this server's registry (an upsert of what is there).
         app.state
             .gather()
-            .register_query(blog.clone())
+            .ship_query(blog.clone())
             .await
-            .expect("register blog_listing");
+            .expect("ship blog_listing");
         let s = stamp();
         let tag = Tag::create(
             &app.db,

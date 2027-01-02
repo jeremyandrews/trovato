@@ -497,12 +497,18 @@ fn a_gather_of_comments_is_not_steered_by_a_hidden_field() {
         let (said, orders) = answers(&app).await;
         assert_eq!(said, [1, 0, 1, 0].map(|n| json!(n)), "the control");
         assert_ne!(orders[0], orders[1], "the control");
+        let offers = async |app: &TestApp| {
+            let html = page(app, "/gather/said_offers", "").await;
+            html.contains("<option value=\"Aardvark\"")
+        };
+        assert!(offers(&app).await, "the control");
 
         let nothing_told = async |app: &TestApp, how: &str| {
             let (said, orders) = answers(app).await;
             assert_eq!(said[0], said[1], "the guard {how}: {said:?}");
             assert_eq!(said[2], said[3], "the guard {how}: {said:?}");
             assert_eq!(orders[0], orders[1], "the guard {how}");
+            assert!(!offers(app).await, "the guard {how}");
         };
         site.guard_mode("trap").await;
         app.state.items().flush_field_access_cache();

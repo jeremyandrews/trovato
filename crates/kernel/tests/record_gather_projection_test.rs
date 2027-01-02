@@ -172,7 +172,7 @@ async fn register(app: &'static TestApp, prefix: &str, fields: serde_json::Value
         .expect("register the record gather");
     let id = query.query_id.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+        let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
             .bind(&id)
             .execute(&app.db)
             .await;
@@ -386,7 +386,7 @@ fn saving_a_record_gather_naming_an_undeclared_field_is_refused() {
         .unwrap();
         let id = query_id.clone();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+            let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
                 .bind(&id)
                 .execute(&app.db)
                 .await;
@@ -404,7 +404,7 @@ fn saving_a_record_gather_naming_an_undeclared_field_is_refused() {
             "the error names the field and the record type: {message}"
         );
         let stored: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM gather_query WHERE query_id = $1")
+            sqlx::query_scalar("SELECT COUNT(*) FROM site_gather_query WHERE query_id = $1")
                 .bind(&query_id)
                 .fetch_one(&app.db)
                 .await
@@ -439,7 +439,7 @@ fn importing_a_record_gather_naming_an_undeclared_field_is_refused() {
         .unwrap();
         let id = query_id.clone();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+            let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
                 .bind(&id)
                 .execute(&app.db)
                 .await;

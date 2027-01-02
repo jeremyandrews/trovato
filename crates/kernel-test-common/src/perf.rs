@@ -163,14 +163,14 @@ pub async fn settle() {
 /// measured before then did not run the statement recorded for it. Asked of the
 /// worker, not done here: two at once can fail each other's build.
 async fn indexes_ready(app: &TestApp) {
-    use trovato_kernel::gather::field_index::{fields_used_by_gathers, is_marked, missing};
+    use trovato_kernel::gather::field_index::{fields_used_by, is_marked, missing};
     use trovato_kernel::gather::field_sql::FieldKind;
 
     let state = &app.state;
     state.reconcile_field_indexes();
     let deadline = std::time::Instant::now() + SETTLE_WITHIN;
     loop {
-        let used = fields_used_by_gathers(state.gather());
+        let used = fields_used_by(&state.gather().every_query());
         let mut waiting: Vec<String> = Vec::new();
         for of_type in state.content_types().list() {
             let (served, _) = state.gather().served(&of_type.machine_name);
