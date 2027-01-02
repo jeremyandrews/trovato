@@ -2,9 +2,9 @@
 //! `/admin/plugins/{name}/settings` (B358): a plugin's declared settings get
 //! an admin screen in place of config import only.
 //!
-//! `trovato_captcha` declares one setting, `turnstile_secret_key`, of type
+//! `trovato_captcha` declares a setting, `turnstile_secret_key`, of type
 //! `secret`, so it is the fixture: enabling it is cheap (no tables, no
-//! migrations), and its one setting exercises the secret path end to end.
+//! migrations), and that setting exercises the secret path end to end.
 //!
 //! Requires Postgres + Redis (the shared `TestApp`); runs in CI.
 
@@ -17,8 +17,8 @@ use trovato_kernel::models::SiteConfig;
 
 const SECRET_KEY: &str = "plugin.trovato_captcha.turnstile_secret_key";
 
-/// Every test here shares `trovato_captcha`'s enabled state and its one
-/// stored setting; one at a time.
+/// Every test here shares `trovato_captcha`'s enabled state and its
+/// stored secret; one at a time.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The stored secret is site wide, and `human_check_slot_test` runs

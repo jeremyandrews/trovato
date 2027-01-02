@@ -18,7 +18,9 @@ never asked. The design is in
 With a plugin, the plugin must be installed, enabled, offer the slot and
 implement `tap_slot_form_human_check`, or the server refuses to start. It may
 not declare the `db` or `mail` host interfaces. It reads its own settings (a
-site key, a secret) through its plugin variables.
+site key, a secret) through its plugin variables. The plugin that ships with
+Trovato is `trovato_captcha`, Cloudflare Turnstile: [CAPTCHA](../plugins/captcha.md)
+says how to set it up.
 
 Sign in (`user_login`) is not on the default list: its lockout already limits
 guessing, and a check there stands in front of everyone signing in. Add it to

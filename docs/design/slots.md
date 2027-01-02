@@ -502,7 +502,9 @@ description refused at startup adds nothing.
 and answers a verdict; it reaches its vendor over `http`.
 
 The fixture provider is `plugins/test_human_check`, which verifies against a
-mock on `127.0.0.1`; the suite is `crates/kernel/tests/human_check_slot_test.rs`.
+mock on `127.0.0.1`. The provider that ships is `trovato_captcha`, Cloudflare
+Turnstile ([docs/plugins/captcha.md](../plugins/captcha.md)). One contract suite,
+`crates/kernel/tests/human_check_slot_test.rs`, runs against both.
 The operator's page is
 [docs/deployment/human-check-slot.md](../deployment/human-check-slot.md).
 

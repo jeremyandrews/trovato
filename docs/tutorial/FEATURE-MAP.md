@@ -503,7 +503,7 @@ it.
 | trovato_block_editor: Editor.js for Blocks fields (default off) | user | `plugins/trovato_block_editor/trovato_block_editor.info.toml` | no (Blocks fields used, plugin not enabled) | P5.3 |
 | trovato_blog: blog type with tags, listing, author and tag feeds | user | `plugins/trovato_blog/trovato_blog.info.toml` | no | not taught here: building-your-first-site.md owns the blog |
 | trovato_book: ordered page trees with prev, next and up (default off) | admin/user | `plugins/trovato_book/trovato_book.info.toml` | no | not taught: Ritrovo has no books |
-| trovato_captcha: Cloudflare Turnstile (on for a new site from 0.107; inert until a Turnstile key is set; Ritrovo can turn it off with `trovato plugin disable trovato_captcha`) | admin | `plugins/trovato_captcha/trovato_captcha.info.toml` | no | P5.4 |
+| trovato_captcha: Cloudflare Turnstile (on for a new site from 0.107; inert until `SLOT_FORM_HUMAN_CHECK=plugin:trovato_captcha`; Ritrovo can turn it off with `trovato plugin disable trovato_captcha`) | admin | `plugins/trovato_captcha/trovato_captcha.info.toml` | no | P5.4 |
 | trovato_categories: vocabulary and term management | admin | `plugins/trovato_categories/trovato_categories.info.toml` | yes (kernel categories) | P2.6 |
 | trovato_comments: threaded comments with moderation | user/admin | `plugins/trovato_comments/trovato_comments.info.toml` | yes: demo-bootstrap.sh:234 (its seeded permissions) | P6.6 |
 | trovato_config_translation: config entity translation overlay | admin | `plugins/trovato_config_translation/trovato_config_translation.info.toml` | no | not taught: Ritrovo translates no config entities |

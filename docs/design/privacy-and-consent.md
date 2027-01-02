@@ -77,7 +77,7 @@ No `sessionStorage`, IndexedDB, Cache API or service worker anywhere in
 |---|---|---|---|
 | `www.youtube-nocookie.com` | The page builder's YouTube component (`templates/pb/you-tube-embed.html`), an iframe with no click to load | Visitors of a page using that component | Today nothing: the CSP has no `frame-src`, so the frame is blocked |
 | `youtube.com`, `player.vimeo.com` | Block editor embed blocks (`crates/kernel/src/content/block_render.rs`), an iframe of the URL as given | Visitors of an item with an embed block | Today nothing, blocked by the same CSP |
-| `challenges.cloudflare.com` | `trovato_captcha` verifies a Turnstile token **from the server** | Nobody's browser: the widget script is not loaded by any code yet | n/a |
+| `challenges.cloudflare.com` | The Turnstile widget's script and frame, on a form the operator marks, once `SLOT_FORM_HUMAN_CHECK=plugin:trovato_captcha` | Anonymous visitors of a page with such a form | IP address, TLS fingerprint, user agent and the page's origin; the server also sends the visitor's address when it verifies the token |
 | `tile.openstreetmap.org`, or the tile server `MAP_TILE_URL` names | A map (B627): the `map` look, or a plugin's page with the map markup, when the map comes near the window (`static/js/behaviours/map.js`, [display.md](display.md), "Maps") | Visitors of a page with a map, and only of such a page | IP address, user agent, the page's origin as `Referer` (the policy is `strict-origin-when-cross-origin`), and which tiles are asked for, which tells the server roughly where on the map the visitor looked |
 
 Not present anywhere: analytics or tag managers, advertising, social buttons,
@@ -937,7 +937,7 @@ tenancy parts (BG4 merged parts 1 to 6; BG4i site roles).
 | The export's `consent` object and format doc (B382b, `docs/user-data-export.md`) | Queued | P8 changes its source to the per site choices; the key stays |
 | Account deletion and the erasure registry, `services/user_erasure.rs`, guarded by `user_data_coverage_test.rs` (B384ab, merged #473) | Merged | P4 and P8 register their tables; nothing new deletes accounts |
 | Retention enforcement and `docs/deployment/data-retention.md` (B385b) | Queued | Section 7's records of processing; P3's notice guidance points to it |
-| Human check slot and Turnstile (B317a, B317b) | Queued | P6 reuses B317a's CSP source function and description validation; P7 lists the provider |
+| Human check slot and Turnstile (B317a, B317b) | Merged | P6 reuses B317a's CSP source function and description validation; P7 lists the provider |
 | oEmbed remote media (B305b) | Queued | Amended for click to load; P7's "external media" category |
 | CSP without jsDelivr (B364) | Queued | Removes the editor's last third party request |
 | Image metadata stripping (B380a, B380b) | Running and queued | Data minimisation for uploads (Art. 25); nothing to add |

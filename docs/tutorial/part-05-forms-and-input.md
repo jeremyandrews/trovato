@@ -363,14 +363,15 @@ form lets the bad date through.
 The submission form is open to every account, and right now anyone can register
 one (Part 6 adds approval). The kernel ships `trovato_captcha` for this, and a
 new site has it on from kernel 0.107 (the image this tutorial pins is older and
-starts with it off). It checks a Cloudflare Turnstile answer, so it needs a
-Turnstile secret key, set on `/admin/plugins/trovato_captcha/settings`, and an
-outbound HTTPS connection to Cloudflare. It does not draw the Turnstile widget
-on any page; your theme would have to. With no key or no answer it lets the form
-through, so until it is configured it changes nothing. And it runs only on forms
-built with the kernel's form pipeline: the submission form is a plugin route,
-so it never reaches it. Ritrovo sets no key; if your kernel has it on and you
-would rather it were off, turn it off:
+starts with it off). It does nothing until the operator chooses it, with
+`SLOT_FORM_HUMAN_CHECK=plugin:trovato_captcha` in the server's environment and a
+Cloudflare Turnstile site key and secret key on
+`/admin/plugins/trovato_captcha/settings`. From then on the registration, password
+reset and contact forms show anonymous visitors the Turnstile widget, and refuse
+a submission Cloudflare does not pass ([CAPTCHA](../plugins/captcha.md)). Signed
+in visitors are never asked, so it would not guard the submission form, which
+needs an account. Ritrovo does not choose it; if your kernel has the plugin on
+and you would rather it were off, turn it off:
 
 ```bash
 docker exec ritrovo-kernel ./trovato plugin disable trovato_captcha

@@ -505,7 +505,7 @@ On for a new site:
 | `trovato_ai` | AI assist on edit forms and AI field rules; does nothing until an AI provider is configured |
 | `trovato_audit_log` | Administrative audit trail |
 | `trovato_blog` | Blog content type with tags |
-| `trovato_captcha` | Cloudflare Turnstile token check on form submissions; inert until a secret key is set, and no widget is drawn yet |
+| `trovato_captcha` | Cloudflare Turnstile on public forms; inert until `SLOT_FORM_HUMAN_CHECK=plugin:trovato_captcha`, which needs a site key and a secret key |
 | `trovato_categories` | Hierarchical categories and tags |
 | `trovato_comments` | Threaded comments on content |
 | `trovato_config_translation` | Translatable configuration |
