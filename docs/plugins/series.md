@@ -16,7 +16,9 @@ The plugin has no settings and no admin screen. It works from one field:
   **Blog Post** type (**Structure, Content types**, `/admin/structure/types`, then the
   type's fields). The `blog` type from `trovato_blog` does not have this field
   until you add it.
-- Give every post of one series exactly the same value in that field.
+- Give every post of one series exactly the same value in that field. A
+  translation may translate it: the box shows the translated name, and the posts
+  are still matched by the value of the original.
 
 Posts are ordered by when they were created, oldest first. Only blog posts are
 looked at, and only published ones.

@@ -5,7 +5,10 @@ also gives the prefix a local link takes, the site's default language and its
 languages. `tap_item_view` now receives the item in the reader's language, on an
 item's page and on a profile, so what a view plugin adds to a page under `/it/`,
 such as the structured data of `trovato_seo`, is made from the Italian title and
-fields. A plugin that reads neither works as it did.
+fields. A plugin that reads neither works as it did. A plugin that looks other
+items up by a field it is given in `tap_item_view` must use the item's id or its
+stored value instead, as `trovato_series` now does: the box of a translated
+series shows its translated name and still finds its posts.
 
 The negotiated language lived only in a kernel task local and a request
 extension that no host call exposed, and the item route put the translation over

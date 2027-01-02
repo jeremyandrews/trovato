@@ -2113,8 +2113,9 @@ pub struct ApiRequest {
     pub headers: HashMap<String, String>,
     /// The code of the language this request is served in (`"it"`), as the
     /// kernel chose it from the address, the visitor's session and the
-    /// browser's languages: the page's `<html lang>`. Never read it back out
-    /// of [`Self::path`], which carries no language prefix. For the prefix a
+    /// browser's languages: the page's `<html lang>`, except under `/admin`,
+    /// whose pages are in the language the administrator chose for them. Never
+    /// read it back out of [`Self::path`], which carries no language prefix. For the prefix a
     /// link takes and the site's other languages, call
     /// [`host::request_language`](crate::host::request_language).
     ///
@@ -2132,8 +2133,9 @@ pub struct ApiRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RequestLanguage {
-    /// The code of the language the page is rendered in (`"it"`), the same as
-    /// its `<html lang>`. Outside a request (a timer, a queue worker, cron)
+    /// The code of the language the page is rendered in (`"it"`): its
+    /// `<html lang>`, except under `/admin`
+    /// ([`ApiRequest::language`]). Outside a request (a timer, a queue worker, cron)
     /// the site's default.
     pub language: String,
     /// What a local link in that language starts with: `"/it"`, or `""` for a

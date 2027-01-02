@@ -2860,14 +2860,19 @@ fn tap_item_view(item: Item) -> String {
 }
 ```
 
-Both are the page's `<html lang>`. Outside a request (a timer, a queue worker,
+Both are the page's `<html lang>`, except under `/admin`: an administration page
+is in the language its administrator chose for administration, and your plugin is
+told the one the address, the session and the browser ask for. Outside a request (a timer, a queue worker,
 cron) there is no page: `language` is the site's default and `prefix` is empty.
 Addresses under `/api/` are in the default language too.
 
 `tap_item_view` receives the item as its reader sees it: on a page under `/it/`
 an item with an Italian translation arrives with the Italian title and fields,
 without the fields that reader may not see. `item.language` is still the
-language the item was first written in. `host::get_item` and the other item
+language the item was first written in. So show those words, and never look
+other items up by them: a query for the items whose `field_series_title` is the
+one you were given finds none on an Italian page, as they are stored in their
+original language. Look up by `item.id`, or by the stored value. `host::get_item` and the other item
 calls give the stored item, and `host::list_translations` its translations.
 
 Added in 0.108.0 (B525).

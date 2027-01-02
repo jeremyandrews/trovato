@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tower_sessions::session_store::SessionStore;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::{CreateItem, CreateUrlAlias, SiteConfig, UrlAlias};
-use trovato_kernel::tap::{DispatchOutcome, UserContext};
+use trovato_kernel::tap::{DispatchOutcome, RequestServices, RequestState, UserContext};
 use uuid::Uuid;
 
 const PLUGIN: &str = "test_plugin_api";
@@ -30,6 +30,8 @@ const FIELD_ACCESS: &str = "trovato_field_access_ref";
 const SEE_SECRET: &str = "view b525 secrets";
 /// A plugin that never reads the language.
 const UNAWARE: &str = "test_route_share_a";
+/// Finds the other posts of a series by a field it is given.
+const SERIES: &str = "trovato_series";
 /// The type `test_plugin_api`'s view tap answers for.
 const ITEM_TYPE: &str = "test_request_language";
 
@@ -45,7 +47,7 @@ fn app() -> &'static TestApp {
 
 async fn build() -> TestApp {
     let db = common::migrated_db::migrated_scratch_db("b525_language").await;
-    for plugin in [PLUGIN, FIELD_ACCESS, UNAWARE] {
+    for plugin in [PLUGIN, FIELD_ACCESS, UNAWARE, SERIES] {
         trovato_kernel::plugin::status::install_plugin(db.pool(), plugin, "1.0.0")
             .await
             .expect("install a plugin");
@@ -169,19 +171,30 @@ async fn session_in_italian() -> String {
 /// A published item in English with an Italian translation, which alone holds
 /// `field_secret`, both at the returned address.
 async fn translated_item() -> (Uuid, String) {
+    translated(
+        ITEM_TYPE,
+        json!({ "field_summary": "In October" }),
+        json!({ "field_summary": "In ottobre", "field_secret": "tra i filari" }),
+    )
+    .await
+}
+
+/// A published `item_type` item, "The harvest", with an Italian translation,
+/// "La vendemmia", both at the returned address.
+async fn translated(item_type: &str, fields: Value, italian: Value) -> (Uuid, String) {
     let app = app();
     let id = app
         .state
         .items()
         .create(
             CreateItem {
-                item_type: ITEM_TYPE.to_string(),
+                item_type: item_type.to_string(),
                 title: "The harvest".to_string(),
                 author_id: Uuid::nil(),
                 status: Some(1),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: Some(json!({ "field_summary": "In October" })),
+                fields: Some(fields),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: None,
@@ -191,14 +204,7 @@ async fn translated_item() -> (Uuid, String) {
         .await
         .expect("create an item")
         .id;
-    common::translate(
-        &app.db,
-        id,
-        "it",
-        "La vendemmia",
-        json!({ "field_summary": "In ottobre", "field_secret": "tra i filari" }),
-    )
-    .await;
+    common::translate(&app.db, id, "it", "La vendemmia", italian).await;
     let alias = format!("/b525-{}", id.simple());
     for language in ["en", "it"] {
         UrlAlias::create(
@@ -278,23 +284,42 @@ fn a_page_asked_for_again_by_a_failed_form_is_told_the_language() {
     });
 }
 
+/// Outside a request, and from a service that has no item service to ask (a
+/// mail or geocoding slot, the cache purge).
 #[test]
-fn a_timer_is_told_the_default_language() {
+fn a_tap_outside_a_request_is_told_the_default_language() {
     run_test(async {
+        let app = app();
         let input = json!({
             "name": "b525", "payload": null, "run_at": 0, "fired_at": 0, "attempt": 1,
-        });
-        let outcome = app()
+        })
+        .to_string();
+        let timer = app
             .state
             .cron()
-            .dispatch_background_tap("tap_timer", PLUGIN, &input.to_string())
+            .dispatch_background_tap("tap_timer", PLUGIN, &input)
             .await
             .expect("the app has a dispatcher");
-        let DispatchOutcome::Ok(result) = outcome else {
-            panic!("tap_timer failed: {outcome:?}");
-        };
-        let heard: Value = serde_json::from_str(&result.output).expect("JSON");
-        assert_eq!(heard, expected("en", "")["host"]);
+        let bare =
+            RequestServices::for_background(app.db.clone(), None, None, reqwest::Client::new())
+                .with_plugin_runtime(app.state.plugin_runtime().clone());
+        let slot = app
+            .state
+            .tap_dispatcher()
+            .dispatch_to_plugin_outcome(
+                "tap_timer",
+                &input,
+                PLUGIN,
+                RequestState::new(UserContext::anonymous(), bare),
+            )
+            .await;
+        for outcome in [timer, slot] {
+            let DispatchOutcome::Ok(result) = outcome else {
+                panic!("the tap failed: {outcome:?}");
+            };
+            let heard: Value = serde_json::from_str(&result.output).expect("JSON");
+            assert_eq!(heard, expected("en", "")["host"]);
+        }
     });
 }
 
@@ -342,6 +367,30 @@ fn a_view_tap_receives_the_item_the_reader_sees() {
                 !cookies.is_empty(),
                 "{path}: the secret is on the page of whoever may see it alone"
             );
+        }
+    });
+}
+
+/// A plugin that finds items by a field it is given still finds them on a
+/// translated page, where that field is in the reader's language.
+#[test]
+fn a_translated_series_is_still_a_series() {
+    run_test(async {
+        let mut alias = String::new();
+        for _ in 0..2 {
+            (_, alias) = translated(
+                "blog",
+                json!({ "field_series_title": "Wine", "field_body": "B525" }),
+                json!({ "field_series_title": "Vino", "field_body": "B525" }),
+            )
+            .await;
+        }
+        for (path, name) in [(format!("/it{alias}"), "Vino"), (alias, "Wine")] {
+            let (status, page) = get(&path, &[]).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {page}");
+            let heading = format!("<strong class=\"series-nav__title\">{name}</strong>");
+            assert!(page.contains("Part 2 of 2 in the series"), "{path}: {page}");
+            assert!(page.contains(&heading), "{path}: {page}");
         }
     });
 }

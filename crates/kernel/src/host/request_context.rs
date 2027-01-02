@@ -21,8 +21,8 @@ fn language_json(state: &PluginState) -> Result<String, i32> {
     let languages = state
         .request
         .services()
-        .and_then(|services| services.item_service())
-        .and_then(|items| items.languages())
+        .and_then(|services| services.plugin_runtime())
+        .and_then(|runtime| runtime.languages())
         .ok_or(host_errors::ERR_NO_SERVICES)?;
     let default = languages.default_language();
     Ok(serde_json::json!({
