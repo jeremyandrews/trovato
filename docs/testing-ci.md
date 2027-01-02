@@ -1733,7 +1733,9 @@ cancelled, or a slow build fails every shard. So the waits are derived from the
 Build tests limit, and move with it: `scripts/ci-scripts-test.sh` fails when a
 step that runs `scripts/ci-wait-prebuilt.sh` has less than that limit and 19
 minutes of queueing (and 10 more where it first looks for the CI run), or its
-job less than 30 minutes after the wait. Until B691 the limit was 21 minutes,
+job less than 30 minutes after the wait. The 19 minutes cover the longest queue
+seen (18.5), not any queue: when Build tests starts later than that after a
+shard, and then takes close to its whole limit, the shard gives up first. Until B691 the limit was 21 minutes,
 the usual time plus half. On 2027-01-01 and 02 it cancelled four builds that
 were only slow: two had waited 14 minutes for a slot (runs 53204063944 and
 53204109548), and two built for 17 (runs 53217374000 and 53221503129).

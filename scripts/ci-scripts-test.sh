@@ -5196,6 +5196,13 @@ TERM_AT=
 if [ "$(uniq -c "$WAIT_DIR/sleep.args" | awk '{ print $2 "x" $1 }' | tr '\n' ' ')" = "20x60 60x3 " ]; then pass "wait: polls every 20 s for 20 minutes, then every 60 s"
 else fail "wait: polls every 20 s for 20 minutes, then every 60 s"; uniq -c "$WAIT_DIR/sleep.args"; fi
 
+wait_scenario gate-does-not-slow-down
+TERM_AT=63
+expect "wait: the Flake gate's wait past 60 polls goes on" 1 wait_prebuilt --sha abc123 pull_request
+TERM_AT=
+if [ "$(sort -u "$WAIT_DIR/sleep.args")" = 20 ]; then pass "wait: and polls every 20 s to the end, as its time budget runs"
+else fail "wait: and polls every 20 s to the end, as its time budget runs"; uniq -c "$WAIT_DIR/sleep.args"; fi
+
 # ── the limits of what waits for Build tests (B691) ──────────────────────────
 # A wait that gives up before Build tests is cancelled fails every shard of a
 # run whose build is only slow. Each step that runs ci-wait-prebuilt.sh has, by
@@ -5234,7 +5241,8 @@ build_waits() {
     /^  [A-Za-z0-9_-]+:/ { job_ends(); job = $1; sub(/:$/, "", job) }
     /^      - / { step_ends() }
     /^    timeout-minutes:/ { job_limit = $2 }
-    /^        timeout-minutes:/ || /^      - timeout-minutes:/ { limit = $NF }
+    /^        timeout-minutes:/ { limit = $2 }
+    /^      - timeout-minutes:/ { limit = $3 }
     /^      - name:/ { name = $0; sub(/^ *- name: /, "", name) }
     /ci-wait-prebuilt\.sh/ { calls = 1; if (/ --sha /) sha = 1 }
     END {
@@ -5255,13 +5263,16 @@ wait_edit() {
   if cmp -s "$CI_YML" "$WORK/waits-ci.yml" && cmp -s "$GATE_YML" "$WORK/waits-gate.yml"; then fail "$1 (the edit changed nothing)"; return; fi
   expect "$1" 1 build_waits "$WORK/waits-ci.yml" "$WORK/waits-ci.yml" "$WORK/waits-gate.yml"
 }
+build_limit=$(awk '/^  build-tests:/ { inc = 1 } inc && /^    timeout-minutes:/ { print $2; exit }' "$CI_YML")
 wait_edit "build waits: a shard that waits 40 minutes, as before B691, fails" '/- name: Wait for Build tests$/,/run:/s/timeout-minutes: .*/timeout-minutes: 40/' ""
-says "build waits: and says which, and what it needs" "SHORT: the step test: Wait for Build tests has 40 minutes, and needs 79"
+says "build waits: and says which, and what it needs" "SHORT: the step test: Wait for Build tests has 40 minutes, and needs $((build_limit + 19))"
+wait_edit "build waits: a comment after a short limit does not hide it" '/- name: Wait for Build tests$/,/run:/s/timeout-minutes: .*/timeout-minutes: 40 # once 999/' ""
+says "build waits: and the limit is read, not the comment" "SHORT: the step test: Wait for Build tests has 40 minutes"
 wait_edit "build waits: a Test job of 70 minutes, as before B691, fails" '/^  test:$/,/^    steps:$/s/^    timeout-minutes: .*/    timeout-minutes: 70/' ""
-says "build waits: and says it is the job" "SHORT: the job of test: Wait for Build tests has 70 minutes, and needs 109"
+says "build waits: and says it is the job" "SHORT: the job of test: Wait for Build tests has 70 minutes"
 wait_edit "build waits: a Flake gate that waits 50 minutes, as before B691, fails" "" 's/^        timeout-minutes: .*/        timeout-minutes: 50/'
-says "build waits: and says it is the gate's" "SHORT: the step flake-gate: Wait for Build tests of the CI run has 50 minutes, and needs 89"
-wait_edit "build waits: a higher Build tests limit with the same waits fails" '/^  build-tests:$/,/^    steps:$/s/^    timeout-minutes: .*/    timeout-minutes: 90/' ""
+says "build waits: and says it is the gate's" "SHORT: the step flake-gate: Wait for Build tests of the CI run has 50 minutes, and needs $((build_limit + 29))"
+wait_edit "build waits: a higher Build tests limit with the same waits fails" '/^  build-tests:$/,/^    steps:$/s/^    timeout-minutes: .*/    timeout-minutes: 999/' ""
 wait_edit "build waits: Build tests with no limit fails" '/^  build-tests:$/,/^    steps:$/{/^    timeout-minutes: /d;}' ""
 
 # The claim step of Build tests, as the workflow has it, with a stand-in claim
