@@ -1065,6 +1065,10 @@ impl DirectConfigStorage {
             return crate::models::SiteConfig::set_for_tenant(&self.pool, key, value.clone(), site)
                 .await;
         }
+        // Another label than the one held records when it changed.
+        if key == crate::models::site_config::PRIVACY_NOTICE_VERSION_KEY {
+            return crate::models::SiteConfig::set(&self.pool, key, value.clone()).await;
+        }
         if key == "ai_switch" {
             return crate::services::ai_provider::AiProviderService::from_env(self.pool.clone())?
                 .import_switch(serde_json::from_value(value.clone())?)

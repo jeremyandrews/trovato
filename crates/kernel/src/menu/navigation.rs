@@ -571,7 +571,7 @@ pub(crate) fn strip_query(path: &str) -> &str {
 /// ([`is_served_per_language`](crate::middleware::language::is_served_per_language)),
 /// and for a path already in a language. `/` becomes `/{language}`, the address
 /// the front page route reads a language back from.
-pub(super) fn path_in_language(
+pub(crate) fn path_in_language(
     path: &str,
     language: &str,
     known_languages: &[String],

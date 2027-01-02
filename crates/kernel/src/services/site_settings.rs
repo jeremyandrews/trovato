@@ -1,7 +1,7 @@
 //! A hosted site's own settings, changed by its owner (BG146).
 //!
-//! Five settings: the site's name, slogan, email address (where replies to
-//! its mail go), front page and `llms.txt` text. [`read`] says what a site
+//! The site's name, slogan, email address (where replies to its mail go),
+//! front page, `llms.txt` text and privacy notice, with the notice's label. [`read`] says what a site
 //! has and what it inherits from the network, and [`save`] checks and stores
 //! a change for one site, by its id. The screen on a site's own host
 //! (`routes::admin_site_settings`) and the tools `site_settings_get` and
@@ -29,10 +29,13 @@ use uuid::Uuid;
 use crate::audit::{SecurityEvent, SecurityEventKind};
 use crate::i18n::UiMessage;
 use crate::models::SiteConfig;
-use crate::models::site_config::{LLMS_TXT_KEY, bump_for_key, purge_for_key};
+use crate::models::site_config::{
+    LLMS_TXT_KEY, PRIVACY_NOTICE_KEY, PRIVACY_NOTICE_VERSION_KEY, bump_for_key, purge_for_key,
+};
 use crate::models::tenant::DEFAULT_TENANT_ID;
 // These values reach the headers of the site's mail.
 use crate::services::email::has_control;
+use crate::services::privacy_notice;
 use crate::state::AppState;
 
 /// The permission that changes a site's own settings, on its own host. Every
@@ -55,7 +58,15 @@ const MAIL_KEY: &str = "site_mail";
 const FRONT_PAGE_KEY: &str = "site_front_page";
 
 /// The keys [`save`] writes.
-const KEYS: [&str; 5] = [NAME_KEY, SLOGAN_KEY, MAIL_KEY, FRONT_PAGE_KEY, LLMS_TXT_KEY];
+const KEYS: [&str; 7] = [
+    NAME_KEY,
+    SLOGAN_KEY,
+    MAIL_KEY,
+    FRONT_PAGE_KEY,
+    LLMS_TXT_KEY,
+    PRIVACY_NOTICE_KEY,
+    PRIVACY_NOTICE_VERSION_KEY,
+];
 
 /// The name an install that never stored one shows.
 const DEFAULT_NAME: &str = "Trovato";
@@ -88,6 +99,12 @@ pub struct SiteSettings {
     pub front_page: String,
     /// The text served at /llms.txt, or empty for none. Never inherited.
     pub llms_txt: String,
+    /// Where the site's privacy notice is, or empty for none. Never
+    /// inherited.
+    pub privacy_notice: String,
+    /// The label of the notice's present text, or empty for none. Never
+    /// inherited.
+    pub privacy_notice_version: String,
 }
 
 /// The rows of [`KEYS`] a site holds and the network's.
@@ -166,6 +183,8 @@ pub async fn read(pool: &PgPool, site: Uuid) -> Result<SiteSettings> {
         site_mail: stored.setting(MAIL_KEY),
         front_page: own(FRONT_PAGE_KEY),
         llms_txt: own(LLMS_TXT_KEY),
+        privacy_notice: own(PRIVACY_NOTICE_KEY),
+        privacy_notice_version: own(PRIVACY_NOTICE_VERSION_KEY),
     })
 }
 
@@ -228,14 +247,25 @@ pub async fn front_page_problem(
             "Front page must be a path on this site, beginning with \"/\" (for example /blog).",
         ));
     }
-    let status = state.front_page().probe(state, site, path).await?;
-    matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE).then(|| {
+    let status = missing_here(state, site, path).await?;
+    Some(
         UiMessage::new(
             "Front page {front_page} does not resolve: this site answers {status} there.",
         )
         .arg("front_page", path)
-        .arg("status", status.to_string())
-    })
+        .arg("status", status.to_string()),
+    )
+}
+
+/// The status `site` answers `path` with when that says there is no such
+/// page; `None` for a path that resolves.
+pub(crate) async fn missing_here(
+    state: &AppState,
+    site: Option<Uuid>,
+    path: &str,
+) -> Option<StatusCode> {
+    let status = state.front_page().probe(state, site, path).await?;
+    matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE).then_some(status)
 }
 
 /// The `llms.txt` text to store: a browser posts a textarea with `\r\n` line
@@ -281,6 +311,16 @@ pub struct Changes {
     /// The text served at /llms.txt. null or an empty string for none.
     #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub llms_txt: Change,
+    /// Where the site's privacy notice is: a path beginning with "/", which
+    /// must exist on this site, or an address beginning with https://. Every
+    /// page then links it. null or an empty string for none.
+    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub privacy_notice: Change,
+    /// A short label for the notice's present text, such as "January 2027",
+    /// at most 64 characters. Change it when the notice changes: the time is
+    /// kept. null or an empty string for none.
+    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub privacy_notice_version: Change,
 }
 
 impl Changes {
@@ -305,6 +345,15 @@ impl Changes {
         }
         if let Some(text) = &self.llms_txt {
             changes.push((LLMS, text.as_deref().and_then(llms_txt_to_store)));
+        }
+        if let Some(notice) = &self.privacy_notice {
+            changes.push((NOTICE, notice.as_ref().map(trimmed).and_then(not_empty)));
+        }
+        if let Some(label) = &self.privacy_notice_version {
+            changes.push((
+                NOTICE_VERSION,
+                label.as_ref().map(trimmed).and_then(not_empty),
+            ));
         }
         changes
     }
@@ -352,6 +401,16 @@ const LLMS: Field = Field {
     key: LLMS_TXT_KEY,
     words: "llms.txt text",
 };
+const NOTICE: Field = Field {
+    input: "privacy_notice",
+    key: PRIVACY_NOTICE_KEY,
+    words: "privacy notice",
+};
+const NOTICE_VERSION: Field = Field {
+    input: "privacy_notice_version",
+    key: PRIVACY_NOTICE_VERSION_KEY,
+    words: "privacy notice label",
+};
 
 /// What is wrong with one field of a [`Changes`].
 #[derive(Debug, Clone)]
@@ -397,6 +456,10 @@ pub async fn problems(state: &AppState, site: Uuid, changes: &Changes) -> Vec<Pr
                 })
                 .map(UiMessage::new),
             FRONT_PAGE_KEY => front_page_problem(state, Some(site), &value).await,
+            PRIVACY_NOTICE_KEY => privacy_notice::problem(state, Some(site), &value).await,
+            PRIVACY_NOTICE_VERSION_KEY => {
+                privacy_notice::version_problem(&value).map(UiMessage::new)
+            }
             _ => None,
         };
         if let Some(message) = message {
@@ -511,7 +574,7 @@ mod tests {
         assert_eq!(changes.names(), ["site name", "slogan"]);
     }
 
-    /// An emptied address, front page or text is no row; an emptied slogan is
+    /// An emptied address, front page, text or notice is no row; an emptied slogan is
     /// a slogan of nothing; an emptied name is refused.
     #[test]
     fn an_empty_value_means_what_its_field_says() {
@@ -522,11 +585,16 @@ mod tests {
             site_mail: empty(),
             front_page: empty(),
             llms_txt: empty(),
+            privacy_notice: empty(),
+            privacy_notice_version: empty(),
         };
         let values: Vec<Option<String>> =
             changes.normalized().into_iter().map(|(_, v)| v).collect();
         let nothing = Some(String::new());
-        assert_eq!(values, [nothing.clone(), nothing, None, None, None]);
+        assert_eq!(
+            values,
+            [nothing.clone(), nothing, None, None, None, None, None]
+        );
         assert!(name_problem("").is_some());
         assert!(slogan_problem("").is_none());
     }

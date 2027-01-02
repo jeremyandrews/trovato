@@ -341,19 +341,38 @@ impl SiteConfig {
         if key == "ai_providers" && tenant_id != crate::models::tenant::DEFAULT_TENANT_ID {
             crate::services::ai_provider::check_site_providers(&value)?;
         }
-        sqlx::query(
+        // Another label of the privacy notice than the one held records when,
+        // in the statement that stores it; a first label records nothing.
+        let sql = if key == PRIVACY_NOTICE_VERSION_KEY {
+            r#"
+            WITH held AS (
+                SELECT value FROM site_config WHERE tenant_id = $1 AND key = $2
+            ), changed AS (
+                INSERT INTO site_config (tenant_id, key, value, updated)
+                SELECT $1, 'privacy_notice_changed',
+                       to_jsonb(extract(epoch FROM NOW())::bigint), NOW()
+                FROM held WHERE held.value <> $3
+                ON CONFLICT (tenant_id, key)
+                DO UPDATE SET value = EXCLUDED.value, updated = NOW()
+            )
+            INSERT INTO site_config (tenant_id, key, value, updated)
+            VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (tenant_id, key) DO UPDATE SET value = $3, updated = NOW()
+            "#
+        } else {
             r#"
             INSERT INTO site_config (tenant_id, key, value, updated)
             VALUES ($1, $2, $3, NOW())
             ON CONFLICT (tenant_id, key) DO UPDATE SET value = $3, updated = NOW()
-            "#,
-        )
-        .bind(tenant_id)
-        .bind(key)
-        .bind(value)
-        .execute(executor)
-        .await
-        .context("failed to set site config")?;
+            "#
+        };
+        sqlx::query(sql)
+            .bind(tenant_id)
+            .bind(key)
+            .bind(value)
+            .execute(executor)
+            .await
+            .context("failed to set site config")?;
 
         Ok(())
     }
@@ -463,29 +482,28 @@ impl SiteConfig {
         executor: E,
         key: &str,
     ) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM site_config WHERE key = $1 AND tenant_id = $2")
-            .bind(key)
-            .bind(crate::models::tenant::DEFAULT_TENANT_ID)
-            .execute(executor)
-            .await
-            .context("failed to delete site config")?;
-
-        Ok(result.rows_affected() > 0)
+        Self::delete_own_in(executor, key, crate::models::tenant::DEFAULT_TENANT_ID).await
     }
 
     /// [`Self::delete_in`] for a hosted site's own row, so the site shows
-    /// what it inherits again, or nothing.
+    /// what it inherits again, or nothing. The time the privacy notice changed
+    /// goes with its label.
     pub(crate) async fn delete_own_in<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         key: &str,
         tenant_id: uuid::Uuid,
     ) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM site_config WHERE key = $1 AND tenant_id = $2")
-            .bind(key)
+        let keys: &[&str] = if key == PRIVACY_NOTICE_VERSION_KEY {
+            &[PRIVACY_NOTICE_VERSION_KEY, PRIVACY_NOTICE_CHANGED_KEY]
+        } else {
+            &[key]
+        };
+        let result = sqlx::query("DELETE FROM site_config WHERE key = ANY($1) AND tenant_id = $2")
+            .bind(keys)
             .bind(tenant_id)
             .execute(executor)
             .await
-            .context("failed to delete a site's own config")?;
+            .context("failed to delete site config")?;
 
         Ok(result.rows_affected() > 0)
     }
@@ -666,13 +684,19 @@ impl SiteConfig {
         .context("failed to get the site configs shown here")?;
         let (own, network): (Vec<_>, Vec<_>) =
             rows.into_iter().partition(|(tenant, _, _)| *tenant == site);
-        // A venue is a place, the tiles given are a site's own record, and each
-        // site pays for its own AI: a site never shows the network's.
+        // A venue is a place, the tiles given are a site's own record, each
+        // site pays for its own AI, and each is its own controller, with its
+        // own privacy notice: a site never shows the network's.
         Ok(network
             .into_iter()
             .filter_map(|(_, key, value)| match key.as_str() {
                 "ai_switch" => Some((NETWORK_AI_SWITCH_KEY.to_string(), value)),
-                "venue" | PLACED_KEY | APART_KEY => None,
+                "venue"
+                | PLACED_KEY
+                | APART_KEY
+                | PRIVACY_NOTICE_KEY
+                | PRIVACY_NOTICE_VERSION_KEY
+                | PRIVACY_NOTICE_CHANGED_KEY => None,
                 key if AI_CONFIG_KEYS.contains(&key) => None,
                 _ => Some((key, value)),
             })
@@ -682,9 +706,27 @@ impl SiteConfig {
 }
 
 /// The settings a site's own pages show from the site's own row when it has
-/// one ([`SiteConfig::all_shown_here`]): its name and slogan, and a venue
-/// theme's details (`theme::venue`).
-pub const SITE_SHOWN_KEYS: &[&str] = &["site_name", "site_slogan", "venue"];
+/// one ([`SiteConfig::all_shown_here`]): its name and slogan, a venue
+/// theme's details (`theme::venue`) and its privacy notice.
+pub const SITE_SHOWN_KEYS: &[&str] = &[
+    "site_name",
+    "site_slogan",
+    "venue",
+    PRIVACY_NOTICE_KEY,
+    PRIVACY_NOTICE_VERSION_KEY,
+    PRIVACY_NOTICE_CHANGED_KEY,
+];
+
+/// Where a site's privacy notice is: a path on the site or an `https`
+/// address (`services::privacy_notice`). Each site's own or none.
+pub const PRIVACY_NOTICE_KEY: &str = "privacy_notice";
+
+/// The label the site's owner gave the notice's present text.
+pub const PRIVACY_NOTICE_VERSION_KEY: &str = "privacy_notice_version";
+
+/// When [`PRIVACY_NOTICE_VERSION_KEY`] last changed from one label to
+/// another, in Unix seconds. [`SiteConfig`] writes it with the label.
+pub const PRIVACY_NOTICE_CHANGED_KEY: &str = "privacy_notice_changed";
 
 /// Every AI setting. Each is the current site's own row, read and written
 /// ([`SiteConfig::get_own_here`]): a hosted site with none has the setting's
@@ -713,7 +755,7 @@ pub const NETWORK_AI_SWITCH_KEY: &str = "ai_switch@network";
 ///
 /// An import and export rule, not a write right: the theme screens' writers
 /// may still write only [`SITE_ROLE_KEYS`] and [`SITE_ROLE_KEY_PREFIXES`]. A
-/// site's owner changes the first five here through
+/// site's owner changes the first seven here through
 /// [`crate::services::site_settings`], whose own permission decides who may
 /// (BG146); widening the role list would let the theme screens set them.
 pub const SITE_CONFIG_KEYS: &[&str] = &[
@@ -722,6 +764,8 @@ pub const SITE_CONFIG_KEYS: &[&str] = &[
     "site_mail",
     "site_front_page",
     LLMS_TXT_KEY,
+    PRIVACY_NOTICE_KEY,
+    PRIVACY_NOTICE_VERSION_KEY,
     "venue",
     // Its AI settings, but not its switch: that is changed on the site, where
     // who turned AI off and why is recorded.
