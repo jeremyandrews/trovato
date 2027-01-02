@@ -236,8 +236,8 @@ A site may give comments fields of its own
 
 `CommentService` is a thin layer over these operations for the routes, the
 moderation screen, mail and votes. `comment`, the name of the table comments
-were in, is a view with its columns that refuses every write. The search vector
-of an item holds the words of the comments a visitor of it sees. See part 9 of
+were in, is a view with its columns that refuses every write. Each
+comment has a search entry of its own, by which a search finds its item. See part 9 of
 [everything-is-an-item.md](everything-is-an-item.md#comments-as-items).
 
 ### Tag items
@@ -652,9 +652,10 @@ of checks (`unique_check::may_start`); the previous release does not, and is
 refused. `Writer::Replace` is a whole definition (config import, a template), in
 which a missing `unique` stops a check; `Writer::Keep` changes a part (the admin,
 a plugin's declaration) and leaves one alone, unless the write names the field
-as one not to be unique (`unique_check::stop_with_write`, the cleared box). An import that says the same again
-goes on with the check that runs, and starts one that found duplicates over; a
-plugin that declares the same at each boot does neither.
+as one not to be unique (`unique_check::stop_with_write`, the cleared box).
+An import that says the same again goes on with the check that runs, and starts
+one that found duplicates over; a plugin that declares the same at each boot
+does neither.
 
 - *The walk.* Jobs of the kernel's queue `__kernel_unique_check`, run by cron and
   the queue runner. Each takes the items of the type in the order of
@@ -1086,7 +1087,9 @@ row until a publish.
 - **A deletion** is a `stage_deletion` row (`stage_id`, `entity_type`,
   `entity_id`, `deleted_at`, `deleted_by`). The item is not removed until the
   publish, and discarding the row undoes it. Aliases and menu links record
-  deletions the same way.
+  deletions the same way. The undo of a publish that made a menu link records the
+  link with its translations as they were: one added or published on Live since is a
+  conflict, as it is for an item. A draft over published words is not.
 - **An address** changed in a stage is the stage's pending revision's value
   (`item_revision.alias`), a `url_alias` row of the item on the stage, and a
   deletion record of the item's Live row. The stage's lookup reads its own

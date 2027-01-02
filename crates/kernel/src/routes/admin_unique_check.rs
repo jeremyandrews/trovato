@@ -283,7 +283,7 @@ async fn answer(
         // It ended, or somebody else was first: the page says how it is.
         Err(crate::tools::ToolError::NotFound { .. }) => {}
         // Somebody saves many items: nothing was changed, and this says to try again.
-        Err(crate::tools::ToolError::Conflict { .. }) => {
+        Err(crate::tools::ToolError::Unavailable { .. }) => {
             flash::set(
                 session,
                 flash::Level::Warning,

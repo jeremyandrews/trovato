@@ -36,6 +36,7 @@ use uuid::Uuid;
 use super::kind::{COMMENT_CODE, translatable};
 use super::translation_drafts::Asked;
 use super::{ItemTranslation, TranslationRefused};
+use crate::menu::entries::storable;
 use crate::models::Item;
 
 /// The key of a translation's `fields` that holds the words of a field that is
@@ -1046,8 +1047,24 @@ pub fn refusal(
         Some(TranslationRefused::LongTitle)
     } else if !(fields.is_object() || fields.is_null()) {
         Some(TranslationRefused::Fields)
+    } else if !storable(title) {
+        Some(TranslationRefused::UnstorableTitle)
+    } else if !all_storable(fields) {
+        Some(TranslationRefused::UnstorableFields)
     } else {
         None
+    }
+}
+
+/// Whether the database can hold every name and every text in `value`.
+fn all_storable(value: &Value) -> bool {
+    match value {
+        Value::String(text) => storable(text),
+        Value::Array(values) => values.iter().all(all_storable),
+        Value::Object(values) => values
+            .iter()
+            .all(|(name, value)| storable(name) && all_storable(value)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
     }
 }
 
@@ -1145,6 +1162,24 @@ mod tests {
             (
                 ask(Some(&page), true, "it", "T", json!(["a"])),
                 Some(TranslationRefused::Fields),
+            ),
+            (
+                ask(Some(&page), true, "it", "T\0", json!({})),
+                Some(TranslationRefused::UnstorableTitle),
+            ),
+            (
+                ask(
+                    Some(&page),
+                    true,
+                    "it",
+                    "T",
+                    json!({ "a": [{ "b": "\0" }] }),
+                ),
+                Some(TranslationRefused::UnstorableFields),
+            ),
+            (
+                ask(Some(&page), true, "it", "T", json!({ "a": { "\0": 1 } })),
+                Some(TranslationRefused::UnstorableFields),
             ),
             (ask(Some(&page), true, "it", "T", json!({})), None),
             (ask(Some(&page), true, "it", "T", Value::Null), None),

@@ -1634,7 +1634,7 @@ async fn restore_type_submit(
         Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
-    let output = match super::web_tool::run(
+    match super::web_tool::run(
         &state,
         user.id,
         content_type_ops::CONTENT_TYPE_RESTORE,
@@ -1642,20 +1642,15 @@ async fn restore_type_submit(
     )
     .await
     {
-        Ok(output) => output,
+        Ok(_) => {}
         Err(error @ crate::tools::ToolError::Internal) => {
             return super::web_tool::failure(&error, "The content type could not be put back.");
         }
         Err(error) => {
             return super::web_tool::refusal(&error, "You cannot put this content type back.");
         }
-    };
-    admin_form::submitted(&state, &user, &form_state, &posted).await;
-    if output.get("reindexed") == Some(&serde_json::Value::Bool(false)) {
-        return render_server_error(
-            "The content type was put back, but the search index could not be rebuilt.",
-        );
     }
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
     super::flash::set(
         &session,
         super::flash::Level::Status,
@@ -4171,8 +4166,10 @@ impl SearchPageForms {
     }
 }
 
-/// [`require_type_admin`] of the search settings of `type_name`. No profile is searched, so
-/// the site's profiles have none.
+/// [`require_type_admin`] for a page on how the items of `type_name` are searched, which
+/// a comment type has none of: a comment is found by all it says alike, and as its
+/// item, whose type has the switch and the boost. Nor have the site's profiles: no profile
+/// is searched.
 async fn require_search_admin(
     state: &AppState,
     session: &Session,
@@ -4181,7 +4178,11 @@ async fn require_search_admin(
     if type_name == PROFILE_TYPE {
         return Err(render_not_found());
     }
-    require_type_admin(state, session, Some(type_name)).await
+    let user = require_type_admin(state, session, Some(type_name)).await?;
+    if is_comment_type(state, type_name) {
+        return Err(render_not_found());
+    }
+    Ok(user)
 }
 
 /// Manage search field configuration for a content type.

@@ -647,7 +647,10 @@ fn field_access_set() -> Tool {
             // once is repaired by saving again. Once no field is limited to see,
             // nothing marks a rebuild that failed: the index then leaves out
             // more than it should, never less.
-            let touches_view = limits.iter().any(|(_, l)| l.view)
+            // A comment's entry was made again with the limits, in their transaction.
+            let of_comments = ctx.state.content_types().kind_of(&type_name)
+                == crate::content::kind::COMMENT_KIND;
+            let touches_view = !of_comments && limits.iter().any(|(_, l)| l.view)
                 || fields
                     .iter()
                     .any(|f| FieldLimits::from_settings(&f.settings).view);
@@ -796,8 +799,8 @@ struct ContentTypeRestoreOutput {
     /// The fields the site had added, which the type no longer has. Items keep
     /// the values they hold in them.
     fields_removed: Vec<String>,
-    /// False when the type was put back but the search index could not be
-    /// rebuilt for its items.
+    /// Always true: the search index follows in the same write, which changes
+    /// nothing when that fails.
     reindexed: bool,
 }
 
@@ -853,18 +856,11 @@ fn content_type_restore() -> Tool {
             ctx.state.items().flush_field_access_cache();
             crate::cache::generation::bump(crate::cache::generation::CacheKind::FieldAccess);
             ctx.state.reconcile_field_indexes();
-            let reindexed = match ctx.state.search().reindex_own_type(&type_name).await {
-                Ok(_) => true,
-                Err(e) => {
-                    tracing::error!(error = %e, content_type = %type_name, "failed to reindex a type put back");
-                    false
-                }
-            };
             tracing::info!(log_type = "config", user_id = %ctx.user.id, content_type = %type_name, "content type put back as shipped");
             Ok(ContentTypeRestoreOutput {
                 content_type: type_name,
                 fields_removed,
-                reindexed,
+                reindexed: true,
             })
         },
     )
@@ -896,7 +892,9 @@ fn content_type_restore() -> Tool {
 /// [`Busy`] as what the caller may do about it, and anything else as internal.
 fn busy_or_internal(error: anyhow::Error) -> ToolError {
     if error.is::<Busy>() {
-        return ToolError::conflict(Busy.to_string(), None);
+        return ToolError::Unavailable {
+            message: Busy.to_string(),
+        };
     }
     internal(error)
 }

@@ -30,6 +30,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use common::{TestApp, grant_via_role, run_test, user_id_of, username};
+use trovato_kernel::group::{GroupType, GroupVisibility};
 use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::tap::UserContext;
@@ -1100,7 +1101,9 @@ fn a_tile_placement_write_purges_the_site() {
 }
 
 /// A tile can be on any page, so a page a CDN holds in Italian is cleared when
-/// the tile's Italian words are saved, saved again and taken off the site.
+/// the tile's Italian words are saved, saved again and taken off the site. So can a
+/// menu, which names a page in a group to who may see it: a change of a type of group
+/// clears them too.
 #[test]
 fn a_translation_of_a_tile_purges_the_site() {
     run_test(async {
@@ -1148,6 +1151,7 @@ fn a_translation_of_a_tile_purges_the_site() {
             ("a first save", Some("Orari")),
             ("other words", Some("Orario")),
             ("off the site", None),
+            ("a type of group", None),
         ] {
             trovato_kernel::edge_cache::drain_now_with(&dispatcher, &app.db).await;
             cron.drain_plugin_queues()
@@ -1160,6 +1164,22 @@ fn a_translation_of_a_tile_purges_the_site() {
                         .translate(tile, "it", title, &serde_json::json!({}), &admin())
                         .await
                         .expect("translate the tile");
+                }
+                None if write == "a type of group" => {
+                    let name = format!("bg15w_{}", &Uuid::now_v7().simple().to_string()[20..]);
+                    app.cleanup_content_type_on_exit(&name);
+                    let groups = app.state.groups();
+                    groups
+                        .save_type(&GroupType::new(&name, "Farmers", GroupVisibility::Private))
+                        .await
+                        .expect("save a type of group");
+                    let pool = app.db.clone();
+                    common::defer_cleanup(move || async move {
+                        let _ = sqlx::query("DELETE FROM group_type WHERE machine_name = $1")
+                            .bind(name)
+                            .execute(&pool)
+                            .await;
+                    });
                 }
                 None => assert!(
                     items

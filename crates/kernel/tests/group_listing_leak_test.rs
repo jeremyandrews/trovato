@@ -420,6 +420,12 @@ fn a_private_group_item_never_leaks_through_a_listing() {
                 Uuid::nil(),
             )
             .await;
+        // Said on it, and on the public one.
+        let said = format!("said{secret_word}");
+        for host in [public, private] {
+            let seed = common::comments::Seed::new(host, Uuid::nil(), &said);
+            seed.store(&app.db).await;
+        }
         groups
             .add_content(group, private)
             .await
@@ -445,6 +451,9 @@ fn a_private_group_item_never_leaks_through_a_listing() {
             let (ids, total) = search(app, ctx, &secret_word).await;
             assert!(ids.is_empty(), "{who} finds the private word");
             assert_eq!(total, 0, "{who} counts the private word");
+            let (ids, total) = search(app, ctx, &said).await;
+            assert_eq!(ids, BTreeSet::from([public]), "{who}, by the comments");
+            assert_eq!(total, 1, "{who}, by the comments");
 
             let (status, body) =
                 get(app, &format!("/api/v1/search?q={secret_word}"), cookies).await;
@@ -527,6 +536,9 @@ fn a_private_group_item_never_leaks_through_a_listing() {
         let (ids, total) = search(app, &member, &q).await;
         assert_eq!(ids, BTreeSet::from([public, private]), "member search");
         assert_eq!(total, 2, "member search total");
+        let (ids, total) = search(app, &member, &said).await;
+        assert_eq!(ids, BTreeSet::from([public, private]), "by the comments");
+        assert_eq!(total, 2, "member, by the comments");
         let (_, body) = get(
             app,
             &format!("/api/v1/items?type={}&per_page=100", fx.doc()),

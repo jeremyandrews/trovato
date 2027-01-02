@@ -2588,6 +2588,9 @@ impl AppState {
                     warn!(error = %e, "failed to reload per site plugin enabling after a bump");
                     return false;
                 }
+                // The words of a menu are the content translation plugin's. After the
+                // reload: menus that began to load with the old plugins are not kept.
+                crate::menu::clear_local_config_menus();
                 // The cached `tap_field_access` answers came from the plugins
                 // a site ran then. Their keys carry the snapshot's epoch, so
                 // none is read again; this frees them.
