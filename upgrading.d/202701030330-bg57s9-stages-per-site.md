@@ -27,7 +27,7 @@ references and pending changes, and each batch committed by itself. Three steps 
 statement or one transaction each, whatever their size: what items on Live still hold for a
 stage, the publish records, and the last step, which waits for the saves under way and holds
 new ones back while it looks for leftovers (0.1 seconds with 100,000 items). It goes on where
-it stopped if it is interrupted, and it took 11 seconds for 100 sites with 100,000 items in
+it stopped if it is interrupted, and it took 10 seconds for 100 sites with 100,000 items in
 one stage.
 
 It needs no downtime. The release before can go on serving and saving: what it saves for a
@@ -39,6 +39,18 @@ staged change of a page on Live whose address is set back to the one on Live in 
 its staged address: set it again afterwards. Once
 the migration is done, a save of the release before from a form that was opened earlier and
 names a network stage is refused.
+
+**What earlier releases left** goes through as it is. Two pages of a site at one address, one
+on Live and one staged, keep it both, and the stage's review reports the conflict as it does
+today. A menu link under one of another stage stays there, and a publish holds it back until
+you give it another parent. A `workflow.editorial` that cannot be read is no workflow, as it is
+for the kernel. A tag that somebody made a stage of by hand on one site becomes the main site's,
+and a copy of a stage that is public while Live is not is internal.
+
+**If it waits:** the first and the last step need every table of content for a moment. Behind a
+long transaction, such as an import or a session somebody left open, they wait and keep no save
+waiting, and the log says every half minute which process holds what. End that process or wait
+for it.
 
 **Going back to the release before** needs no step. It lists the stages of every site
 together on the main site, a site's own under a generated name (`s_` and 32 letters and

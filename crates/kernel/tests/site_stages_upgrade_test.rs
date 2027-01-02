@@ -243,7 +243,8 @@ async fn strays(pool: &PgPool) -> i64 {
         "SELECT count(*) FROM ( \
             SELECT stage_id, tenant_id FROM item \
             UNION ALL SELECT stage_id, tenant_id FROM url_alias \
-            UNION ALL SELECT stage_id, tenant_id FROM item_revision \
+            UNION ALL SELECT r.stage_id, i.tenant_id FROM item_revision r \
+                JOIN item i ON i.id = r.item_id \
             UNION ALL SELECT stage_id, tenant_id FROM item_reference \
             UNION ALL SELECT stage_id, tenant_id FROM item_unique \
             UNION ALL SELECT p.stage_id, i.tenant_id FROM stage_item_revision p \
@@ -1430,5 +1431,866 @@ fn a_site_gets_every_stage_the_editorial_workflow_names() {
             .map(|s| s.0)
             .collect();
         assert_eq!(names, ["curated", "incoming", "review"]);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// What earlier releases left behind
+// ---------------------------------------------------------------------------
+
+/// `sql` on `table` as an earlier release, or a statement by hand, could run it: without
+/// the triggers that came since.
+async fn as_before(pool: &PgPool, table: &str, sql: &str, ids: &[Uuid], words: &[&str]) {
+    let mut tx = pool.begin().await.unwrap();
+    let triggers = |on: &str| format!("ALTER TABLE {table} {on} TRIGGER USER");
+    run(&mut tx, &(triggers("DISABLE")), &[], &[]).await;
+    run(&mut tx, sql, ids, words).await;
+    run(&mut tx, &(triggers("ENABLE")), &[], &[]).await;
+    tx.commit().await.unwrap();
+}
+
+/// Each row that names a stage, with the network's stage it is in, or was, and the whole
+/// row: the same before and after the upgrade. And the claims, and what hangs under what.
+async fn every_row(pool: &PgPool, upgraded: bool) -> Vec<String> {
+    let of = |stage: &str| {
+        if upgraded {
+            format!(
+                "COALESCE((SELECT copied_from FROM site_stage WHERE tag_id = {stage}), {stage})::text"
+            )
+        } else {
+            format!("{stage}::text")
+        }
+    };
+    let mut rows = vec![];
+    for (table, stage, minus) in [
+        ("item", "stage_id", "search_vector"),
+        ("item_revision", "stage_id", ""),
+        ("item_reference", "stage_id", ""),
+        ("item_unique", "stage_id", ""),
+        ("url_alias", "stage_id", ""),
+        ("stage_item_revision", "stage_id", ""),
+        ("stage_deletion", "stage_id", ""),
+        ("config_stage_association", "stage_id", ""),
+        ("stage_retired_copy_translation", "stage_id", ""),
+        ("file_managed", "media_stage_id", ""),
+    ] {
+        let found: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT '{table} ' || COALESCE({}, 'none') || ' ' || \
+                 (to_jsonb(x) - '{stage}' - '{minus}')::text FROM {table} x",
+            of(&format!("x.{stage}"))
+        )))
+        .fetch_all(pool)
+        .await
+        .unwrap_or_else(|e| panic!("read {table}: {e}"));
+        rows.extend(found);
+    }
+    rows.sort();
+    rows
+}
+
+/// Rows of a hosted site that are in a stage of the network still. A deletion record of a
+/// kind nothing knows is no site's.
+async fn left_behind(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT x.what FROM ( \
+            SELECT 'item ' || id AS what, stage_id, tenant_id FROM item \
+            UNION ALL SELECT 'address ' || id, stage_id, tenant_id FROM url_alias \
+            UNION ALL SELECT 'version ' || r.id, r.stage_id, i.tenant_id FROM item_revision r \
+                JOIN item i ON i.id = r.item_id \
+            UNION ALL SELECT 'reference ' || source_id, stage_id, tenant_id FROM item_reference \
+            UNION ALL SELECT 'value ' || value_key, stage_id, tenant_id FROM item_unique \
+            UNION ALL SELECT 'file ' || id, media_stage_id, tenant_id FROM file_managed \
+            UNION ALL SELECT 'change ' || p.item_id, p.stage_id, i.tenant_id \
+                FROM stage_item_revision p JOIN item i ON i.id = p.item_id \
+            UNION ALL SELECT 'deletion ' || d.entity_id, d.stage_id, i.tenant_id \
+                FROM stage_deletion d JOIN item i ON replace(i.id::text, '-', '') = \
+                    lower(replace(d.entity_id, '-', '')) AND d.entity_type = 'item' \
+            UNION ALL SELECT 'configuration ' || a.entity_id, a.stage_id, r.tenant_id \
+                FROM config_stage_association a JOIN config_revision r ON r.id = a.target_revision_id \
+            UNION ALL SELECT 'copy ' || c.copy_id, c.stage_id, i.tenant_id \
+                FROM stage_retired_copy_translation c JOIN item i ON i.id = c.original_id) x \
+         JOIN category_tag t ON t.id = x.stage_id \
+         WHERE t.tenant_id <> x.tenant_id AND t.id <> $1 ORDER BY 1",
+    )
+    .bind(LIVE)
+    .fetch_all(pool)
+    .await
+    .expect("look for what was left behind")
+}
+
+/// A link under one of another stage, the one it hangs under, and a staged page whose
+/// address Live gives to another.
+struct Old {
+    hanging: Uuid,
+    above: Uuid,
+    unclaimed: Uuid,
+}
+
+/// One row of each kind an earlier release could leave, on `was`, in `curated`, `incoming`
+/// and the stage whose settings are `lost`. `other` is another site.
+async fn old_rows(
+    pool: &PgPool,
+    was: &Was,
+    other: &Was,
+    [curated, incoming, lost]: [Uuid; 3],
+    name: &str,
+) -> Old {
+    fill(pool, was, curated, name).await;
+    let (live, _) = item(pool, was, LIVE, &format!("{name} welcome")).await;
+    alias(pool, was, LIVE, live, "/welcome").await;
+    let mut staged = vec![];
+    for (stage, path) in [
+        // Two pages at one address, one on Live, one staged, and two in two stages
+        // (20270102015808 keeps both and gives one the claim).
+        (curated, "/welcome"),
+        (curated, "/twice"),
+        (incoming, "/twice"),
+        // An address nobody claims: a save of the release before the claims took it away.
+        (curated, "/unclaimed"),
+        // What a stage without its settings holds (UPGRADING.md, "whose stage row is missing").
+        (lost, "/lost"),
+    ] {
+        let (id, _) = item(pool, was, stage, &format!("{name} {path}")).await;
+        as_before(
+            pool,
+            "url_alias",
+            "INSERT INTO url_alias (id, source, alias, language, stage_id, created, tenant_id, item_id) \
+             VALUES (gen_random_uuid(), '/item/' || $1[1], $2[1], 'en', $1[2], 7, $1[3], $1[1])",
+            &[id, stage, was.tenant],
+            &[path],
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO item_reference (target_id, source_id, field, stage_id, \
+                 source_live_published, tenant_id) VALUES ($1, $2, 'field_related', $3, FALSE, $4)",
+        )
+        .bind(live)
+        .bind(id)
+        .bind(stage)
+        .bind(was.tenant)
+        .execute(pool)
+        .await
+        .unwrap();
+        staged.push(id);
+    }
+    sqlx::query(
+        "INSERT INTO item_unique (tenant_id, item_type, field, value_key, item_id, stage_id) \
+         SELECT tenant_id, '*', 'alias:en', 'v:' || alias, item_id, stage_id FROM url_alias \
+         WHERE alias = '/twice' AND tenant_id = $1 AND stage_id = $2",
+    )
+    .bind(was.tenant)
+    .bind(incoming)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Versions from before a version named its site: the column said the main site's. One
+    // is the item's current one, one is pending, one is history.
+    for of in &staged[..2] {
+        as_before(
+            pool,
+            "item_revision",
+            "UPDATE item_revision SET tenant_id = $1[2] WHERE item_id = $1[1] AND $2 IS NOT NULL",
+            &[*of, MAIN],
+            &[],
+        )
+        .await;
+    }
+    let (changed, base) = item(pool, was, LIVE, &format!("{name} long pending")).await;
+    let pending = version(pool, was, changed, Some(incoming), "pending").await;
+    let long_ago = version(pool, was, changed, Some(curated), "published long ago").await;
+    // A version whose stage is gone, and one of a stage that says no stage.
+    version(
+        pool,
+        was,
+        changed,
+        Some(Uuid::now_v7()),
+        "of a stage that is gone",
+    )
+    .await;
+    let of_none = version(pool, was, changed, None, "says Live").await;
+    as_before(
+        pool,
+        "item_revision",
+        "UPDATE item_revision SET tenant_id = $1[1] WHERE id = ANY ($1) AND $2 IS NOT NULL",
+        &[MAIN, pending, long_ago],
+        &[],
+    )
+    .await;
+    for (stage, revision) in [(incoming, pending), (curated, of_none)] {
+        sqlx::query(
+            "INSERT INTO stage_item_revision (stage_id, item_id, revision_id, base_revision_id, \
+                 staged_at) VALUES ($1, $2, $3, $4, 8)",
+        )
+        .bind(stage)
+        .bind(changed)
+        .bind(revision)
+        .bind(base)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    // Rows that name another site than their item, as one that changed site leaves them.
+    if was.tenant != MAIN && other.tenant != MAIN {
+        as_before(
+            pool,
+            "url_alias",
+            "INSERT INTO url_alias (id, source, alias, language, stage_id, created, tenant_id, item_id) \
+             VALUES (gen_random_uuid(), '/item/' || $1[1], $2[1], 'en', $1[2], 7, $1[3], $1[1])",
+            &[staged[0], curated, other.tenant],
+            &[&format!("/moved-{name}")],
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO item_reference (target_id, source_id, field, stage_id, \
+                 source_live_published, tenant_id) VALUES ($1, $2, 'field_moved', $3, FALSE, $4)",
+        )
+        .bind(live)
+        .bind(staged[0])
+        .bind(curated)
+        .bind(other.tenant)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO item_unique (tenant_id, item_type, field, value_key, item_id, stage_id) \
+             VALUES ($1, 'page', 'field_code', $2, $3, $4)",
+        )
+        .bind(other.tenant)
+        .bind(format!("v:moved {name}"))
+        .bind(staged[0])
+        .bind(curated)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    // Menu links under one of another stage (UPGRADING.md, "A menu link's parent is checked
+    // wherever a link is written"): of two stages, and of Live under a staged one.
+    let links: Vec<Uuid> = {
+        use common::menu_links::{Link, put};
+        let under = |stage, parent: Option<Uuid>, words: &str| Link {
+            stage_id: stage,
+            parent_id: parent,
+            ..Link::new(was.tenant, "main", "/somewhere", &format!("{name} {words}"))
+        };
+        let above = under(incoming, None, "above");
+        let hanging = under(curated, None, "hanging");
+        let on_live = under(LIVE, None, "on Live");
+        let beside = under(curated, Some(hanging.id), "beside");
+        let ids = vec![above.id, hanging.id, on_live.id];
+        put(pool, &[above, hanging, on_live, beside]).await;
+        ids
+    };
+    as_before(
+        pool,
+        "item",
+        "UPDATE item SET fields = fields || jsonb_build_object('parent', $1[1]) \
+         WHERE id IN ($1[2], $1[3]) AND $2 IS NOT NULL",
+        &[links[0], links[1], links[2]],
+        &[],
+    )
+    .await;
+
+    // A translation of a staged page, and a comment on it.
+    translation(pool, staged[1], curated, &format!("{name} in Italian")).await;
+    sqlx::query(
+        "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, stage_id, \
+             language, tenant_id, host_id, thread) \
+         VALUES ($1, 'comment', 'A comment', $2, 1, 7, 7, '{}', $3, 'en', $4, $5, '01')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(was.author)
+    .bind(curated)
+    .bind(was.tenant)
+    .bind(staged[1])
+    .execute(pool)
+    .await
+    .expect("store a comment");
+    // Deletions: of a thing that is gone, of an id written without its dashes, of a kind
+    // nothing knows.
+    let (going, _) = item(pool, was, LIVE, &format!("{name} going")).await;
+    for (kind, id) in [
+        ("item", Uuid::now_v7().to_string()),
+        ("item", going.simple().to_string().to_uppercase()),
+        ("tile", format!("no id of {name}")),
+        ("widget", going.to_string()),
+    ] {
+        sqlx::query(
+            "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) \
+             VALUES ($1, $2, $3, 9)",
+        )
+        .bind(curated)
+        .bind(kind)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    // Files, one of a stage that is gone; staged configuration; a retired copy's words.
+    for stage in [curated, Uuid::now_v7()] {
+        sqlx::query(
+            "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
+                 created, changed, tenant_id, media_stage_id) \
+             VALUES ($1, $2, 'a.png', 'local://' || $1::text, 'image/png', 1, 1, 7, 7, $3, $4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(was.author)
+        .bind(was.tenant)
+        .bind(stage)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let config = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO config_revision (id, entity_type, entity_id, data, created, tenant_id) \
+         VALUES ($1, 'variable', $2, '{}', 7, $3)",
+    )
+    .bind(config)
+    .bind(name)
+    .bind(was.tenant)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO config_stage_association (stage_id, entity_type, entity_id, target_revision_id) \
+         VALUES ($1, 'variable', $2, $3)",
+    )
+    .bind(curated)
+    .bind(name)
+    .bind(config)
+    .execute(pool)
+    .await
+    .unwrap();
+    for original in [live, Uuid::now_v7()] {
+        sqlx::query(
+            "INSERT INTO stage_retired_copy_translation (copy_id, original_id, stage_id, language, \
+                 title, fields) VALUES ($1, $2, $3, 'it', 'words', '{}')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(original)
+        .bind(curated)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    Old {
+        hanging: links[1],
+        above: links[0],
+        unclaimed: staged[0],
+    }
+}
+
+/// How the upgrade of [`what_earlier_releases_left_gets_through`] goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Way {
+    AtOnce,
+    StoppedBetweenFiles,
+    StoppedBetweenBatches,
+}
+
+/// One database with a row of every kind an earlier release, or a statement by hand, could
+/// leave that a rule of today would refuse: the upgrade gets through, changes nothing of
+/// them but the stage's name, and the rules hold for the next write.
+#[test]
+fn what_earlier_releases_left_gets_through() {
+    run_test(async {
+        for way in [
+            Way::AtOnce,
+            Way::StoppedBetweenFiles,
+            Way::StoppedBetweenBatches,
+        ] {
+            let db = scratch_db_migrated_before("s9_old_rows", BEFORE).await;
+            let pool = db.pool();
+            sqlx::query(
+                "INSERT INTO language (id, label, weight, is_default, direction) \
+                 VALUES ('it', 'Italian', 1, FALSE, 'ltr') ON CONFLICT DO NOTHING",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+            let curated = stage(pool, "curated", "internal", 0).await;
+            let incoming = stage(pool, "incoming", "internal", 1).await;
+            let lost = stage(pool, "lost", "internal", 2).await;
+            let (main, a, b) = (
+                site(pool, "main").await,
+                site(pool, "a").await,
+                site(pool, "b").await,
+            );
+            let mut old = vec![];
+            for (was, other, name) in [(&main, &a, "main"), (&a, &b, "a"), (&b, &a, "b")] {
+                old.push(old_rows(pool, was, other, [curated, incoming, lost], name).await);
+            }
+            // The stages themselves: one renamed from `live`, whose name another took, with
+            // the name its copy would have; one public in Live's place; one whose settings are
+            // gone; one a site made as a tag; one whose slug a tag of a site has.
+            for (id, sql) in [
+                (
+                    LIVE,
+                    "UPDATE stage_config SET machine_name = 'the_site', visibility = 'internal' WHERE tag_id = $1",
+                ),
+                (
+                    curated,
+                    "UPDATE stage_config SET machine_name = 'live', visibility = 'public' WHERE tag_id = $1",
+                ),
+                (
+                    incoming,
+                    "UPDATE stage_config SET machine_name = 'live_stage' WHERE tag_id = $1",
+                ),
+                (lost, "DELETE FROM stage_config WHERE tag_id = $1"),
+                (
+                    curated,
+                    "UPDATE category_tag SET slug = 'same' WHERE id = $1",
+                ),
+                (
+                    incoming,
+                    "UPDATE category_tag SET slug = 'other' WHERE id = $1",
+                ),
+            ] {
+                sqlx::query(sql).bind(id).execute(pool).await.unwrap();
+            }
+            for (tenant, slug) in [(a.tenant, "same"), (b.tenant, "other")] {
+                sqlx::query(
+                    "INSERT INTO category (tenant_id, id, label) VALUES ($1, 'stages', 'Stages') \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(tenant)
+                .execute(pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO category_tag (id, category_id, label, created, changed, slug, tenant_id) \
+                     VALUES ($1, 'stages', 'A tag', 1, 1, $2, $3)",
+                )
+                .bind(Uuid::now_v7())
+                .bind(slug)
+                .bind(tenant)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+            sqlx::query(
+                "WITH made AS (INSERT INTO category_tag (id, category_id, label, created, changed, slug, \
+                     tenant_id) VALUES ($1, 'stages', 'Of a', 1, 1, 'same', $2) RETURNING id) \
+                 INSERT INTO stage_config (tag_id, machine_name) SELECT id, 'of_a' FROM made",
+            )
+            .bind(Uuid::now_v7())
+            .bind(b.tenant)
+            .execute(pool)
+            .await
+            .unwrap();
+            // Publish records whose parts are no lists, and one that is.
+            for odd in [
+                json!(null),
+                json!({}),
+                json!("x"),
+                json!([null, 1, "x", {}]),
+            ] {
+                sqlx::query(
+                    "INSERT INTO stage_publish (id, stage_id, stage_label, started, finished, \
+                         fingerprint, resolution, plan, counts, items, groups, undo) \
+                     VALUES (gen_random_uuid(), $1, 'Curated', 1, 1, 'f', $2, $2, $2, $2, $2, $2)",
+                )
+                .bind(curated)
+                .bind(&odd)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+
+            let before = every_row(pool, false).await;
+            match way {
+                Way::AtOnce => {}
+                Way::StoppedBetweenFiles => {
+                    for file in ["site_stages", "site_stages_run", "site_stages_publishes"] {
+                        upgrade_to(pool, file).await;
+                        // A save of the release before from a form that names the old stage
+                        // turns the address it found to that stage again. It claimed nothing
+                        // before, and is not refused for it now.
+                        sqlx::query(
+                            "UPDATE url_alias SET stage_id = $1 WHERE alias = '/welcome' \
+                             AND stage_id <> $2 AND tenant_id = $3",
+                        )
+                        .bind(curated)
+                        .bind(LIVE)
+                        .bind(a.tenant)
+                        .execute(pool)
+                        .await
+                        .unwrap_or_else(|e| panic!("a save after {file}: {e}"));
+                    }
+                }
+                Way::StoppedBetweenBatches => {
+                    upgrade_to(pool, "site_stages").await;
+                    // Somebody holds one item of the site whose turn is last, and the process
+                    // that moves one item at a time dies waiting for it.
+                    let last = a.tenant.max(b.tenant);
+                    let mut hold = pool.begin().await.unwrap();
+                    let held: Uuid = sqlx::query_scalar(
+                        "SELECT id FROM item WHERE tenant_id = $1 AND stage_id = $2 AND kind = 0 \
+                         ORDER BY id DESC LIMIT 1 FOR UPDATE",
+                    )
+                    .bind(last)
+                    .bind(curated)
+                    .fetch_one(&mut *hold)
+                    .await
+                    .unwrap();
+                    let mut mover = pool.acquire().await.unwrap().detach();
+                    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                        .fetch_one(&mut mover)
+                        .await
+                        .unwrap();
+                    let moving = tokio::spawn(async move {
+                        sqlx::query("CALL stages_to_their_sites(1)")
+                            .execute(&mut mover)
+                            .await
+                    });
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                    loop {
+                        let others: i64 = sqlx::query_scalar(
+                            "SELECT count(*) FROM item WHERE stage_id = $1 AND tenant_id = $2 \
+                             AND kind = 0 AND id <> $3",
+                        )
+                        .bind(curated)
+                        .bind(last)
+                        .bind(held)
+                        .fetch_one(pool)
+                        .await
+                        .unwrap();
+                        if others == 0 {
+                            break;
+                        }
+                        assert!(!moving.is_finished(), "it ended: {:?}", moving.await);
+                        assert!(std::time::Instant::now() < deadline, "it moves the others");
+                        tokio::task::yield_now().await;
+                    }
+                    // By the role that signed in, which the sessions are of.
+                    let mut killer = pool.acquire().await.unwrap().detach();
+                    for sql in [
+                        "SET ROLE NONE".to_string(),
+                        format!("SELECT pg_terminate_backend({pid})"),
+                    ] {
+                        sqlx::query(sqlx::AssertSqlSafe(sql))
+                            .execute(&mut killer)
+                            .await
+                            .unwrap();
+                    }
+                    assert!(moving.await.unwrap().is_err(), "the mover died");
+                    hold.rollback().await.unwrap();
+                    assert!(!left_behind(pool).await.is_empty(), "it was not through");
+                }
+            }
+            upgrade(pool).await;
+
+            let after = every_row(pool, true).await;
+            let lost_rows: Vec<&String> = before.iter().filter(|r| !after.contains(r)).collect();
+            let new_rows: Vec<&String> = after.iter().filter(|r| !before.contains(r)).collect();
+            assert!(
+                lost_rows.is_empty() && new_rows.is_empty(),
+                "{way:?}: gone {lost_rows:#?}, new {new_rows:#?}"
+            );
+            assert_eq!(left_behind(pool).await, Vec::<String>::new(), "{way:?}");
+
+            // The rules are in force for what is written from now on.
+            for (was, old) in [&main, &a, &b].into_iter().zip(&old) {
+                let again = sqlx::query(
+                    "INSERT INTO url_alias (id, source, alias, language, stage_id, created, tenant_id) \
+                     SELECT gen_random_uuid(), '/item/' || $1, '/welcome-not', 'en', stage_id, 7, \
+                            tenant_id FROM item WHERE id = $1",
+                )
+                .bind(old.unclaimed)
+                .execute(pool)
+                .await;
+                again.expect("an address nobody has is free");
+                let taken = sqlx::query(
+                    "UPDATE url_alias SET alias = '/welcome' WHERE alias = '/welcome-not' AND tenant_id = $1",
+                )
+                .bind(was.tenant)
+                .execute(pool)
+                .await;
+                assert!(
+                    taken.is_err(),
+                    "{way:?}: an address somebody has is refused"
+                );
+                let moved: Result<_, sqlx::Error> = async {
+                    let mut tx = pool.begin().await?;
+                    sqlx::query(
+                        "UPDATE item SET fields = (fields - 'parent') || jsonb_build_object('_under', $2::uuid) \
+                         WHERE id = (SELECT id FROM item WHERE kind = 7 AND title LIKE '%beside' \
+                                     AND tenant_id = $1)",
+                    )
+                    .bind(was.tenant)
+                    .bind(old.above)
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await
+                }
+                .await;
+                assert!(
+                    moved.is_err(),
+                    "{way:?}: a link is not hung under one of another stage"
+                );
+                sqlx::query("UPDATE item SET title = title || ' ' WHERE id = $1")
+                    .bind(old.hanging)
+                    .execute(pool)
+                    .await
+                    .expect("what hangs so can still be edited");
+            }
+        }
+    });
+}
+
+/// A `workflow.editorial` the kernel cannot read is no workflow, and stops no upgrade.
+#[test]
+fn a_workflow_the_kernel_cannot_read_stops_no_upgrade() {
+    run_test(async {
+        let good = json!({ "from": "incoming", "to": "curated", "permission": "p" });
+        for (value, expected) in [
+            (json!({ "transitions": ["curated"] }), vec![]),
+            (json!({ "transitions": [null] }), vec![]),
+            (json!({ "transitions": null }), vec![]),
+            (json!({ "transitions": "curated" }), vec![]),
+            (json!({ "transitions": { "from": "curated" } }), vec![]),
+            (json!([]), vec![]),
+            (json!("curated"), vec![]),
+            (json!(null), vec![]),
+            // One that cannot be read spoils the others.
+            (json!({ "transitions": [good, 7] }), vec![]),
+            (
+                json!({ "transitions": [good, { "from": "review", "to": ["live"], "permission": "p" }] }),
+                vec![],
+            ),
+            (
+                json!({ "transitions": [good, { "from": "review", "to": "live" }] }),
+                vec![],
+            ),
+            // One that says nothing does not.
+            (
+                json!({ "transitions": [good, { "from": "review", "to": "review", "permission": "p" },
+                                        { "from": "review", "to": "live", "permission": " " },
+                                        { "from": "review", "to": "nowhere", "permission": "p" }] }),
+                vec!["curated", "incoming"],
+            ),
+            // As the kernel's reader takes it, by place.
+            (
+                json!({ "transitions": [["review", "curated", "p"]] }),
+                vec!["curated", "review"],
+            ),
+        ] {
+            let stages: Vec<trovato_kernel::models::Stage> =
+                ["live", "incoming", "curated", "review"]
+                    .iter()
+                    .map(|name| trovato_kernel::models::Stage {
+                        id: Uuid::now_v7(),
+                        label: (*name).to_string(),
+                        description: None,
+                        machine_name: (*name).to_string(),
+                        visibility: trovato_kernel::models::stage::StageVisibility::Internal,
+                        is_default: false,
+                        copied: false,
+                        weight: 0,
+                        created: 0,
+                        changed: 0,
+                    })
+                    .collect();
+            let mut read: Vec<&str> =
+                trovato_kernel::models::workflow::Workflow::resolve(Some(&value), &stages)
+                    .transitions()
+                    .iter()
+                    .flat_map(|t| [t.from, t.to])
+                    .filter_map(|id| stages.iter().find(|s| s.id == id))
+                    .map(|s| s.machine_name.as_str())
+                    .filter(|name| *name != "live")
+                    .collect();
+            read.sort_unstable();
+            read.dedup();
+            assert_eq!(read, expected, "the kernel reads {value}");
+
+            let db = scratch_db_migrated_before("s9_flow_odd", BEFORE).await;
+            let pool = db.pool();
+            for name in ["incoming", "curated", "review"] {
+                stage(pool, name, "internal", 0).await;
+            }
+            let a = site(pool, "a").await;
+            sqlx::query(
+                "INSERT INTO site_config (key, value, tenant_id) VALUES ('workflow.editorial', $1, $2) \
+                 ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value",
+            )
+            .bind(&value)
+            .bind(MAIN)
+            .execute(pool)
+            .await
+            .unwrap();
+            upgrade(pool).await;
+            let names: Vec<String> = stages_of(pool, a.tenant)
+                .await
+                .into_iter()
+                .map(|s| s.0)
+                .collect();
+            assert_eq!(names, expected, "the upgrade reads {value}");
+        }
+    });
+}
+
+/// A site the release before makes while the upgrade runs ends with what the others have:
+/// its owner's permissions, the workflow's stages, and the network's default as its own,
+/// also when an operator changed that default meanwhile.
+#[test]
+fn a_site_made_during_the_upgrade_has_what_the_others_have() {
+    run_test(async {
+        let db = scratch_db_migrated_before("s9_late_site", BEFORE).await;
+        let pool = db.pool();
+        let curated = stage(pool, "curated", "internal", 0).await;
+        let incoming = stage(pool, "incoming", "internal", 1).await;
+        stage(pool, "review", "internal", 2).await;
+        sqlx::query("UPDATE stage_config SET is_default = (tag_id = $1)")
+            .bind(Uuid::nil())
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE stage_config SET is_default = TRUE WHERE tag_id = $1")
+            .bind(curated)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO site_config (key, value, tenant_id) VALUES ('workflow.editorial', $1, $2) \
+             ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(json!({ "transitions": [{ "from": "review", "to": "live", "permission": "x" }] }))
+        .bind(MAIN)
+        .execute(pool)
+        .await
+        .unwrap();
+        let early = site(pool, "early").await;
+        upgrade_to(pool, "site_stages").await;
+        let late = site(pool, "late").await;
+        sqlx::query("UPDATE stage_config SET is_default = FALSE WHERE is_default")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE stage_config SET is_default = TRUE WHERE tag_id = $1")
+            .bind(incoming)
+            .execute(pool)
+            .await
+            .unwrap();
+        upgrade(pool).await;
+        for was in [&early, &late] {
+            let stages: Vec<(String, bool)> = stages_of(pool, was.tenant)
+                .await
+                .into_iter()
+                .map(|s| (s.0, s.4))
+                .filter(|s| s.0 != "curated")
+                .collect();
+            assert_eq!(
+                stages,
+                [
+                    ("incoming".to_string(), true),
+                    ("review".to_string(), false)
+                ]
+            );
+            let held: Vec<(String, String)> = sqlx::query_as(
+                "SELECT r.machine_name::text, p.permission::text FROM role_permissions p \
+                 JOIN roles r ON r.id = p.role_id WHERE r.tenant_id = $1 \
+                 AND p.permission IN ('administer site stages', 'use stages', 'publish stages') \
+                 ORDER BY 2",
+            )
+            .bind(was.tenant)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            let owners = ["administer site stages", "publish stages", "use stages"]
+                .map(|p| ("owner".to_string(), p.to_string()));
+            assert_eq!(held, owners);
+        }
+    });
+}
+
+/// What the database said, as the migration's log shows it.
+static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+struct Listen;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Listen {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Words(String);
+        impl tracing::field::Visit for Words {
+            fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 += &format!("{value:?} ");
+            }
+        }
+        if event.metadata().target() == "sqlx::postgres::notice"
+            && *event.metadata().level() <= tracing::Level::WARN
+        {
+            let mut words = Words(String::new());
+            event.record(&mut words);
+            SAID.lock().unwrap().push(words.0);
+        }
+    }
+}
+
+/// Behind a long transaction, or a vacuum, the files that take every table wait without
+/// standing in the way of saves, and say what they wait for.
+#[test]
+fn the_upgrade_waits_for_a_long_transaction_and_stalls_no_save() {
+    run_test(async {
+        use tracing_subscriber::layer::SubscriberExt;
+        tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Listen))
+            .expect("the only subscriber in this binary");
+        for (mode, before) in [
+            ("ROW EXCLUSIVE", "site_stages"),
+            ("SHARE UPDATE EXCLUSIVE", "site_stages_done"),
+        ] {
+            let db = scratch_db_migrated_before("s9_wait", BEFORE).await;
+            let pool = db.pool().clone();
+            let a = site(&pool, "a").await;
+            let (page, _) = item(&pool, &a, LIVE, "page").await;
+            if before == "site_stages_done" {
+                upgrade_to(&pool, "site_stages_publishes").await;
+            }
+            let mut long = pool.begin().await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "LOCK TABLE item_revision IN {mode} MODE"
+            )))
+            .execute(&mut *long)
+            .await
+            .unwrap();
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *long)
+                .await
+                .unwrap();
+            let moving = tokio::spawn({
+                let pool = pool.clone();
+                async move { upgrade(&pool).await }
+            });
+            // Saves go on for as long as it takes to say so.
+            let said = || {
+                SAID.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.contains("item_revision") && s.contains(&format!("process {pid}")))
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let mut stalled = 0;
+            while !said() {
+                let at = std::time::Instant::now();
+                assert!(at < deadline, "{mode}: it says what it waits for");
+                assert!(!moving.is_finished(), "{mode}: it waits");
+                for sql in [
+                    "UPDATE item SET changed = changed + 1 WHERE id = $1",
+                    "UPDATE url_alias SET changed = changed WHERE item_id = $1",
+                ] {
+                    sqlx::query(sql).bind(page).execute(&pool).await.unwrap();
+                }
+                if at.elapsed() > std::time::Duration::from_millis(250) {
+                    stalled += 1;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(stalled <= 1, "{mode}: {stalled} saves were kept waiting");
+            long.rollback().await.unwrap();
+            moving.await.expect("the upgrade goes on once it ends");
+        }
     });
 }

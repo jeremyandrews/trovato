@@ -8,7 +8,7 @@
 -- part, and reads no title of another. The main site's part keeps the record's id,
 -- and so does the one site's of a record that is one site's alone.
 
-LOCK TABLE stage_publish IN SHARE ROW EXCLUSIVE MODE;
+SELECT stage_tables_lock(ARRAY['stage_publish'], '{}');
 
 -- Each record's entities, with their sites.
 CREATE TEMPORARY TABLE publish_entity ON COMMIT DROP AS
@@ -78,34 +78,34 @@ BEGIN
           FROM publish_entity WHERE publish_id = part.publish_id;
         -- An address's conflict names its path.
         SELECT COALESCE(array_agg(e->>'conflict_key'), '{}') INTO others_paths
-          FROM jsonb_array_elements(r.groups) g, jsonb_array_elements(g->'entries') e
+          FROM jsonb_array_elements(json_list(r.groups)) g, jsonb_array_elements(json_list(g->'entries')) e
          WHERE stage_entity_uuid(e->>'key') = ANY (others) AND e->>'conflict_key' LIKE 'url\_alias:%';
 
-        r.undo := (SELECT COALESCE(jsonb_agg(u ORDER BY n), '[]') FROM jsonb_array_elements(r.undo)
+        r.undo := (SELECT COALESCE(jsonb_agg(u ORDER BY n), '[]') FROM jsonb_array_elements(json_list(r.undo))
                    WITH ORDINALITY AS x(u, n) WHERE stage_entity_uuid(u->>'key') = ANY (entities));
-        r.items := (SELECT COALESCE(jsonb_agg(i ORDER BY n), '[]') FROM jsonb_array_elements(r.items)
+        r.items := (SELECT COALESCE(jsonb_agg(i ORDER BY n), '[]') FROM jsonb_array_elements(json_list(r.items))
                     WITH ORDINALITY AS x(i, n) WHERE stage_entity_uuid(i->>'item_id') = ANY (entities));
         r.groups := (SELECT COALESCE(jsonb_agg(jsonb_set(g, '{entries}', kept.entries) ORDER BY n), '[]')
-                     FROM jsonb_array_elements(r.groups) WITH ORDINALITY AS x(g, n)
+                     FROM jsonb_array_elements(json_list(r.groups)) WITH ORDINALITY AS x(g, n)
                      CROSS JOIN LATERAL (
                          SELECT jsonb_agg(e ORDER BY m) AS entries
-                         FROM jsonb_array_elements(g->'entries') WITH ORDINALITY AS y(e, m)
+                         FROM jsonb_array_elements(json_list(g->'entries')) WITH ORDINALITY AS y(e, m)
                          WHERE stage_entity_uuid(e->>'key') = ANY (entities)) kept
                      WHERE kept.entries IS NOT NULL);
         IF part.parts > 1 THEN
             steps := (SELECT COALESCE(jsonb_agg(s ORDER BY n), '[]')
-                      FROM jsonb_array_elements(r.plan->'steps') WITH ORDINALITY AS x(s, n)
+                      FROM jsonb_array_elements(json_list(r.plan->'steps')) WITH ORDINALITY AS x(s, n)
                       CROSS JOIN LATERAL (SELECT stage_entity_uuid(COALESCE(s->>'item', s->>'id', s->>'entity_id')) AS id) i
                       WHERE CASE WHEN part.site = main THEN i.id IS NULL OR i.id <> ALL (others)
                                  ELSE i.id = ANY (entities) END);
             conflicts := (SELECT COALESCE(jsonb_agg(c ORDER BY n), '[]')
-                          FROM jsonb_array_elements(r.plan->'conflicts') WITH ORDINALITY AS x(c, n)
+                          FROM jsonb_array_elements(json_list(r.plan->'conflicts')) WITH ORDINALITY AS x(c, n)
                           CROSS JOIN LATERAL (SELECT stage_entity_uuid(c->>'entity_id') AS id,
                                                      (c->>'entity_type') || ':' || (c->>'entity_id') AS key) i
                           WHERE CASE WHEN part.site = main
                                      THEN (i.id IS NULL OR i.id <> ALL (others)) AND i.key <> ALL (others_paths)
                                      ELSE i.id = ANY (entities) OR EXISTS (
-                                         SELECT 1 FROM jsonb_array_elements(r.groups) g, jsonb_array_elements(g->'entries') e
+                                         SELECT 1 FROM jsonb_array_elements(json_list(r.groups)) g, jsonb_array_elements(json_list(g->'entries')) e
                                          WHERE e->>'conflict_key' = i.key) END);
             r.plan := r.plan || jsonb_build_object('steps', steps, 'conflicts', conflicts);
             IF jsonb_typeof(r.resolution->'per_entity') = 'object' THEN
@@ -123,7 +123,7 @@ BEGIN
                 'dependents_published', (SELECT count(*) FROM jsonb_array_elements(steps) s
                                          WHERE s->>'step' IN ('move_alias', 'move_menu_link', 'delete_alias', 'delete_menu_link')),
                 'conflicts', jsonb_array_length(conflicts),
-                'skipped', CASE WHEN (r.counts->>'skipped')::bigint = 0 THEN 0 ELSE
+                'skipped', CASE WHEN r.counts->'skipped' = '0' THEN 0 ELSE
                     (SELECT count(DISTINCT (c->>'entity_type') || ':' || (c->>'entity_id'))
                      FROM jsonb_array_elements(conflicts) c
                      WHERE NOT COALESCE(r.resolution->'per_entity', '{}') ? ((c->>'entity_type') || ':' || (c->>'entity_id'))) END);

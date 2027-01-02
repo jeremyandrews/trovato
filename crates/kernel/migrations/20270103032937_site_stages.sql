@@ -33,26 +33,133 @@
 --   * Anything else a site writes into a network stage goes to the site's copy,
 --     which is made when the site has none yet.
 
--- Every table a trigger below goes on, taken together: a save that holds one and
--- waits for the next would otherwise wait for this file, and it for the save.
-DO $$
+-- ---------------------------------------------------------------------------
+-- Waiting for somebody else
+-- ---------------------------------------------------------------------------
+
+-- Who holds one of `p_tables` in a way a writer's lock on the whole table waits for, or one
+-- of `p_alone` in any way. A transaction is its `virtualtransaction`: one connection runs
+-- many. `vacuum`: it holds nothing but what a vacuum takes.
+CREATE FUNCTION stage_lock_holders(p_tables TEXT[], p_alone TEXT[])
+RETURNS TABLE (holder TEXT, pid INT, tables TEXT[], vacuum BOOLEAN) LANGUAGE sql VOLATILE AS $$
+    SELECT l.virtualtransaction, min(l.pid), array_agg(DISTINCT l.relation::regclass::text),
+           bool_and(l.mode = 'ShareUpdateExclusiveLock')
+    FROM pg_locks l
+    WHERE l.locktype = 'relation' AND l.granted AND l.pid IS DISTINCT FROM pg_backend_pid()
+      AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+      AND ((l.relation = ANY (p_tables::regclass[])
+            AND l.mode NOT IN ('AccessShareLock', 'RowShareLock'))
+           OR l.relation = ANY (p_alone::regclass[]))
+    GROUP BY l.virtualtransaction
+$$;
+
+-- Says in the log what the upgrade waits for. What a session does is only shown to a role
+-- that may read it: its process id always is.
+CREATE FUNCTION stage_waits_for(p_what TEXT, p_since TIMESTAMPTZ, p_pids INT[]) RETURNS VOID
+LANGUAGE plpgsql AS $$
+DECLARE
+    who TEXT;
 BEGIN
-    PERFORM set_config('lock_timeout', '700ms', true);
-    LOOP
-        BEGIN
-            LOCK TABLE item, item_revision, item_reference, item_unique, url_alias, file_managed,
-                stage_item_revision, stage_deletion, config_stage_association,
-                stage_retired_copy_translation, category, category_tag, stage_config, tenant
-                IN SHARE ROW EXCLUSIVE MODE;
-            LOCK TABLE stage_publish IN ACCESS EXCLUSIVE MODE;
-            EXIT;
-        EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
-            PERFORM pg_sleep(0.1);
-        END;
-    END LOOP;
-    PERFORM set_config('lock_timeout', '0', true);
+    SELECT string_agg(format('process %s%s', p.pid,
+               COALESCE(format(' (%s, its transaction open since %s)',
+                               COALESCE(NULLIF(a.application_name, ''), a.backend_type, 'no name'),
+                               to_char(a.xact_start, 'YYYY-MM-DD HH24:MI:SS')), '')), ', ')
+      INTO who
+    FROM unnest(p_pids) AS p(pid) LEFT JOIN pg_stat_activity a ON a.pid = p.pid;
+    RAISE WARNING 'the upgrade has waited % s for %, held by %. It goes on as soon as that ends. Nothing is lost by stopping the upgrade and starting it again',
+        round(extract(epoch FROM clock_timestamp() - p_since)), p_what,
+        COALESCE(who, 'short transactions, one after another');
 END;
 $$;
+
+-- Takes `p_tables` against writers and `p_alone` against everybody, all together, until the
+-- transaction ends. A save that holds one and waits for the next would otherwise wait for
+-- this, and this for the save.
+--
+-- So it asks for all of them for half the time after which the database looks for a
+-- deadlock, and lets go of all when it does not get them. That long a save may wait, and
+-- it asks again only when every transaction that was in the way has ended: behind a long
+-- one it waits without asking, and keeps no save waiting. A vacuum the database started by
+-- itself gives way, but only to somebody who waits longer than that: for it, each once, it
+-- waits for that one table, with nothing in its hands.
+CREATE FUNCTION stage_tables_lock(p_tables TEXT[], p_alone TEXT[]) RETURNS VOID
+LANGUAGE plpgsql AS $$
+DECLARE
+    deadlock CONSTANT INT := (SELECT setting::int FROM pg_settings WHERE name = 'deadlock_timeout');
+    before CONSTANT TEXT := current_setting('lock_timeout');
+    began CONSTANT TIMESTAMPTZ := clock_timestamp();
+    told TIMESTAMPTZ := began - interval '25 seconds';
+    seen TEXT[] := '{}';
+    asked TEXT[] := '{}';
+    holders TEXT[];
+    pids INT[];
+    held TEXT[];
+    v RECORD;
+    t TEXT;
+BEGIN
+    LOOP
+        SELECT array_agg(h.holder), array_agg(h.pid) FILTER (WHERE h.holder = ANY (seen))
+          INTO holders, pids FROM stage_lock_holders(p_tables, p_alone) h;
+        IF pids IS NULL THEN
+            BEGIN
+                PERFORM set_config('lock_timeout', LEAST(500, GREATEST(deadlock / 2, 1)) || 'ms', true);
+                FOREACH t IN ARRAY p_tables LOOP
+                    EXECUTE format('LOCK TABLE %s IN SHARE ROW EXCLUSIVE MODE', t::regclass);
+                END LOOP;
+                FOREACH t IN ARRAY p_alone LOOP
+                    EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', t::regclass);
+                END LOOP;
+                PERFORM set_config('lock_timeout', before, true);
+                RETURN;
+            EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+                NULL;
+            END;
+        ELSE
+            FOR v IN SELECT h.holder, h.tables FROM stage_lock_holders(p_tables, p_alone) h
+                     WHERE h.vacuum AND h.holder <> ALL (asked) LOOP
+                asked := asked || v.holder;
+                FOREACH t IN ARRAY v.tables LOOP
+                    BEGIN
+                        PERFORM set_config('lock_timeout', (deadlock + 500) || 'ms', true);
+                        EXECUTE format('LOCK TABLE %s IN SHARE ROW EXCLUSIVE MODE', t::regclass);
+                        -- And lets go of it again.
+                        RAISE EXCEPTION USING ERRCODE = 'TS901';
+                    EXCEPTION WHEN lock_not_available OR deadlock_detected OR SQLSTATE 'TS901' THEN
+                        NULL;
+                    END;
+                END LOOP;
+            END LOOP;
+        END IF;
+        seen := COALESCE(holders, '{}');
+        IF clock_timestamp() - told > interval '30 seconds' THEN
+            SELECT array_agg(DISTINCT x.t ORDER BY x.t) INTO held
+            FROM stage_lock_holders(p_tables, p_alone) h, unnest(h.tables) AS x(t)
+            WHERE h.holder = ANY (seen);
+            PERFORM stage_waits_for('the tables ' || array_to_string(
+                COALESCE(held, p_tables || p_alone), ', '), began, pids);
+            told := clock_timestamp();
+        END IF;
+        PERFORM pg_sleep(0.2);
+    END LOOP;
+END;
+$$;
+
+-- Every table a trigger below goes on.
+SELECT stage_tables_lock(
+    ARRAY['item', 'item_revision', 'item_reference', 'item_unique', 'url_alias', 'file_managed',
+          'stage_item_revision', 'stage_deletion', 'config_stage_association',
+          'stage_retired_copy_translation', 'category', 'category_tag', 'stage_config', 'tenant'],
+    ARRAY['stage_publish']);
+
+-- A stage was always the network's. One whose row names a site, as a tag somebody made on
+-- that site and gave a stage's settings by hand, is the main site's from now on.
+UPDATE category_tag t SET tenant_id = '0193a5a0-0001-7000-8000-000000000001',
+    slug = CASE WHEN EXISTS (SELECT 1 FROM category_tag o
+                             WHERE o.tenant_id = '0193a5a0-0001-7000-8000-000000000001'
+                               AND o.category_id = t.category_id AND o.slug = t.slug)
+                THEN NULL ELSE t.slug END
+FROM stage_config c
+WHERE c.tag_id = t.id AND t.tenant_id <> '0193a5a0-0001-7000-8000-000000000001';
 
 -- ---------------------------------------------------------------------------
 -- A site's own stages
@@ -164,6 +271,72 @@ CREATE FUNCTION stage_entity_site(p_type TEXT, p_id TEXT) RETURNS UUID LANGUAGE 
     END
 $$;
 
+-- Whether `p_new` is the copy the upgrade made of `p_old`: a row that goes from one to the
+-- other has changed its stage's name for it and nothing else. The checks on what a row may
+-- hold in a stage pass it by: what they refuse now was stored before they came, and stays
+-- as it is (UPGRADING.md names the kinds).
+CREATE FUNCTION stage_became_its_copy(p_old UUID, p_new UUID) RETURNS BOOLEAN
+LANGUAGE sql STABLE AS $$
+    SELECT EXISTS (SELECT 1 FROM site_stage WHERE tag_id = p_new AND copied_from = p_old)
+$$;
+
+-- The name a copy has on its site. The access rules know Live by its name, so a renamed
+-- Live's old name is no other stage's, and `live_stage` may be taken. A stage whose
+-- settings are gone has none: nobody but an administrator reads what is in it.
+CREATE FUNCTION copied_stage_name(p_copy UUID, p_name TEXT) RETURNS TEXT LANGUAGE sql STABLE AS $$
+    SELECT CASE
+        WHEN p_name IS NULL THEN 'stage_' || replace(p_copy::text, '-', '')
+        WHEN p_name <> 'live' THEN p_name
+        WHEN EXISTS (SELECT 1 FROM stage_config WHERE machine_name = 'live_stage')
+            THEN 'live_' || replace(p_copy::text, '-', '')
+        ELSE 'live_stage' END
+$$;
+
+-- `p_slug`, unless another tag of the site's stages has it.
+CREATE FUNCTION free_stage_slug(p_site UUID, p_slug TEXT) RETURNS TEXT LANGUAGE sql STABLE AS $$
+    SELECT p_slug WHERE NOT EXISTS (SELECT 1 FROM category_tag
+        WHERE tenant_id = p_site AND category_id = 'stages' AND slug = p_slug)
+$$;
+
+-- The stages a move of the main site's editorial workflow is between, read as the kernel
+-- reads it (`models/workflow.rs`): a setting with one move that cannot be read is no
+-- workflow, and a move that names no stage, no permission or one stage twice is none.
+CREATE FUNCTION editorial_stages() RETURNS SETOF UUID LANGUAGE sql STABLE AS $$
+    WITH setting AS (
+        SELECT CASE WHEN jsonb_typeof(value) = 'object' THEN value -> 'transitions'
+                    WHEN jsonb_typeof(value) = 'array' AND jsonb_array_length(value) = 1
+                    THEN value -> 0 END AS moves
+        FROM site_config
+        WHERE key = 'workflow.editorial' AND tenant_id = '0193a5a0-0001-7000-8000-000000000001'
+    ), move AS (
+        SELECT CASE WHEN jsonb_typeof(m) = 'object'
+                    THEN jsonb_build_array(m -> 'from', m -> 'to', m -> 'permission',
+                                           COALESCE(m -> 'label', '""'))
+                    WHEN jsonb_typeof(m) = 'array' AND jsonb_array_length(m) = 3 THEN m || '[""]'
+                    WHEN jsonb_typeof(m) = 'array' AND jsonb_array_length(m) = 4 THEN m
+               END AS m
+        FROM setting, jsonb_array_elements(
+            CASE WHEN jsonb_typeof(moves) = 'array' THEN moves ELSE '[]' END) AS x(m)
+    ), readable AS (
+        SELECT COALESCE(bool_and(m IS NOT NULL AND (
+            SELECT bool_and(jsonb_typeof(word) = 'string') FROM jsonb_array_elements(m) AS w(word))),
+            FALSE) AS yes
+        FROM move
+    )
+    SELECT DISTINCT s.id FROM move
+    JOIN stage_config a ON a.machine_name = m ->> 0
+    JOIN stage_config b ON b.machine_name = m ->> 1
+    CROSS JOIN LATERAL (VALUES (a.tag_id), (b.tag_id)) AS s(id)
+    WHERE (SELECT yes FROM readable) AND a.tag_id <> b.tag_id AND m ->> 2 ~ '[^[:space:]]'
+      AND s.id <> '0193a5a0-0000-7000-8000-000000000001'
+$$;
+
+-- `p_list` when it is a list: a record of an earlier release, or one written by hand, can
+-- hold something else there, which names nothing.
+CREATE FUNCTION json_list(p_list JSONB) RETURNS JSONB LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE WHEN jsonb_typeof(p_list) = 'array' THEN p_list ELSE '[]' END
+$$;
+
 -- The site's copy of the network's stage `p_stage`, made when it has none. NULL when
 -- that is no stage of the network, or one that only holds an undo.
 CREATE FUNCTION site_stage_copy(p_site UUID, p_stage UUID) RETURNS UUID LANGUAGE plpgsql AS $$
@@ -177,9 +350,10 @@ BEGIN
         RETURN own;
     END IF;
     SELECT t.*, c.machine_name, c.visibility, c.is_default INTO shared
-    FROM category_tag t JOIN stage_config c ON c.tag_id = t.id
+    FROM category_tag t LEFT JOIN stage_config c ON c.tag_id = t.id
     WHERE t.id = p_stage AND t.tenant_id = main
-      AND t.id <> '0193a5a0-0000-7000-8000-000000000001' AND c.machine_name NOT LIKE 'undo\_%';
+      AND t.id <> '0193a5a0-0000-7000-8000-000000000001'
+      AND (c.tag_id IS NULL OR c.machine_name NOT LIKE 'undo\_%');
     IF NOT FOUND OR p_site = main THEN
         RETURN NULL;
     END IF;
@@ -195,12 +369,14 @@ BEGIN
     ON CONFLICT DO NOTHING;
     INSERT INTO category_tag (id, category_id, label, description, weight, created, changed, slug, tenant_id)
     VALUES (own, 'stages', shared.label, shared.description, shared.weight, shared.created,
-            shared.changed, shared.slug, p_site);
+            shared.changed, free_stage_slug(p_site, shared.slug), p_site);
     INSERT INTO stage_config (tag_id, machine_name, visibility, is_default)
-    VALUES (own, 's_' || replace(own::text, '-', ''), shared.visibility, FALSE);
+    SELECT own, 's_' || replace(own::text, '-', ''),
+           CASE shared.visibility WHEN 'public' THEN 'internal' ELSE shared.visibility END, FALSE
+    WHERE shared.machine_name IS NOT NULL;
     INSERT INTO site_stage (tag_id, tenant_id, local_name, is_default, copied_from)
-    VALUES (own, p_site, CASE shared.machine_name WHEN 'live' THEN 'live_stage' ELSE shared.machine_name END,
-            shared.is_default
+    VALUES (own, p_site, copied_stage_name(own, shared.machine_name),
+            COALESCE(shared.is_default, FALSE)
                 AND NOT EXISTS (SELECT 1 FROM site_stage WHERE tenant_id = p_site AND is_default),
             p_stage);
     RETURN own;
@@ -267,6 +443,16 @@ BEGIN
         RETURN NEW;
     END IF;
     own := site_stage_for(NEW.tenant_id, NEW.stage_id, TG_TABLE_NAME);
+    -- An address something else still has on the network's stage is taken, as it is without
+    -- the upgrade: the copy takes that row later.
+    IF EXISTS (SELECT 1 FROM url_alias a
+               WHERE a.tenant_id = NEW.tenant_id AND a.stage_id = NEW.stage_id
+                 AND a.alias = NEW.alias AND a.language = NEW.language
+                 AND a.source <> NEW.source AND a.id <> NEW.id) THEN
+        RAISE EXCEPTION 'the address % (%) is taken in that stage', NEW.alias, NEW.language
+            USING ERRCODE = 'unique_violation', CONSTRAINT = 'uq_url_alias_tenant_alias_lang_stage',
+                  TABLE = 'url_alias';
+    END IF;
     IF NEW.source LIKE '/item/%' THEN
         of_item := stage_entity_uuid(substring(NEW.source FROM 7 FOR 36));
         IF stage_still_has(of_item, NEW.stage_id) THEN
@@ -306,10 +492,15 @@ $$;
 -- have no index on their stage.
 CREATE TABLE stage_version_late (id UUID PRIMARY KEY);
 
+--
+-- A version is its item's: one that an earlier release stored without a site says the main
+-- site, whichever its item's is.
 CREATE FUNCTION version_stage_of_its_own_site() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    site CONSTANT UUID := COALESCE((SELECT tenant_id FROM item WHERE id = NEW.item_id), NEW.tenant_id);
 BEGIN
-    IF NOT stage_is_open_to(NEW.stage_id, NEW.tenant_id) THEN
-        PERFORM site_stage_for(NEW.tenant_id, NEW.stage_id, TG_TABLE_NAME);
+    IF NOT stage_is_open_to(NEW.stage_id, site) THEN
+        PERFORM site_stage_for(site, NEW.stage_id, TG_TABLE_NAME);
         INSERT INTO stage_version_late VALUES (NEW.id) ON CONFLICT DO NOTHING;
     END IF;
     RETURN NEW;
@@ -492,7 +683,7 @@ RETURNS TABLE (entity UUID, site UUID) LANGUAGE sql STABLE AS $$
     WITH named AS (
         SELECT stage_entity_uuid(u->>'key') AS entity,
                stage_publish_entry_site(u->>'key', NULLIF(u->'before', 'null')) AS site
-        FROM jsonb_array_elements(p_undo) u
+        FROM jsonb_array_elements(json_list(p_undo)) u
         UNION ALL
         -- What goes with a deleted item.
         SELECT stage_entity_uuid(r->>'id'), stage_entity_uuid(r->>'tenant_id')
@@ -502,10 +693,10 @@ RETURNS TABLE (entity UUID, site UUID) LANGUAGE sql STABLE AS $$
         FROM jsonb_path_query(p_undo, '$[*].before.menu_links[*]') r
         UNION ALL
         SELECT stage_entity_uuid(e->>'key'), stage_publish_entry_site(e->>'key', NULL)
-        FROM jsonb_array_elements(p_groups) g, jsonb_array_elements(g->'entries') e
+        FROM jsonb_array_elements(json_list(p_groups)) g, jsonb_array_elements(json_list(g->'entries')) e
         UNION ALL
         SELECT stage_entity_uuid(i->>'item_id'), stage_publish_entry_site(i->>'item_id', NULL)
-        FROM jsonb_array_elements(p_items) i
+        FROM jsonb_array_elements(json_list(p_items)) i
     )
     SELECT n.entity, COALESCE(max(n.site::text)::uuid, '0193a5a0-0001-7000-8000-000000000001')
     FROM named n WHERE n.entity IS NOT NULL GROUP BY n.entity
@@ -528,7 +719,8 @@ WITH records AS MATERIALIZED (
 ), held AS (
     SELECT stage_id, tenant_id FROM item WHERE stage_id <> '0193a5a0-0000-7000-8000-000000000001'
     UNION SELECT stage_id, tenant_id FROM url_alias WHERE stage_id <> '0193a5a0-0000-7000-8000-000000000001'
-    UNION SELECT stage_id, tenant_id FROM item_revision WHERE stage_id IS NOT NULL
+    UNION SELECT r.stage_id, i.tenant_id FROM item_revision r JOIN item i ON i.id = r.item_id
+          WHERE r.stage_id IS NOT NULL
     UNION SELECT stage_id, tenant_id FROM item_reference WHERE stage_id <> '0193a5a0-0000-7000-8000-000000000001'
     UNION SELECT stage_id, tenant_id FROM item_unique WHERE stage_id IS NOT NULL
     UNION SELECT media_stage_id, tenant_id FROM file_managed WHERE media_stage_id IS NOT NULL
@@ -541,19 +733,16 @@ WITH records AS MATERIALIZED (
     UNION SELECT stage_id, site FROM records
     UNION SELECT c.tag_id, r.site FROM records r JOIN stage_config c ON strpos(r.undo::text, c.tag_id::text) > 0
     UNION SELECT c.tag_id, t.id FROM stage_config c CROSS JOIN tenant t WHERE c.is_default
-    UNION SELECT c.tag_id, t.id FROM stage_config c CROSS JOIN tenant t
-          WHERE c.machine_name IN (
-              SELECT x #>> '{}' FROM site_config w,
-                     jsonb_path_query(w.value, '$.transitions[*].keyvalue() ? (@.key == "from" || @.key == "to").value') x
-              WHERE w.key = 'workflow.editorial'
-                AND w.tenant_id = '0193a5a0-0001-7000-8000-000000000001')
+    UNION SELECT s.id, t.id FROM editorial_stages() AS s(id) CROSS JOIN tenant t
 )
 SELECT gen_random_uuid() AS id, h.stage_id, h.tenant_id
 FROM held h
-JOIN stage_config c ON c.tag_id = h.stage_id
+JOIN category_tag g ON g.id = h.stage_id
 JOIN tenant t ON t.id = h.tenant_id
 WHERE h.stage_id <> '0193a5a0-0000-7000-8000-000000000001'
-  AND h.tenant_id <> '0193a5a0-0001-7000-8000-000000000001';
+  AND h.tenant_id <> '0193a5a0-0001-7000-8000-000000000001'
+  -- A tag without a stage's settings that is the site's already stays what it is.
+  AND g.tenant_id = '0193a5a0-0001-7000-8000-000000000001';
 
 INSERT INTO category (tenant_id, id, label, description, hierarchy, weight, tag_type)
 SELECT DISTINCT w.tenant_id, c.id, c.label, c.description, c.hierarchy, c.weight, c.tag_type
@@ -562,17 +751,20 @@ JOIN category c ON c.id = 'stages' AND c.tenant_id = '0193a5a0-0001-7000-8000-00
 ON CONFLICT DO NOTHING;
 
 INSERT INTO category_tag (id, category_id, label, description, weight, created, changed, slug, tenant_id)
-SELECT w.id, 'stages', t.label, t.description, t.weight, t.created, t.changed, t.slug, w.tenant_id
+SELECT w.id, 'stages', t.label, t.description, t.weight, t.created, t.changed,
+       free_stage_slug(w.tenant_id, t.slug), w.tenant_id
 FROM stage_wanted w JOIN category_tag t ON t.id = w.stage_id;
 
 INSERT INTO stage_config (tag_id, machine_name, visibility, is_default)
-SELECT w.id, 's_' || replace(w.id::text, '-', ''), c.visibility, FALSE
+SELECT w.id, 's_' || replace(w.id::text, '-', ''),
+       -- One stage of the install is public, and that is Live or what was made so by hand.
+       CASE c.visibility WHEN 'public' THEN 'internal' ELSE c.visibility END, FALSE
 FROM stage_wanted w JOIN stage_config c ON c.tag_id = w.stage_id;
 
 INSERT INTO site_stage (tag_id, tenant_id, local_name, is_default, copied_from)
-SELECT w.id, w.tenant_id, CASE c.machine_name WHEN 'live' THEN 'live_stage' ELSE c.machine_name END,
-       c.is_default, w.stage_id
-FROM stage_wanted w JOIN stage_config c ON c.tag_id = w.stage_id;
+SELECT w.id, w.tenant_id, copied_stage_name(w.id, c.machine_name),
+       COALESCE(c.is_default, FALSE), w.stage_id
+FROM stage_wanted w LEFT JOIN stage_config c ON c.tag_id = w.stage_id;
 
 -- ---------------------------------------------------------------------------
 -- What moves to them
@@ -595,9 +787,9 @@ BEGIN
 
     IF OLD.stage_id <> NEW.stage_id
        AND (to_jsonb(NEW) - 'stage_id' - 'alias') = (to_jsonb(OLD) - 'stage_id' - 'alias')
-       AND EXISTS (SELECT 1 FROM site_stage s
+       AND EXISTS (SELECT 1 FROM site_stage s JOIN item i ON i.tenant_id = s.tenant_id
                    WHERE s.tag_id = NEW.stage_id AND s.copied_from = OLD.stage_id
-                     AND s.tenant_id = NEW.tenant_id)
+                     AND i.id = NEW.item_id)
     THEN
         RETURN NEW;
     END IF;
@@ -605,6 +797,156 @@ BEGIN
     RAISE EXCEPTION 'item_revision rows are immutable: the only permitted update is reattributing author_id when the author''s account is deleted';
 END;
 $$;
+
+-- The claim on an address and the rule on a menu link's parent, as they were
+-- (20270102015808, 20270102131531) but for a row whose stage became its site's copy. Two
+-- pages of a site at one address, one of them staged, were stored before the claims, and a
+-- link under one of another stage before that rule. Both stay as they are until somebody
+-- changes them, and the move does not ask.
+CREATE OR REPLACE FUNCTION url_alias_claim() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    live CONSTANT UUID := '0193a5a0-0000-7000-8000-000000000001';
+    holder UUID;
+    released INTEGER;
+BEGIN
+    -- A row that says the same address for the same item, in the same stage or in the copy
+    -- its site has of it, holds what it held: nothing is claimed, and nothing let go.
+    IF TG_OP = 'UPDATE' THEN
+        IF (NEW.tenant_id, NEW.source, NEW.alias, NEW.language, NEW.item_id)
+               IS NOT DISTINCT FROM (OLD.tenant_id, OLD.source, OLD.alias, OLD.language, OLD.item_id)
+           AND (NEW.stage_id = OLD.stage_id OR stage_became_its_copy(OLD.stage_id, NEW.stage_id)) THEN
+            RETURN NULL;
+        END IF;
+    END IF;
+    IF TG_OP IN ('INSERT', 'UPDATE') THEN
+        IF NEW.item_id IS NOT NULL THEN
+            FOR attempt IN 1..3 LOOP
+                INSERT INTO item_unique (tenant_id, item_type, field, value_key, item_id, stage_id)
+                VALUES (NEW.tenant_id, '*', 'alias:' || NEW.language, 'v:' || NEW.alias,
+                        NEW.item_id, NULLIF(NEW.stage_id, live))
+                ON CONFLICT DO NOTHING;
+                -- Held shared until commit: a release of the key waits until
+                -- this row is visible before it decides the key is unheld.
+                SELECT u.item_id INTO holder FROM item_unique u
+                WHERE u.tenant_id = NEW.tenant_id AND u.item_type = '*'
+                  AND u.field = 'alias:' || NEW.language AND u.value_key = 'v:' || NEW.alias
+                FOR SHARE;
+                EXIT WHEN holder IS NOT NULL;
+            END LOOP;
+            IF holder IS DISTINCT FROM NEW.item_id THEN
+                RAISE EXCEPTION 'the address % (%) is another item''s', NEW.alias, NEW.language
+                    USING ERRCODE = 'unique_violation', CONSTRAINT = 'url_alias_claimed';
+            END IF;
+            -- An address the item holds on Live is Live's claim.
+            IF NEW.stage_id = live THEN
+                UPDATE item_unique u SET stage_id = NULL
+                WHERE u.tenant_id = NEW.tenant_id AND u.item_type = '*'
+                  AND u.field = 'alias:' || NEW.language AND u.value_key = 'v:' || NEW.alias
+                  AND u.stage_id IS NOT NULL;
+            END IF;
+        ELSIF (TG_OP = 'INSERT' OR OLD.alias IS DISTINCT FROM NEW.alias
+               OR OLD.language IS DISTINCT FROM NEW.language
+               OR OLD.item_id IS NOT NULL)
+              AND EXISTS (SELECT 1 FROM item_unique u
+                          WHERE u.tenant_id = NEW.tenant_id AND u.item_type = '*'
+                            AND u.field = 'alias:' || NEW.language
+                            AND u.value_key = 'v:' || NEW.alias) THEN
+            RAISE EXCEPTION 'the address % (%) is an item''s', NEW.alias, NEW.language
+                USING ERRCODE = 'unique_violation', CONSTRAINT = 'url_alias_claimed';
+        END IF;
+    END IF;
+    IF TG_OP IN ('UPDATE', 'DELETE') AND OLD.item_id IS NOT NULL THEN
+        -- The key first, so a write that claims it (and holds it shared)
+        -- has committed before the check below, which reads a snapshot of
+        -- its own and so sees that write's row.
+        PERFORM 1 FROM item_unique u
+        WHERE u.tenant_id = OLD.tenant_id AND u.item_type = '*'
+          AND u.field = 'alias:' || OLD.language AND u.value_key = 'v:' || OLD.alias
+          AND u.item_id = OLD.item_id
+        FOR UPDATE;
+        DELETE FROM item_unique u
+        WHERE u.tenant_id = OLD.tenant_id AND u.item_type = '*'
+          AND u.field = 'alias:' || OLD.language AND u.value_key = 'v:' || OLD.alias
+          AND u.item_id = OLD.item_id
+          AND NOT EXISTS (SELECT 1 FROM url_alias a
+                          WHERE a.item_id = OLD.item_id AND a.language = OLD.language
+                            AND a.alias = OLD.alias AND a.tenant_id = OLD.tenant_id);
+        GET DIAGNOSTICS released = ROW_COUNT;
+        -- Another item's row the upgrade left at the address without its
+        -- claim (a stage's, where Live held it) takes the claim over, Live's
+        -- first, then the oldest: the address stays held.
+        IF released > 0 THEN
+            INSERT INTO item_unique (tenant_id, item_type, field, value_key, item_id, stage_id)
+            SELECT a.tenant_id, '*', 'alias:' || a.language, 'v:' || a.alias, a.item_id,
+                   NULLIF(a.stage_id, live)
+            FROM url_alias a
+            WHERE a.tenant_id = OLD.tenant_id AND a.alias = OLD.alias
+              AND a.language = OLD.language AND a.item_id IS NOT NULL
+              AND a.item_id <> OLD.item_id
+            ORDER BY (a.stage_id = live) DESC, a.created, a.id
+            LIMIT 1
+            ON CONFLICT DO NOTHING;
+        END IF;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION menu_link_stage_rule() RETURNS TRIGGER AS $$
+DECLARE
+    live CONSTANT UUID := '0193a5a0-0000-7000-8000-000000000001';
+    above UUID;
+    link RECORD;
+    parent_stage UUID;
+BEGIN
+    above := menu_link_above(NEW.fields);
+    IF TG_OP = 'UPDATE' THEN
+        IF above IS NOT DISTINCT FROM menu_link_above(OLD.fields)
+           AND (NEW.stage_id = OLD.stage_id OR stage_became_its_copy(OLD.stage_id, NEW.stage_id)) THEN
+            RETURN NULL;
+        END IF;
+    ELSIF above IS NULL THEN
+        RETURN NULL;
+    END IF;
+    -- At the top level and on Live, which any link may hang under.
+    IF above IS NULL AND NEW.stage_id = live THEN
+        RETURN NULL;
+    END IF;
+
+    IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
+        RAISE EXCEPTION 'menu link % needs a read committed transaction: its parent cannot be checked in a % one', NEW.id, current_setting('transaction_isolation')
+            USING ERRCODE = 'feature_not_supported', TABLE = 'item';
+    END IF;
+
+    PERFORM pg_advisory_xact_lock(hashtext('menu_link_parent_rule'));
+
+    -- The row as the transaction leaves it: a later statement may have changed
+    -- or deleted it.
+    SELECT i.id, i.tenant_id, i.stage_id, menu_link_above(i.fields) AS above INTO link
+    FROM item i WHERE i.id = NEW.id AND i.kind = 7;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+    IF link.above IS NOT NULL THEN
+        SELECT p.stage_id INTO parent_stage FROM item p WHERE p.id = link.above AND p.kind = 7;
+        IF parent_stage <> live AND parent_stage <> link.stage_id THEN
+            RAISE EXCEPTION 'the parent of menu link % is on another stage: a parent must be on Live or on the link''s own stage', link.id
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'menu_link_parent_stage', TABLE = 'item';
+        END IF;
+    END IF;
+    IF link.stage_id <> live THEN
+        PERFORM 1 FROM item c
+        WHERE c.tenant_id = link.tenant_id AND c.kind = 7 AND c.stage_id <> link.stage_id
+          AND menu_link_above(c.fields) = link.id;
+        IF FOUND THEN
+            RAISE EXCEPTION 'menu link % has links under it on another stage: a parent must be on Live or on the link''s own stage', link.id
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'menu_link_parent_stage', TABLE = 'item';
+        END IF;
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
 
 -- What an undo's generated stage holds, as `UNDO_STAGE_DIGEST`
 -- (crates/kernel/src/stage/undo.rs) reads it.
@@ -679,6 +1021,8 @@ DECLARE
     types TEXT[];
     gone TEXT[];
     aliases UUID[];
+    -- A row that names another site than its item goes to that site's copy, with the rest.
+    site CONSTANT UUID := (SELECT tenant_id FROM site_stage WHERE tag_id = p_own);
 BEGIN
     SELECT p_ids || COALESCE(array_agg(id), '{}') INTO ids FROM (
         SELECT id FROM item WHERE kind = 8 AND host_id = ANY (p_ids) ORDER BY id FOR UPDATE) t;
@@ -686,17 +1030,20 @@ BEGIN
 
     DELETE FROM item_reference s USING item_reference o
     WHERE s.source_id = ANY (ids) AND s.stage_id = p_shared AND o.stage_id = p_own
+      AND s.tenant_id = site
       AND o.source_id = s.source_id AND o.target_id = s.target_id AND o.field = s.field;
-    UPDATE item_reference SET stage_id = p_own WHERE source_id = ANY (ids) AND stage_id = p_shared;
-    UPDATE item_unique SET stage_id = p_own WHERE item_id = ANY (ids) AND stage_id = p_shared;
+    UPDATE item_reference SET stage_id = p_own
+    WHERE source_id = ANY (ids) AND stage_id = p_shared AND tenant_id = site;
+    UPDATE item_unique SET stage_id = p_own
+    WHERE item_id = ANY (ids) AND stage_id = p_shared AND tenant_id = site;
     SELECT array_agg(d.entity_type), array_agg(d.entity_id) INTO types, gone
     FROM url_alias a JOIN stage_deletion d ON d.entity_type = 'url_alias' AND d.entity_id = a.id::text
-    WHERE a.item_id = ANY (ids) AND d.stage_id = p_shared;
+    WHERE a.item_id = ANY (ids) AND a.tenant_id = site AND d.stage_id = p_shared;
     IF gone IS NOT NULL THEN
         CALL stage_deletions_move(p_shared, p_own, types, gone);
     END IF;
     SELECT array_agg(id) INTO aliases FROM url_alias
-    WHERE item_id = ANY (ids) AND stage_id = p_shared;
+    WHERE item_id = ANY (ids) AND tenant_id = site AND stage_id = p_shared;
     IF aliases IS NOT NULL THEN
         CALL stage_aliases_move(p_own, aliases);
     END IF;
@@ -737,6 +1084,28 @@ BEGIN
 END;
 $$;
 
+-- Sleeps longer with each of `p_waits` tries in a row, up to 3 seconds, and says every half
+-- minute what the move waits for. Returns when it last said so.
+CREATE FUNCTION stage_move_waits(p_waits INT, p_since TIMESTAMPTZ, p_told TIMESTAMPTZ, p_what TEXT)
+RETURNS TIMESTAMPTZ LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_sleep(LEAST(0.05 * 2 ^ LEAST(p_waits - 1, 6), 3));
+    IF clock_timestamp() - p_since > interval '5 seconds'
+       AND clock_timestamp() - GREATEST(p_told, p_since - interval '30 seconds') > interval '30 seconds' THEN
+        PERFORM stage_waits_for(p_what, p_since,
+            (SELECT array_agg(DISTINCT l.pid) FROM pg_locks l
+             WHERE l.locktype = 'relation' AND l.granted AND l.pid <> pg_backend_pid()
+               AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+               AND l.relation = ANY (ARRAY['item', 'item_revision', 'item_reference', 'item_unique',
+                       'url_alias', 'stage_item_revision', 'stage_deletion', 'file_managed', 'menu',
+                       'config_stage_association', 'stage_retired_copy_translation']::regclass[])
+               AND l.mode <> 'AccessShareLock'));
+        RETURN clock_timestamp();
+    END IF;
+    RETURN p_told;
+END;
+$$;
+
 -- Moves `p_batch` items at a time with what each holds, each batch in a transaction of
 -- its own. Run again, it goes on where it stopped, also in a database that has a row on
 -- the network's stage and on the copy both. A site's menu links move all at once: a
@@ -752,6 +1121,11 @@ DECLARE
     step TEXT;
     moved BIGINT;
     again INT := 0;
+    -- How often in a row somebody was in the way, since when, and when that was said.
+    waits INT := 0;
+    since TIMESTAMPTZ;
+    told TIMESTAMPTZ;
+    before CONSTANT TEXT := current_setting('lock_timeout');
 BEGIN
     PERFORM set_config('lock_timeout', '500ms', false);
     FOR c IN SELECT tag_id AS own, copied_from AS shared, tenant_id AS site FROM site_stage
@@ -813,15 +1187,14 @@ BEGIN
                     IF ids IS NOT NULL THEN
                         CALL stage_items_move(c.shared, c.own, ids);
                         moved := 1;
-                    ELSIF moved > 0 THEN
-                        -- Somebody holds what is left.
-                        PERFORM pg_sleep(0.05);
                     END IF;
+                    -- Somebody holds what is left.
+                    waits := CASE WHEN ids IS NULL AND moved > 0 THEN waits + 1 ELSE 0 END;
                     again := 0;
                 EXCEPTION
                     WHEN lock_not_available OR deadlock_detected THEN
                         moved := 1;
-                        PERFORM pg_sleep(0.05);
+                        waits := waits + 1;
                     WHEN unique_violation THEN
                         -- A save in the same moment wrote what this one moves.
                         again := again + 1;
@@ -833,6 +1206,14 @@ BEGIN
                 END;
                 COMMIT;
                 EXIT WHEN moved = 0;
+                -- Asks less and less often, so that no save is kept waiting again and again.
+                IF waits = 0 THEN
+                    since := NULL;
+                ELSE
+                    since := COALESCE(since, clock_timestamp());
+                    told := stage_move_waits(waits, since, told,
+                        format('what site %s has in stage %s (%s)', c.site, c.shared, step));
+                END IF;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -857,32 +1238,46 @@ BEGIN
                     WHERE s.copied_from = f.media_stage_id AND s.tenant_id = f.tenant_id;
                 END IF;
                 moved := 0;
+                waits := 0;
             EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
                 moved := 1;
-                PERFORM pg_sleep(0.05);
+                waits := waits + 1;
             END;
             COMMIT;
             EXIT WHEN moved = 0;
+            since := CASE WHEN waits = 1 THEN clock_timestamp() ELSE since END;
+            told := stage_move_waits(waits, since, told,
+                format('the %s of content on Live in the stages', step));
         END LOOP;
     END LOOP;
-    PERFORM set_config('lock_timeout', '0', false);
 
     -- The versions a stage published long ago have no index on their stage: they are
     -- listed once. Nobody else changes a version.
     DROP TABLE IF EXISTS stage_versions;
     CREATE TEMPORARY TABLE stage_versions AS
         SELECT r.id, s.tag_id AS own, row_number() OVER () AS n FROM item_revision r
-        JOIN site_stage s ON s.copied_from = r.stage_id AND s.tenant_id = r.tenant_id;
+        JOIN item i ON i.id = r.item_id
+        JOIN site_stage s ON s.copied_from = r.stage_id AND s.tenant_id = i.tenant_id;
     COMMIT;
     CREATE INDEX ON stage_versions (n);
     moved := 0;
     WHILE moved < COALESCE((SELECT max(n) FROM stage_versions), 0) LOOP
-        UPDATE item_revision r SET stage_id = v.own FROM stage_versions v
-        WHERE v.n > moved AND v.n <= moved + p_batch AND r.id = v.id;
-        moved := moved + p_batch;
+        BEGIN
+            UPDATE item_revision r SET stage_id = v.own FROM stage_versions v
+            WHERE v.n > moved AND v.n <= moved + p_batch AND r.id = v.id;
+            moved := moved + p_batch;
+            waits := 0;
+        EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+            waits := waits + 1;
+        END;
         COMMIT;
+        IF waits > 0 THEN
+            since := CASE WHEN waits = 1 THEN clock_timestamp() ELSE since END;
+            told := stage_move_waits(waits, since, told, 'versions of content');
+        END IF;
     END LOOP;
     DROP TABLE stage_versions;
+    PERFORM set_config('lock_timeout', before, false);
 END;
 $$;
 
