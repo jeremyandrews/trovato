@@ -6,11 +6,13 @@
 //! provider's sources, and an anonymous submission is accepted only when the
 //! provider answers `pass`. With `builtin`, nothing changes.
 //!
-//! The provider is the `test_human_check` fixture plugin, whose verify step
-//! calls a mock on `127.0.0.1` (reached through
-//! `allow_loopback_http_for_tests`). Its description is changed through its
-//! site variable `describe`, and every test of this file takes one turn
-//! (`TURN`), held across processes, so no test sees another's variables.
+//! One contract suite (`contract_*`), run against both providers of the slot:
+//! the `test_human_check` fixture plugin and `trovato_captcha`, which verifies
+//! with Cloudflare Turnstile (B317b). Each one's verify step calls a mock on
+//! `127.0.0.1` (reached through `allow_loopback_http_for_tests`). The
+//! fixture's description is changed through its site variable `describe`, and
+//! every test of this file takes one turn (`TURN`), held across processes, so
+//! no test sees another's variables.
 //!
 //! Needs PostgreSQL and Redis, and the plugins built by
 //! `scripts/ci-build-plugins.sh`.
@@ -44,6 +46,16 @@ const VERIFIER: &str = "https://verify.human-check.test";
 const TOKEN_FIELD: &str = "test-human-check-token";
 const ELEMENT: &str = r#"class="test-human-check""#;
 
+const CAPTCHA: &str = "trovato_captcha";
+/// What `trovato_captcha` describes.
+const TURNSTILE_SCRIPT: &str = "https://challenges.cloudflare.com/turnstile/v0/api.js";
+const TURNSTILE: &str = "https://challenges.cloudflare.com";
+const TURNSTILE_FIELD: &str = "cf-turnstile-response";
+const TURNSTILE_ELEMENT: &str = r#"class="cf-turnstile""#;
+/// The keys these tests set. The mock reads them; Cloudflare never does.
+const TURNSTILE_SITE_KEY: &str = "b317b-site-key";
+const TURNSTILE_SECRET: &str = "b317b-secret&key";
+
 /// The token the mock passes.
 const GOOD: &str = "good-token";
 
@@ -56,6 +68,46 @@ const WRONG: &str = "The fixture says this token is wrong.";
 /// The fixture's variables are site wide: one test of this file at a time,
 /// in every process.
 static TURN: common::SiteLock = common::SiteLock::new("human_check_slot_test");
+
+/// `trovato_captcha`'s variables are site wide too, and `plugin_settings_test`
+/// writes its secret under the same name.
+static CAPTCHA_SETTINGS: common::SiteLock = common::SiteLock::new("trovato_captcha_settings");
+
+/// One provider of the slot, as the contract suite sees it.
+struct Case {
+    /// The process's app with this provider chosen.
+    app: fn() -> &'static TestApp,
+    /// The challenge script and element the kernel renders.
+    script: &'static str,
+    element: &'static str,
+    site_key: &'static str,
+    token_field: &'static str,
+    /// What the provider says of a token its verifier refuses.
+    wrong: &'static str,
+    /// Tokens the provider gets no usable verdict for.
+    broken: &'static [&'static str],
+}
+
+const FIXTURE_CASE: Case = Case {
+    app: provider_app,
+    script: SCRIPT,
+    element: ELEMENT,
+    site_key: "fixture-site-key",
+    token_field: TOKEN_FIELD,
+    wrong: WRONG,
+    broken: &["trap", "slow", "junk"],
+};
+
+const CAPTCHA_CASE: Case = Case {
+    app: captcha_app,
+    script: TURNSTILE_SCRIPT,
+    element: TURNSTILE_ELEMENT,
+    site_key: TURNSTILE_SITE_KEY,
+    token_field: TURNSTILE_FIELD,
+    wrong: "CAPTCHA verification failed",
+    // `down`: an HTTP 500 whose body claims success.
+    broken: &["junk", "down"],
+};
 
 /// The provider app's `HUMAN_CHECK_FORMS`: the default four forms and the
 /// set-password form, which only an operator's list marks.
@@ -72,9 +124,12 @@ const TYPE_SEED_LOCK: i64 = 0x_B317_A000_0001;
 
 /// A verifier on `127.0.0.1`: `good-token` passes, `slow` answers after three
 /// seconds (past the fixture's one second timeout), `junk` answers a body that
-/// is not JSON, anything else fails. Records every request.
+/// is not JSON, `down` answers a 500 that claims success, anything else fails.
+/// Records every request. `url` speaks the fixture's JSON, `siteverify_url`
+/// Turnstile's form.
 struct Mock {
     url: String,
+    siteverify_url: String,
     seen: Arc<Mutex<Vec<Value>>>,
 }
 
@@ -83,6 +138,7 @@ impl Mock {
         let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let app = axum::Router::new()
             .route("/verify", post(Self::answer))
+            .route("/siteverify", post(Self::siteverify))
             .with_state(Arc::clone(&seen));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -91,7 +147,54 @@ impl Mock {
         });
         let url = format!("http://{addr}/verify");
         trovato_kernel::host::allow_loopback_http_for_tests(&url);
-        Self { url, seen }
+        let siteverify_url = format!("http://{addr}/siteverify");
+        trovato_kernel::host::allow_loopback_http_for_tests(&siteverify_url);
+        Self {
+            url,
+            siteverify_url,
+            seen,
+        }
+    }
+
+    /// Cloudflare's siteverify: a form in, `{"success", "error-codes"}` out.
+    /// Records the posted pairs in order, so a test sees a parameter sent
+    /// twice.
+    async fn siteverify(
+        State(seen): State<Arc<Mutex<Vec<Value>>>>,
+        body: String,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        let value = |name: &str| {
+            pairs
+                .iter()
+                .rev()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        };
+        let token = value("response").unwrap_or_default();
+        let secret = value("secret").unwrap_or_default();
+        seen.lock().unwrap().push(json!({
+            "token": token,
+            "client_address": value("remoteip"),
+            "pairs": pairs,
+        }));
+        let refused = |code: &str| {
+            axum::Json(json!({"success": false, "error-codes": [code]})).into_response()
+        };
+        match token.as_str() {
+            _ if secret != TURNSTILE_SECRET => refused("invalid-input-secret"),
+            GOOD => axum::Json(json!({"success": true, "error-codes": []})).into_response(),
+            "junk" => "this is not json".into_response(),
+            "down" => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"success": true})),
+            )
+                .into_response(),
+            _ => refused("invalid-input-response"),
+        }
     }
 
     async fn answer(
@@ -132,16 +235,16 @@ fn mock() -> &'static Mock {
 // Apps
 // ---------------------------------------------------------------------------
 
-/// The slot choice with the fixture chosen.
-fn chosen() -> SlotChoices {
-    SlotChoices::from_settings(|k| (k == SETTING).then(|| format!("plugin:{FIXTURE}"))).unwrap()
+/// The slot choice with `plugin` chosen.
+fn chosen(plugin: &str) -> SlotChoices {
+    SlotChoices::from_settings(|k| (k == SETTING).then(|| format!("plugin:{plugin}"))).unwrap()
 }
 
-/// An app with the fixture chosen and the contact plugin enabled. Both
+/// An app with `provider` chosen and the contact plugin enabled. Both
 /// plugins' status rows are put back once it is built; the app keeps what it
 /// loaded.
-async fn build_provider_app() -> TestApp {
-    common::plugin_turns::in_plugin_status_turns_put_back(&[FIXTURE, CONTACT], async {
+async fn build_provider_app(provider: &'static str) -> TestApp {
+    common::plugin_turns::in_plugin_status_turns_put_back(&[provider, CONTACT], async {
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
         common::ensure_database_migrated(&url).await;
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -149,7 +252,7 @@ async fn build_provider_app() -> TestApp {
             .connect(&url)
             .await
             .unwrap();
-        for plugin in [FIXTURE, CONTACT] {
+        for plugin in [provider, CONTACT] {
             status::install_plugin(&pool, plugin, "0.108.0")
                 .await
                 .unwrap();
@@ -160,7 +263,7 @@ async fn build_provider_app() -> TestApp {
         pool.close().await;
         TestApp::with_config(|c| {
             c.plugins_dirs = vec![common::project_root().join("plugins")];
-            c.slots = chosen();
+            c.slots = chosen(provider);
             c.human_check_forms =
                 trovato_kernel::services::human_check::forms_from_setting(Some(MARKED)).unwrap();
         })
@@ -175,9 +278,22 @@ fn provider_app() -> &'static TestApp {
     static APP: OnceLock<TestApp> = OnceLock::new();
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || handle.block_on(build_provider_app()))
+        std::thread::spawn(move || handle.block_on(build_provider_app(FIXTURE)))
             .join()
             .expect("provider app init thread panicked")
+    })
+}
+
+/// The process's app with `trovato_captcha` chosen. The policy gains the
+/// provider's sources at startup, so the caller has set the site key
+/// ([`captcha_keys`]) before the first use.
+fn captcha_app() -> &'static TestApp {
+    static APP: OnceLock<TestApp> = OnceLock::new();
+    APP.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || handle.block_on(build_provider_app(CAPTCHA)))
+            .join()
+            .expect("captcha app init thread panicked")
     })
 }
 
@@ -187,7 +303,12 @@ fn provider_app() -> &'static TestApp {
 
 /// Set the fixture's site variable `name` for this test.
 async fn set_variable(db: &sqlx::PgPool, name: &str, value: &str) {
-    let key = format!("plugin.{FIXTURE}.{name}");
+    set_plugin_variable(db, FIXTURE, name, value).await;
+}
+
+/// Set the site variable `name` of `plugin` for this test.
+async fn set_plugin_variable(db: &sqlx::PgPool, plugin: &str, name: &str, value: &str) {
+    let key = format!("plugin.{plugin}.{name}");
     SiteConfig::set(db, &key, json!(value)).await.unwrap();
     let db = db.clone();
     defer_cleanup(move || async move {
@@ -198,6 +319,27 @@ async fn set_variable(db: &sqlx::PgPool, name: &str, value: &str) {
 /// Point the fixture at `url` for this test.
 async fn verify_at(db: &sqlx::PgPool, url: &str) {
     set_variable(db, "verify_url", url).await;
+}
+
+/// Hold `trovato_captcha`'s settings for this test, with both Turnstile keys
+/// set and siteverify at the mock.
+async fn captcha_keys() {
+    CAPTCHA_SETTINGS.hold().await;
+    let db = &shared_app().await.db;
+    for (name, value) in [
+        ("turnstile_site_key", TURNSTILE_SITE_KEY),
+        ("turnstile_secret_key", TURNSTILE_SECRET),
+        ("turnstile_verify_url", mock().siteverify_url.as_str()),
+    ] {
+        set_plugin_variable(db, CAPTCHA, name, value).await;
+    }
+}
+
+/// Take `trovato_captcha`'s variable `name` away; [`captcha_keys`] cleans up.
+async fn unset_captcha(db: &sqlx::PgPool, name: &str) {
+    SiteConfig::delete(db, &format!("plugin.{CAPTCHA}.{name}"))
+        .await
+        .unwrap();
 }
 
 /// Open registration for this test, putting the setting back after.
@@ -495,13 +637,24 @@ async fn post_public(
     name: &str,
     token: Option<&str>,
 ) -> (StatusCode, String) {
+    post_public_in(app, form, name, TOKEN_FIELD, token).await
+}
+
+/// [`post_public`] with the token in `token_field`.
+async fn post_public_in(
+    app: &TestApp,
+    form: &PublicForm,
+    name: &str,
+    token_field: &str,
+    token: Option<&str>,
+) -> (StatusCode, String) {
     let mut visitor = Visitor::anonymous(form.form_id);
     let (status, _, html) = visitor.get(app, form.path).await;
     assert_eq!(status, StatusCode::OK, "{}: {html}", form.path);
     let owned = fields_for(form, name);
     let mut fields: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     if let Some(token) = token {
-        fields.push((TOKEN_FIELD, token));
+        fields.push((token_field, token));
     }
     visitor
         .post(app, form.path, &html, form.form_id, &fields)
@@ -510,17 +663,18 @@ async fn post_public(
 
 /// The widget's element and script are on the form `form_id` of `html`, the
 /// element above the form's submit button.
-fn assert_widget(html: &str, form_id: &str) {
+fn assert_widget(case: &Case, html: &str, form_id: &str) {
+    let (script, site_key) = (case.script, case.site_key);
     let form = common::form_in(html, form_id).unwrap_or_else(|| panic!("no {form_id} form"));
     let element = form
-        .find(ELEMENT)
+        .find(case.element)
         .unwrap_or_else(|| panic!("{form_id}: no widget element in {form}"));
     assert!(
-        form.contains(r#"data-sitekey="fixture-site-key""#),
+        form.contains(&format!(r#"data-sitekey="{site_key}""#)),
         "{form_id}: the element's data attribute"
     );
     assert!(
-        form.contains(&format!(r#"<script src="{SCRIPT}" async defer></script>"#)),
+        form.contains(&format!(r#"<script src="{script}" async defer></script>"#)),
         "{form_id}: the provider's script, async and deferred: {form}"
     );
     assert!(
@@ -587,19 +741,43 @@ fn assert_refused_beside_widget(html: &str, form_id: &str, words: &str) {
 // (a) Which forms carry the widget, and the policy
 // ---------------------------------------------------------------------------
 
+/// Every marked public form carries the widget; `assert_policy` checks the
+/// policy each page is served with.
+async fn contract_widget(case: &Case, assert_policy: fn(&str)) {
+    let app = (case.app)();
+    open_registration(&app.db).await;
+    for form in [&REGISTER, &RESET, &CONTACT_FORM] {
+        let mut visitor = Visitor::anonymous(form.form_id);
+        let (status, csp, html) = visitor.get(app, form.path).await;
+        assert_eq!(status, StatusCode::OK, "{}: {html}", form.path);
+        assert_widget(case, &html, form.form_id);
+        assert_policy(&csp);
+    }
+}
+
 #[test]
 fn the_marked_public_forms_carry_the_widget_and_the_policy_its_sources() {
     run_test(async {
         TURN.hold().await;
-        let app = provider_app();
-        open_registration(&app.db).await;
-        for form in [&REGISTER, &RESET, &CONTACT_FORM] {
-            let mut visitor = Visitor::anonymous(form.form_id);
-            let (status, csp, html) = visitor.get(app, form.path).await;
-            assert_eq!(status, StatusCode::OK, "{}: {html}", form.path);
-            assert_widget(&html, form.form_id);
-            assert_sources(&csp);
-        }
+        contract_widget(&FIXTURE_CASE, assert_sources).await;
+    });
+}
+
+#[test]
+fn captcha_the_marked_public_forms_carry_turnstile_and_the_policy_only_its_origin() {
+    run_test(async {
+        TURN.hold().await;
+        captcha_keys().await;
+        contract_widget(&CAPTCHA_CASE, |csp| {
+            // Today's policy, Cloudflare's origin in two directives, and not
+            // one thing more.
+            let expected = TODAYS_CSP.replace(
+                "'wasm-unsafe-eval'",
+                &format!("'wasm-unsafe-eval' {TURNSTILE}"),
+            );
+            assert_eq!(csp, format!("{expected}; frame-src 'self' {TURNSTILE}"));
+        })
+        .await;
     });
 }
 
@@ -643,97 +821,162 @@ fn login_admin_forms_and_the_comment_form_carry_no_widget() {
 // (b) The token decides
 // ---------------------------------------------------------------------------
 
+/// A token the verifier accepts sends every marked form on, and the provider
+/// is asked once per submission. Returns what the verifier heard of the
+/// registration.
+async fn contract_valid_token(case: &Case) -> Value {
+    let app = (case.app)();
+    let mock = mock();
+    open_registration(&app.db).await;
+    let name = common::username("b317a-pass");
+    forget_account(&app.db, &name);
+    let before = mock.requests().len();
+    let (status, html) = post_public_in(app, &REGISTER, &name, case.token_field, Some(GOOD)).await;
+    assert!(
+        status.is_success() || status.is_redirection(),
+        "{status}: {html}"
+    );
+    assert!(account_exists(&app.db, &name).await, "registered: {html}");
+    let asked = mock.requests();
+    assert_eq!(
+        asked.len(),
+        before + 1,
+        "verify is asked once per submission"
+    );
+    let last = asked.last().unwrap().clone();
+    assert_eq!(last["token"], GOOD);
+    assert!(
+        last["client_address"]
+            .as_str()
+            .is_some_and(|a| !a.is_empty()),
+        "{last}"
+    );
+
+    // The other forms pass with the same token.
+    for form in [&RESET, &CONTACT_FORM] {
+        let (status, html) = post_public_in(app, form, &name, case.token_field, Some(GOOD)).await;
+        // Past the check, the handler answered: the reset request's
+        // answer page, the contact plugin's own answer.
+        if form.form_id == RESET.form_id {
+            assert_eq!(status, StatusCode::OK, "{html}");
+            assert!(reset_answered(&html), "the reset was asked: {html}");
+        } else {
+            assert!(contact_answered(&html), "the message was handled: {html}");
+        }
+        assert!(!html.contains(case.wrong), "{}: {html}", form.form_id);
+        assert!(
+            !html.to_lowercase().contains("complete the human check"),
+            "{}: {html}",
+            form.form_id
+        );
+        // The kernel's own refusal, not the page's other "try again"
+        // strings (an upload's, the assistant's).
+        assert!(
+            !html.contains("The human check could not be completed"),
+            "{}: {html}",
+            form.form_id
+        );
+    }
+    last
+}
+
 #[test]
 fn a_valid_token_passes_and_the_provider_hears_the_form_and_address() {
     run_test(async {
         TURN.hold().await;
-        let app = provider_app();
-        let mock = mock();
-        verify_at(&app.db, &mock.url).await;
-        open_registration(&app.db).await;
-        let name = common::username("b317a-pass");
-        forget_account(&app.db, &name);
-        let before = mock.requests().len();
-        let (status, html) = post_public(app, &REGISTER, &name, Some(GOOD)).await;
-        assert!(
-            status.is_success() || status.is_redirection(),
-            "{status}: {html}"
-        );
-        assert!(account_exists(&app.db, &name).await, "registered: {html}");
-        let asked = mock.requests();
+        verify_at(&provider_app().db, &mock().url).await;
+        let heard = contract_valid_token(&FIXTURE_CASE).await;
+        assert_eq!(heard["form_id"], "user_register");
+    });
+}
+
+#[test]
+fn captcha_a_token_siteverify_accepts_passes_every_marked_form() {
+    run_test(async {
+        TURN.hold().await;
+        captcha_keys().await;
+        let heard = contract_valid_token(&CAPTCHA_CASE).await;
+        // The secret's own `&` arrives inside its value.
         assert_eq!(
-            asked.len(),
-            before + 1,
-            "verify is asked once per submission"
+            heard["pairs"],
+            json!([
+                ["secret", TURNSTILE_SECRET],
+                ["response", GOOD],
+                ["remoteip", heard["client_address"]],
+            ])
         );
-        let last = asked.last().unwrap();
-        assert_eq!(last["token"], GOOD);
-        assert_eq!(last["form_id"], "user_register");
+    });
+}
+
+/// A missing, empty or wrong token is refused beside the widget on every
+/// marked form, and nothing is saved.
+async fn contract_refused_token(case: &Case) {
+    let app = (case.app)();
+    open_registration(&app.db).await;
+    for (token, words) in [
+        (None, "complete the human check"),
+        (Some(""), "complete the human check"),
+        (Some("wrong-token"), case.wrong),
+    ] {
+        let name = common::username("b317a-refused");
+        forget_account(&app.db, &name);
+        let (_, html) = post_public_in(app, &REGISTER, &name, case.token_field, token).await;
+        assert_refused_beside_widget(&html, "user_register", words);
         assert!(
-            last["client_address"]
-                .as_str()
-                .is_some_and(|a| !a.is_empty()),
-            "{last}"
+            !account_exists(&app.db, &name).await,
+            "{token:?} registered"
         );
 
-        // The other forms pass with the same token.
-        for form in [&RESET, &CONTACT_FORM] {
-            let (status, html) = post_public(app, form, &name, Some(GOOD)).await;
-            // Past the check, the handler answered: the reset request's
-            // answer page, the contact plugin's own answer.
-            if form.form_id == RESET.form_id {
-                assert_eq!(status, StatusCode::OK, "{html}");
-                assert!(reset_answered(&html), "the reset was asked: {html}");
-            } else {
-                assert!(contact_answered(&html), "the message was handled: {html}");
-            }
-            assert!(!html.contains(WRONG), "{}: {html}", form.form_id);
-            assert!(
-                !html.to_lowercase().contains("complete the human check"),
-                "{}: {html}",
-                form.form_id
-            );
-            // The kernel's own refusal, not the page's other "try again"
-            // strings (an upload's, the assistant's).
-            assert!(
-                !html.contains("The human check could not be completed"),
-                "{}: {html}",
-                form.form_id
-            );
-        }
-    });
+        let (_, html) = post_public_in(app, &CONTACT_FORM, &name, case.token_field, token).await;
+        assert_refused_beside_widget(&html, "trovato_contact_message", words);
+        assert!(!contact_answered(&html), "{token:?}: {html}");
+
+        let (_, html) = post_public_in(app, &RESET, &name, case.token_field, token).await;
+        assert_refused_beside_widget(&html, "user_password_reset_request", words);
+        assert!(!reset_answered(&html), "{token:?}: the reset was asked");
+    }
 }
 
 #[test]
 fn a_missing_empty_or_wrong_token_is_refused_beside_the_widget_and_nothing_is_saved() {
     run_test(async {
         TURN.hold().await;
-        let app = provider_app();
-        let mock = mock();
-        verify_at(&app.db, &mock.url).await;
+        verify_at(&provider_app().db, &mock().url).await;
+        contract_refused_token(&FIXTURE_CASE).await;
+    });
+}
+
+#[test]
+fn captcha_a_missing_empty_or_wrong_token_is_refused_and_nothing_is_saved() {
+    run_test(async {
+        TURN.hold().await;
+        captcha_keys().await;
+        contract_refused_token(&CAPTCHA_CASE).await;
+    });
+}
+
+/// The token is the visitor's: parameters written into it stay one value of
+/// `response`, so they neither replace the secret nor shorten the token.
+#[test]
+fn captcha_a_token_holding_form_parameters_arrives_as_one_response() {
+    run_test(async {
+        TURN.hold().await;
+        captcha_keys().await;
+        let app = captcha_app();
         open_registration(&app.db).await;
-        for (token, words) in [
-            (None, "complete the human check"),
-            (Some(""), "complete the human check"),
-            (Some("wrong-token"), WRONG),
-        ] {
-            let name = common::username("b317a-refused");
-            forget_account(&app.db, &name);
-            let (_, html) = post_public(app, &REGISTER, &name, token).await;
-            assert_refused_beside_widget(&html, "user_register", words);
-            assert!(
-                !account_exists(&app.db, &name).await,
-                "{token:?} registered"
-            );
-
-            let (_, html) = post_public(app, &CONTACT_FORM, &name, token).await;
-            assert_refused_beside_widget(&html, "trovato_contact_message", words);
-            assert!(!contact_answered(&html), "{token:?}: {html}");
-
-            let (_, html) = post_public(app, &RESET, &name, token).await;
-            assert_refused_beside_widget(&html, "user_password_reset_request", words);
-            assert!(!reset_answered(&html), "{token:?}: the reset was asked");
-        }
+        let name = common::username("b317b-inject");
+        forget_account(&app.db, &name);
+        let token = format!("x&secret=x&response={GOOD}");
+        let before = mock().requests().len();
+        let (_, html) = post_public_in(app, &REGISTER, &name, TURNSTILE_FIELD, Some(&token)).await;
+        assert_refused_beside_widget(&html, "user_register", CAPTCHA_CASE.wrong);
+        assert!(!account_exists(&app.db, &name).await);
+        let asked = mock().requests();
+        assert_eq!(asked.len(), before + 1);
+        let pairs = asked.last().unwrap()["pairs"].clone();
+        assert_eq!(pairs.as_array().unwrap().len(), 3, "{pairs}");
+        assert_eq!(pairs[0], json!(["secret", TURNSTILE_SECRET]));
+        assert_eq!(pairs[1], json!(["response", token]));
     });
 }
 
@@ -741,38 +984,90 @@ fn a_missing_empty_or_wrong_token_is_refused_beside_the_widget_and_nothing_is_sa
 // (c) A provider that cannot answer refuses the submission
 // ---------------------------------------------------------------------------
 
+/// A provider that gets no usable verdict (its broken tokens, then nothing
+/// listening at its variable `plugin`.`url_variable`) refuses with "try again".
+async fn contract_no_verdict(case: &Case, plugin: &str, url_variable: &str) {
+    let app = (case.app)();
+    open_registration(&app.db).await;
+    for token in case.broken {
+        let name = common::username("b317a-broken");
+        forget_account(&app.db, &name);
+        let (_, html) = post_public_in(app, &REGISTER, &name, case.token_field, Some(token)).await;
+        assert_refused_beside_widget(&html, "user_register", TRY_AGAIN);
+        assert!(!account_exists(&app.db, &name).await, "{token} registered");
+    }
+
+    // Nothing listening where the verifier should be.
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    let nowhere = format!("http://{closed}/verify");
+    trovato_kernel::host::allow_loopback_http_for_tests(&nowhere);
+    let key = format!("plugin.{plugin}.{url_variable}");
+    SiteConfig::set(&app.db, &key, json!(nowhere))
+        .await
+        .unwrap();
+    let name = common::username("b317a-down");
+    forget_account(&app.db, &name);
+    let (_, html) = post_public_in(app, &REGISTER, &name, case.token_field, Some(GOOD)).await;
+    assert_refused_beside_widget(&html, "user_register", TRY_AGAIN);
+    assert!(!account_exists(&app.db, &name).await);
+}
+
 #[test]
 fn a_trap_timeout_unreadable_answer_or_unreachable_verifier_refuses_with_try_again() {
     run_test(async {
         TURN.hold().await;
-        let app = provider_app();
-        let mock = mock();
-        open_registration(&app.db).await;
-        verify_at(&app.db, &mock.url).await;
-        for token in ["trap", "slow", "junk"] {
-            let name = common::username("b317a-broken");
-            forget_account(&app.db, &name);
-            let (_, html) = post_public(app, &REGISTER, &name, Some(token)).await;
-            assert_refused_beside_widget(&html, "user_register", TRY_AGAIN);
-            assert!(!account_exists(&app.db, &name).await, "{token} registered");
-        }
+        verify_at(&provider_app().db, &mock().url).await;
+        contract_no_verdict(&FIXTURE_CASE, FIXTURE, "verify_url").await;
+    });
+}
 
-        // Nothing listening where the verifier should be.
-        let closed = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap()
-        };
-        let nowhere = format!("http://{closed}/verify");
-        trovato_kernel::host::allow_loopback_http_for_tests(&nowhere);
-        let key = format!("plugin.{FIXTURE}.verify_url");
-        SiteConfig::set(&app.db, &key, json!(nowhere))
-            .await
-            .unwrap();
-        let name = common::username("b317a-down");
+#[test]
+fn captcha_an_unreadable_failed_or_unreachable_siteverify_refuses_with_try_again() {
+    run_test(async {
+        TURN.hold().await;
+        captcha_keys().await;
+        contract_no_verdict(&CAPTCHA_CASE, CAPTCHA, "turnstile_verify_url").await;
+    });
+}
+
+#[test]
+fn captcha_with_either_key_missing_every_submission_is_refused_and_nothing_is_asked() {
+    run_test(async {
+        TURN.hold().await;
+        captcha_keys().await;
+        let app = captcha_app();
+        open_registration(&app.db).await;
+        let before = mock().requests().len();
+
+        // No secret: the widget shows, and no token can be verified.
+        unset_captcha(&app.db, "turnstile_secret_key").await;
+        let name = common::username("b317b-nosecret");
         forget_account(&app.db, &name);
-        let (_, html) = post_public(app, &REGISTER, &name, Some(GOOD)).await;
+        let (_, html) = post_public_in(app, &REGISTER, &name, TURNSTILE_FIELD, Some(GOOD)).await;
+        assert_widget(&CAPTCHA_CASE, &html, "user_register");
         assert_refused_beside_widget(&html, "user_register", TRY_AGAIN);
         assert!(!account_exists(&app.db, &name).await);
+
+        // No site key: no widget, and the form says so.
+        set_plugin_variable(&app.db, CAPTCHA, "turnstile_secret_key", TURNSTILE_SECRET).await;
+        unset_captcha(&app.db, "turnstile_site_key").await;
+        let mut visitor = Visitor::anonymous("b317b-nokey");
+        let (status, _, html) = visitor.get(app, "/user/register").await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let form = common::form_in(&html, "user_register").unwrap();
+        assert!(!form.contains("<script"), "{form}");
+        assert!(!form.contains(TURNSTILE_ELEMENT), "{form}");
+        assert!(
+            form.contains("The human check is not available right now"),
+            "{form}"
+        );
+        let (_, html) = post_public_in(app, &REGISTER, &name, TURNSTILE_FIELD, Some(GOOD)).await;
+        assert_refused_beside_widget(&html, "user_register", TRY_AGAIN);
+        assert!(!account_exists(&app.db, &name).await);
+        assert_eq!(mock().requests().len(), before, "nothing was asked");
     });
 }
 
@@ -910,7 +1205,7 @@ fn a_list_in_the_setting_refuses_to_start() {
             .unwrap_err();
     assert!(e.to_string().contains("exactly one provider"), "{e}");
     assert!(e.to_string().contains(SETTING), "{e}");
-    let one = chosen();
+    let one = chosen(FIXTURE);
     assert_eq!(
         one.providers("form.human_check"),
         [trovato_kernel::slots::Provider::Plugin(FIXTURE.to_string())]
@@ -965,7 +1260,7 @@ fn a_refused_description_at_startup_adds_nothing_to_the_policy() {
         set_variable(&db, "describe", "bad_csp").await;
         // Built off thread: its future is not `Send`.
         let handle = common::shared_runtime_handle();
-        let app = std::thread::spawn(move || handle.block_on(build_provider_app()))
+        let app = std::thread::spawn(move || handle.block_on(build_provider_app(FIXTURE)))
             .join()
             .expect("app init thread panicked");
         let mut visitor = Visitor::anonymous("startup");
@@ -1088,7 +1383,7 @@ fn a_form_the_operators_list_marks_is_checked_as_a_page_and_as_json() {
         let mut visitor = Visitor::anonymous("set-password");
         let (status, csp, html) = visitor.get(app, &link).await;
         assert_eq!(status, StatusCode::OK, "{html}");
-        assert_widget(&html, "user_password_reset");
+        assert_widget(&FIXTURE_CASE, &html, "user_password_reset");
         assert_sources(&csp);
 
         // As JSON: refused without a token, and the link is not spent.

@@ -21,6 +21,10 @@ const SECRET_KEY: &str = "plugin.trovato_captcha.turnstile_secret_key";
 /// stored setting; one at a time.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The stored secret is site wide, and `human_check_slot_test` runs
+/// `trovato_captcha` on it under the same name, in another process.
+static CAPTCHA_SETTINGS: common::SiteLock = common::SiteLock::new("trovato_captcha_settings");
+
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
 /// A dedicated app whose `plugins_dirs` points at the real `plugins/`
@@ -122,8 +126,10 @@ async fn stored_secret(app: &TestApp) -> Option<serde_json::Value> {
     SiteConfig::get(&app.db, SECRET_KEY).await.unwrap()
 }
 
-/// Restore whatever `SECRET_KEY` held before a test, after it ends.
+/// Hold the captcha settings, and restore whatever `SECRET_KEY` held before a
+/// test, after it ends.
 async fn clear_secret_on_exit(app: &TestApp) {
+    CAPTCHA_SETTINGS.hold().await;
     let before = SiteConfig::get(&app.db, SECRET_KEY).await.unwrap();
     let db = app.db.clone();
     defer_cleanup(move || async move {

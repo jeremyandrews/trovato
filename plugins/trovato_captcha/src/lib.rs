@@ -123,101 +123,119 @@ fn interpret_siteverify(body: Option<&str>) -> String {
 mod tests {
     use super::*;
 
+    fn verify(token: &str) -> HumanCheckVerdict {
+        let request = HumanCheckRequest::Verify {
+            v: HUMAN_CHECK_REQUEST_VERSION,
+            token: token.to_string(),
+            client_address: "203.0.113.7".to_string(),
+            form_id: "user_register".to_string(),
+        };
+        let answer = __inner_tap_slot_form_human_check(request);
+        serde_json::from_value(answer).unwrap()
+    }
+
     #[test]
     fn perm_returns_captcha_permission() {
         let perms = __inner_tap_perm();
         assert_eq!(perms.len(), 1);
         assert_eq!(perms[0].name, "administer captcha");
+        assert_eq!(perms[0].description, "Configure CAPTCHA settings");
     }
 
     #[test]
-    fn validate_skips_when_no_token() {
-        let input = serde_json::json!({
-            "form_id": "contact_form",
-            "values": {"name": "Alice"}
+    fn verify_refuses_when_no_token() {
+        assert_eq!(verify("").result, HumanCheckResult::Fail);
+    }
+
+    #[test]
+    fn verify_refuses_blank_token() {
+        assert_eq!(verify("  ").result, HumanCheckResult::Fail);
+    }
+
+    #[test]
+    fn verify_with_token_but_no_secret_key_is_an_error() {
+        // Stub variables_get returns the default (""), so the secret is unset.
+        assert_eq!(verify("some-token").result, HumanCheckResult::Error);
+    }
+
+    #[test]
+    fn describe_without_a_site_key_is_an_error() {
+        // Nothing the kernel could read as a description: the form refuses.
+        let answer = __inner_tap_slot_form_human_check(HumanCheckRequest::Describe {
+            v: HUMAN_CHECK_REQUEST_VERSION,
         });
-        let result = __inner_tap_form_validate(serde_json::to_string(&input).unwrap());
-        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(parsed["errors"].as_array().unwrap().is_empty());
+        assert!(serde_json::from_value::<HumanCheckDescription>(answer.clone()).is_err());
+        let verdict: HumanCheckVerdict = serde_json::from_value(answer).unwrap();
+        assert_eq!(verdict.result, HumanCheckResult::Error);
     }
 
     #[test]
-    fn validate_skips_when_no_values() {
-        let input = serde_json::json!({"form_id": "contact_form"});
-        let result = __inner_tap_form_validate(serde_json::to_string(&input).unwrap());
-        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(parsed["errors"].as_array().unwrap().is_empty());
+    fn description_names_cloudflare_and_nothing_else() {
+        let d = description("the-site-key");
+        assert_eq!(
+            d.script,
+            "https://challenges.cloudflare.com/turnstile/v0/api.js"
+        );
+        assert_eq!(d.element.tag, "div");
+        assert_eq!(d.element.attributes.len(), 2);
+        assert_eq!(d.element.attributes["class"], "cf-turnstile");
+        assert_eq!(d.element.attributes["data-sitekey"], "the-site-key");
+        assert_eq!(d.token_field, "cf-turnstile-response");
+        assert_eq!(d.csp.script_src, ["https://challenges.cloudflare.com"]);
+        assert_eq!(d.csp.frame_src, ["https://challenges.cloudflare.com"]);
+        assert!(d.csp.connect_src.is_empty());
     }
 
     #[test]
-    fn validate_skips_empty_token() {
-        let input = serde_json::json!({
-            "form_id": "contact_form",
-            "values": {"cf-turnstile-response": ""}
-        });
-        let result = __inner_tap_form_validate(serde_json::to_string(&input).unwrap());
-        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(parsed["errors"].as_array().unwrap().is_empty());
+    fn siteverify_body_is_form_encoded_and_carries_the_address() {
+        let body = siteverify_body("s&k=1", "tok&secret=x", "2001:db8::7");
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(
+            pairs,
+            [
+                pair("secret", "s&k=1"),
+                pair("response", "tok&secret=x"),
+                pair("remoteip", "2001:db8::7"),
+            ]
+        );
     }
 
-    #[test]
-    fn validate_with_token_but_no_secret_key() {
-        // Stub variables_get returns the default (""), so secret key is empty
-        let input = serde_json::json!({
-            "form_id": "contact_form",
-            "values": {"cf-turnstile-response": "some-token"}
-        });
-        let result = __inner_tap_form_validate(serde_json::to_string(&input).unwrap());
-        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        // No secret key configured, so validation is skipped
-        assert!(parsed["errors"].as_array().unwrap().is_empty());
-    }
-
-    #[test]
-    fn validate_handles_invalid_json() {
-        let result = __inner_tap_form_validate("not json".to_string());
-        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(parsed["errors"].as_array().unwrap().is_empty());
-    }
-
-    // TQ-F3: the CAPTCHA *reject* decision (previously untested — all prior
-    // tests exercised only the skip path). `interpret_siteverify` is the seam.
+    // TQ-F3: `interpret_siteverify` is the seam for the accept/reject decision.
 
     #[test]
     fn interpret_accepts_successful_verification() {
-        let result = interpret_siteverify(Some(r#"{"success":true}"#));
-        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(parsed["errors"].as_array().unwrap().is_empty());
+        let verdict = interpret_siteverify(Some(r#"{"success":true}"#));
+        assert_eq!(verdict.result, HumanCheckResult::Pass);
     }
 
     #[test]
     fn interpret_rejects_unsuccessful_verification() {
         let body = r#"{"success":false,"error-codes":["invalid-input-response"]}"#;
-        let result = interpret_siteverify(Some(body));
-        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        let errors = parsed["errors"].as_array().unwrap();
-        assert_eq!(errors.len(), 1, "an invalid token must be rejected");
-        assert!(
-            errors[0].as_str().unwrap().contains("verification failed"),
-            "reject message expected, got {errors:?}"
+        let verdict = interpret_siteverify(Some(body));
+        assert_eq!(
+            verdict.result,
+            HumanCheckResult::Fail,
+            "an invalid token must be rejected"
         );
+        assert!(verdict.message.unwrap().contains("verification failed"));
     }
 
     #[test]
     fn interpret_rejects_unparseable_response() {
-        let result = interpret_siteverify(Some("<html>gateway error</html>"));
-        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        let errors = parsed["errors"].as_array().unwrap();
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].as_str().unwrap().contains("verification error"));
+        for body in ["<html>gateway error</html>", "{}", r#"{"success":"true"}"#, ""] {
+            let verdict = interpret_siteverify(Some(body));
+            assert_eq!(verdict.result, HumanCheckResult::Error, "{body}");
+        }
     }
 
     #[test]
     fn interpret_reports_service_unavailable_on_request_failure() {
-        let result = interpret_siteverify(None);
-        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(
-            !parsed["errors"].as_array().unwrap().is_empty(),
+        assert_eq!(
+            interpret_siteverify(None).result,
+            HumanCheckResult::Error,
             "a failed siteverify request must not silently pass"
         );
     }
