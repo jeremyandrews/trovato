@@ -16,12 +16,33 @@
 //! site owner — and it is useless for sending mail to strangers, which is the
 //! point.
 //!
+//! **Which site's address.** The site the call is made for, learned the way
+//! every host function learns it: from the tenant scope of the request or job
+//! ([`crate::models::SiteConfig::site_mail_here`]). A call from a request on a
+//! hosted site's own host, or from a queue job, timer or other background
+//! work that belongs to that site, sends to the site's own `site_mail`; a site
+//! with none of its own inherits the network's, as it inherits the network's
+//! site name. A call on the network host, or from work that belongs to no
+//! site, sends to the network's. The plugin never supplies the site, and the
+//! address is never logged or returned to it.
+//!
+//! **Replies.** The request may carry `reply_to`, the address a reply should
+//! go to (the visitor who wrote through a contact form). It becomes the
+//! message's `Reply-To` and nothing else: the kernel never sends to it. It must
+//! be exactly one plain mailbox with no control character, the rule
+//! `send-to-address` applies to its recipient, or the call is refused with
+//! `ERR_MAIL_INVALID_REQUEST`. Without it the message keeps the site's own
+//! address as its `Reply-To`, left out when that is the recipient. Only
+//! `send-to-site-contacts` takes it; `send-to-user` and `send-to-address`
+//! refuse a request that carries one.
+//!
 //! Two consequences worth stating plainly:
 //!
-//! - **The site's own address must be configured.** With `site_mail` empty there
-//!   is no recipient to fall back to, and the call is refused rather than
-//!   guessing at one (the `from` address is a transport identity, not a contact
-//!   address).
+//! - **The site's own address must be configured.** With `site_mail` empty
+//!   (the site's, or the network's for a site that inherits it) there is no
+//!   recipient to fall back to, and the call is refused with
+//!   `ERR_MAIL_NO_RECIPIENT` rather than guessing at one (the `from` address
+//!   is a transport identity, not a contact address).
 //! - **How often a plugin may send is bounded, on every path.** The `mail`
 //!   rate-limit bucket is checked here, in the host function, keyed by plugin:
 //!   100 messages an hour by default, configurable like every other bucket

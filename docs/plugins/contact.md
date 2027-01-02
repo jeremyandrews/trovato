@@ -19,10 +19,18 @@ The plugin has no settings of its own. It needs two things from the site:
   (`/admin/config/site`). Every message goes there and nowhere else: the
   visitor cannot choose the recipient.
 
+On a network of hosted sites each site's form mails that site's own address,
+set by the site's owner on the same page of the site. A site that has not set
+one inherits the network's, as it does the network's site name, and its
+messages go to the network's address until it sets its own.
+
 Each message is sent with the subject `[contact]` and the visitor's subject (or
 "message from" and their name), and a body that starts with their name and
 address. If the visitor ticks **Attach a copy of my message as a file**, the
-message is also attached as `message.txt`. Reply to the address in the body.
+message is also attached as `message.txt`. The visitor's address is the
+message's Reply-To, so pressing Reply writes to them. An address the site's mail
+cannot use as a Reply-To (one with a non ASCII domain, say) is still accepted
+by the form: that message has no Reply-To, and the address is in the body.
 
 Messages are delivered, never stored. The plugin may send 100 messages an hour
 by default; the operator changes that with `TROVATO_RATE_LIMIT_MAIL` or the

@@ -1383,7 +1383,9 @@ async fn do_register(
         // The people who run the site the account is made on: a hosted
         // site's own address, or the network's it inherits.
         let admin_mail = if notify_admin {
-            SiteConfig::site_mail_here(state.db()).await.unwrap_or_default()
+            SiteConfig::site_mail_here(state.db())
+                .await
+                .unwrap_or_default()
         } else {
             String::new()
         };
