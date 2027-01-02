@@ -364,11 +364,10 @@ fn a_used_field_becomes_unique_in_batches_with_two_workers() {
         let app = shared_app().await;
         let t = content_type(app, "walk").await;
         let ids = seed(app, &t, 2_100, "'code ' || n").await;
-        ask(app, &t).await;
-        assert!(!is_unique(app, &t).await, "not unique before it is checked");
-
         // Held short of the end, so what was walked can be read.
         let held = hold(app, ids[2_099]).await;
+        ask(app, &t).await;
+        assert!(!is_unique(app, &t).await, "not unique before it is checked");
         for _ in 0..200 {
             tokio::join!(work(app), work(app));
             if check(app, &t).await.is_some_and(|(_, n)| n >= 2_000) {
@@ -446,8 +445,8 @@ fn cancel_removes_the_check_and_its_claims() {
         let app = shared_app().await;
         let t = content_type(app, "cancel").await;
         let ids = seed(app, &t, 1_001, "'code ' || n").await;
-        ask(app, &t).await;
         let held = hold(app, ids[1_000]).await;
+        ask(app, &t).await;
         walk_to(app, &t, 1_000).await;
         assert_eq!(claims(app, &t).await.len(), 1_000);
         let cookies = signed_in(app, "bg11b-cancel").await;
@@ -478,8 +477,8 @@ fn a_save_during_the_check_claims_and_is_refused_a_claimed_value() {
             "CASE WHEN n IN (1, 2, 1050) THEN 'twice' ELSE 'code ' || n END",
         )
         .await;
-        ask(app, &t).await;
         let held = hold(app, ids[1_059]).await;
+        ask(app, &t).await;
         walk_to(app, &t, 1_000).await;
 
         let made = create(app, &t, "made").await.expect("a new value saves");
@@ -523,8 +522,8 @@ fn claims_an_earlier_check_left_count_for_nothing() {
         let app = shared_app().await;
         let t = content_type(app, "left").await;
         let ids = seed(app, &t, 1_001, "'code ' || n").await;
-        ask(app, &t).await;
         let held = hold(app, ids[1_000]).await;
+        ask(app, &t).await;
         walk_to(app, &t, 1_000).await;
         import(app, &t, &t, None).await.expect("turned off");
         // Another test's pass of the jobs may have deleted them already.
@@ -553,8 +552,8 @@ fn two_saves_of_one_value_during_the_check_give_one_success() {
         let app = shared_app().await;
         let t = content_type(app, "two").await;
         let ids = seed(app, &t, 2, "'code ' || n").await;
-        ask(app, &t).await;
         let held = hold(app, ids[1]).await;
+        ask(app, &t).await;
         let (a, b) = tokio::join!(create(app, &t, "new"), create(app, &t, "new"));
         match (a, b) {
             (Ok(_), Err(e)) | (Err(e), Ok(_)) => {
@@ -599,7 +598,12 @@ fn a_save_held_while_the_check_starts_is_walked_or_claimed() {
         input.fields = Some(json!({ "field_code": "raced", "field_note": "gate" }));
         let (items, user) = (app.state.items(), admin());
         let mut early = Box::pin(items.create(input, &user));
-        let mut start = Box::pin(ask(app, &t));
+        // Tried again, as its message says, when the save takes long.
+        let mut start = Box::pin(async {
+            while let Err(e) = import(app, &t, &t, Some(json!(true))).await {
+                assert!(format!("{e:#}").contains("try again"), "{e:#}");
+            }
+        });
         // The save has the type's lock and waits for the gate; the start waits for it.
         assert!(
             tokio::time::timeout(Duration::from_millis(300), &mut early)
@@ -657,8 +661,8 @@ fn stage_revisions_count_and_a_publish_or_discard_leaves_the_claims_right() {
         let c = create(app, &t, "c").await.unwrap().id;
         set_in_stage(app, a, publishes, "a staged").await.unwrap();
         set_in_stage(app, b, discards, "b staged").await.unwrap();
-        ask(app, &t).await;
         let held = hold(app, c).await;
+        ask(app, &t).await;
         // Before the walk reaches them, and with a save of each kind beside it.
         let result = app.stage().publish(publishes).await.expect("publish");
         assert!(result.success, "{result:?}");
@@ -698,8 +702,8 @@ fn a_check_whose_job_died_goes_on_where_it_stopped() {
         let app = shared_app().await;
         let t = content_type(app, "died").await;
         let ids = seed(app, &t, 1_100, "'code ' || n").await;
-        ask(app, &t).await;
         let held = hold(app, ids[1_099]).await;
+        ask(app, &t).await;
         walk_to(app, &t, 1_000).await;
         let gone = sqlx::query(
             "DELETE FROM plugin_queue WHERE payload->>'check' = \
@@ -864,6 +868,10 @@ fn a_config_import_stores_the_rest_and_starts_one_check() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(id(app, t.clone()).await, started, "the same check goes on");
+        let cookies = signed_in(app, "bg11b-import").await;
+        let path = format!("/admin/structure/types/{t}/fields/field_code/edit");
+        let (_, html) = page(app, &cookies, &path).await;
+        assert!(html.contains("The check has not begun yet."), "{html}");
         held.rollback().await.unwrap();
         assert!(settle(app, &t).await);
     });
@@ -953,8 +961,8 @@ fn turning_it_off_or_deleting_the_field_during_the_check_removes_it() {
         for delete in [false, true] {
             let t = content_type(app, if delete { "gone" } else { "off" }).await;
             let ids = seed(app, &t, 1_001, "'code ' || n").await;
-            ask(app, &t).await;
             let held = hold(app, ids[1_000]).await;
+            ask(app, &t).await;
             walk_to(app, &t, 1_000).await;
             held.rollback().await.unwrap();
             if delete {
@@ -1034,6 +1042,15 @@ async fn post(app: &TestApp, cookies: &str, path: &str, form_id: &str) {
     assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
 }
 
+/// [`post`], for the check of the type other sites read.
+async fn post_others(app: &TestApp, cookies: &str, path: &str, form_id: &str) {
+    let (_, html) = page(app, cookies, path).await;
+    let field = "name=\"other_sites\" value=\"1\"";
+    assert!(html.contains(field), "{html}");
+    let (status, html) = post_with(app, cookies, path, form_id, "&other_sites=1").await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+}
+
 /// The checkbox on a field in use: the label saved with it is stored, and the field's
 /// page says how far the check is, then that the field is unique.
 #[test]
@@ -1060,6 +1077,7 @@ fn the_field_form_turns_it_on_and_shows_the_progress() {
         let (_, html) = page(app, &cookies, &path).await;
         assert!(html.contains("This field is being checked"), "{html}");
         assert!(html.contains("1,000") || html.contains("1000"), "{html}");
+        assert!(html.contains("each time cron runs"), "{html}");
         held.rollback().await.unwrap();
         assert!(settle(app, &t).await);
         let (_, html) = page(app, &cookies, &path).await;
@@ -1119,5 +1137,459 @@ fn a_value_the_viewer_may_not_see_is_only_counted() {
         .await
         .unwrap();
         assert!(!stored.contains("hidden-value"), "{stored}");
+    });
+}
+
+// =============================================================================
+// A site that changes the type while the one it read is being checked
+// =============================================================================
+
+/// The main site, whose own row every type of this file is once it is imported.
+const MAIN: Option<Uuid> = Some(trovato_kernel::models::tenant::DEFAULT_TENANT_ID);
+
+/// A type of the software's, which every site reads until it changes it.
+async fn shipped_type(app: &TestApp, label: &str) -> String {
+    let t = content_type(app, label).await;
+    sqlx::query("UPDATE item_type SET template = FALSE WHERE type = $1")
+        .bind(&t)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let types = app.state.content_types();
+    types.invalidate(&t);
+    types.get_or_load(&t).await.unwrap();
+    t
+}
+
+/// Ask for `field_code` of the row every site reads to be unique, as a plugin's
+/// declaration does.
+async fn declare(app: &TestApp, item_type: &str) {
+    let mut tx = app.db.begin().await.unwrap();
+    for sql in [
+        "SELECT set_config('trovato.unique_check', 'keep', true) WHERE $1 <> ''",
+        "UPDATE item_type SET settings = item_unique_set(settings, 'field_code', 'true') \
+         WHERE type = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(item_type)
+            .execute(&mut *tx)
+            .await
+            .expect("declare the field unique");
+    }
+    tx.commit().await.unwrap();
+}
+
+/// The states of the checks of `item_type` of `site`'s own type, or of the shared row.
+async fn states(app: &TestApp, item_type: &str, site: Option<Uuid>) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT state FROM item_unique_check \
+         WHERE item_type = $1 AND tenant_id IS NOT DISTINCT FROM $2",
+    )
+    .bind(item_type)
+    .bind(site)
+    .fetch_all(&app.db)
+    .await
+    .unwrap()
+}
+
+/// Run the jobs until the checks of `item_type` of `site` are in `wanted`.
+async fn until(app: &TestApp, item_type: &str, site: Option<Uuid>, wanted: &[&str]) {
+    for _ in 0..200 {
+        if states(app, item_type, site).await == wanted {
+            return;
+        }
+        work(app).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!(
+        "{site:?} never came to {wanted:?}: {:?}",
+        states(app, item_type, site).await
+    );
+}
+
+/// A check of the shared row that stopped for a moment at a site, which made the type its
+/// own meanwhile, leaves that site alone: its claims are its own type's.
+#[test]
+fn a_check_of_the_shared_type_leaves_a_site_that_made_it_its_own() {
+    run_test(async {
+        let app = shared_app().await;
+        let tenant = site(app, "own").await;
+        let t = content_type(app, "own").await;
+        let held = on_site(tenant, create(app, &t, "kept")).await.unwrap().id;
+        on_site(tenant, ask(app, &t)).await;
+        until(app, &t, Some(tenant), &[]).await;
+        assert!(on_site(tenant, is_unique(app, &t)).await);
+        let claimed = [("v:kept".to_string(), held)];
+        assert_eq!(claims(app, &t).await, claimed);
+
+        // As the check of the shared row stands between two of its transactions: it
+        // deletes claims, or it walks.
+        for (state, clearing) in [("stopping", true), ("checking", true), ("checking", false)] {
+            sqlx::query(
+                "INSERT INTO item_unique_check \
+                     (id, item_type, field, rule, asked, state, clearing, at_site) \
+                 VALUES (gen_random_uuid(), $1, 'field_code', '{}', 'true', $2, $3, $4)",
+            )
+            .bind(&t)
+            .bind(state)
+            .bind(clearing)
+            .bind(tenant)
+            .execute(&app.db)
+            .await
+            .unwrap();
+            until(app, &t, None, &[]).await;
+            assert_eq!(
+                claims(app, &t).await,
+                claimed,
+                "{state}, clearing {clearing}"
+            );
+        }
+        assert_taken(
+            on_site(tenant, create(app, &t, "kept")).await,
+            "the site's field is unique",
+        );
+        on_site(tenant, create(app, &t, "another")).await.unwrap();
+    });
+}
+
+/// Clearing the box on a site that read the shared type: with the change saved beside it
+/// the site has a type of its own, and that one is not checked either.
+#[test]
+fn clearing_the_box_with_another_change_stops_the_check_of_the_sites_own_type() {
+    run_test(async {
+        let app = shared_app().await;
+        let t = shipped_type(app, "cleared").await;
+        let id = create(app, &t, "one").await.unwrap().id;
+        let held = hold(app, id).await;
+        declare(app, &t).await;
+        assert_eq!(states(app, &t, None).await, ["checking"]);
+
+        let cookies = signed_in(app, "bg11b-cleared").await;
+        let path = format!("/admin/structure/types/{t}/fields/field_code/edit");
+        let (status, html) = post_with(
+            app,
+            &cookies,
+            &path,
+            "field_edit_form",
+            "&label=Shelf+mark&cardinality=1&unique_offered=1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+        held.rollback().await.unwrap();
+        until(app, &t, MAIN, &[]).await;
+        let row = ItemType::find_by_type(&app.db, &t).await.unwrap().unwrap();
+        assert!(row.settings.to_string().contains("Shelf mark"));
+        assert!(!is_unique(app, &t).await, "the box was cleared");
+        create(app, &t, "one").await.expect("held twice");
+    });
+}
+
+/// The check of the type other sites read, when the main site has changed it: whoever runs
+/// the network sees it on the main site's page, and checks again or cancels there.
+#[test]
+fn the_network_runs_the_check_of_a_type_the_main_site_has_changed() {
+    run_test(async {
+        let app = shared_app().await;
+        let tenant = site(app, "others").await;
+        let t = shipped_type(app, "others").await;
+        for _ in 0..2 {
+            on_site(tenant, create(app, &t, "same")).await.unwrap();
+        }
+        import(app, &t, "The main site's", None).await.unwrap();
+        declare(app, &t).await;
+        until(app, &t, None, &["duplicates"]).await;
+
+        let cookies = signed_in(app, "bg11b-others").await;
+        let path = format!("/admin/structure/types/{t}/fields/field_code/edit");
+        let (_, html) = page(app, &cookies, &path).await;
+        assert!(
+            html.contains("Some items of other sites have the same value"),
+            "{html}"
+        );
+        post_others(app, &cookies, &path, "unique_check_again_others").await;
+        let (_, html) = page(app, &cookies, &path).await;
+        assert!(html.contains("The field is being checked again."), "{html}");
+        until(app, &t, None, &["duplicates"]).await;
+        post_others(app, &cookies, &path, "unique_check_cancel_others").await;
+        until(app, &t, None, &[]).await;
+        let (_, html) = page(app, &cookies, &path).await;
+        assert!(!html.contains("unique-check-others"), "{html}");
+    });
+}
+
+// =============================================================================
+// Claims nobody holds
+// =============================================================================
+
+async fn stray(app: &TestApp, item: Uuid, key: &str) {
+    sqlx::query(
+        "INSERT INTO item_unique (tenant_id, item_type, field, value_key, item_id) \
+         SELECT tenant_id, type, 'field_code', $2, id FROM item WHERE id = $1",
+    )
+    .bind(item)
+    .bind(key)
+    .execute(&app.db)
+    .await
+    .unwrap();
+}
+
+/// A claim left behind, by a save under way while the field stopped being unique or by a
+/// check that was stopped, refuses nobody's value once the field is unique again; and a
+/// check that is stopped deletes the claims of the sites it had passed as well.
+#[test]
+fn a_claim_left_behind_refuses_no_value() {
+    run_test(async {
+        let app = shared_app().await;
+        let t = content_type(app, "stray").await;
+        let mut empty = with_code(&t, "");
+        empty.fields = Some(json!({}));
+        let id = app.state.items().create(empty, &admin()).await.unwrap().id;
+        stray(app, id, "v:ghost").await;
+        ask(app, &t).await;
+        assert!(is_unique(app, &t).await, "no value is held: unique at once");
+        let ghost = create(app, &t, "ghost").await.expect("nobody holds it").id;
+
+        import(app, &t, &t, None).await.unwrap();
+        let other = create(app, &t, "other").await.unwrap().id;
+        let held = hold(app, other).await;
+        ask(app, &t).await;
+        stray(app, ghost, "v:walked").await;
+        sqlx::query("UPDATE item_unique_check SET at_site = $2 WHERE item_type = $1")
+            .bind(&t)
+            .bind(Uuid::max())
+            .execute(&app.db)
+            .await
+            .unwrap();
+        import(app, &t, &t, None).await.unwrap();
+        held.rollback().await.unwrap();
+        until(app, &t, MAIN, &[]).await;
+        assert!(claims(app, &t).await.is_empty(), "every site is cleared");
+    });
+}
+
+/// A new rule for a field that is unique already leaves the claims of the old one to the
+/// check: the write of the type holds the lock every save waits for.
+#[test]
+fn a_new_rule_leaves_the_old_claims_to_the_check() {
+    run_test(async {
+        let app = shared_app().await;
+        let t = content_type(app, "rule").await;
+        create(app, &t, "Red").await.unwrap();
+        create(app, &t, "blue").await.unwrap();
+        ask(app, &t).await;
+        assert!(settle(app, &t).await);
+
+        let mut tx = app.db.begin().await.unwrap();
+        for sql in [
+            "SELECT set_config('trovato.unique_check', 'keep', true) WHERE $1 <> ''",
+            "UPDATE site_item_type SET settings = \
+             item_unique_set(settings, 'field_code', '{\"case_insensitive\": true}') \
+             WHERE type = $1",
+        ] {
+            sqlx::query(sql).bind(&t).execute(&mut *tx).await.unwrap();
+        }
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item_unique WHERE item_type = $1")
+            .bind(&t)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(left, 2, "deleted in the background, not in the write");
+        assert!(settle(app, &t).await);
+        let keys: Vec<String> = claims(app, &t).await.into_iter().map(|c| c.0).collect();
+        assert!(!keys.contains(&"v:Red".to_string()), "{keys:?}");
+        assert_taken(create(app, &t, "RED").await, "case is ignored");
+    });
+}
+
+// =============================================================================
+// Changes of the type beside each other
+// =============================================================================
+
+/// A change of the type that waited while a check ended, here on another server, keeps
+/// the `unique` that stored.
+#[test]
+fn a_change_of_the_type_keeps_the_unique_a_check_stored_meanwhile() {
+    run_test(async {
+        let app = shared_app().await;
+        let t = content_type(app, "beside").await;
+        import(app, &t, &t, None).await.unwrap();
+        let cookies = signed_in(app, "bg11b-beside").await;
+        let path = format!("/admin/structure/types/{t}/fields/field_code/edit");
+        let types = app.state.content_types();
+        let mut lost = Vec::new();
+        for change in ["update", "setting", "limits", "add", "form", "constraint"] {
+            let mut other = app.db.begin().await.unwrap();
+            let pid: i32 = sqlx::query_scalar(
+                "SELECT pg_backend_pid() FROM site_item_type WHERE type = $1 FOR UPDATE",
+            )
+            .bind(&t)
+            .fetch_one(&mut *other)
+            .await
+            .unwrap();
+            let changing = async {
+                match change {
+                    "update" => types.update_field(&t, "field_note", "N", false, 1).await,
+                    "setting" => {
+                        let on = json!(true);
+                        types.set_field_setting(&t, "field_note", "x", on).await
+                    }
+                    "limits" => {
+                        let open = trovato_kernel::content::field_limits::FieldLimits::default();
+                        types
+                            .set_field_limits(&t, &[("field_note".to_string(), open)])
+                            .await
+                    }
+                    "add" => types
+                        .add_field(&t, "field_new", "New", "text")
+                        .await
+                        .map_err(anyhow::Error::from),
+                    _ => {
+                        let more = match change {
+                            "form" => "&label=Code&cardinality=1",
+                            _ => "&label=Code&cardinality=1&min_length=1",
+                        };
+                        let form = "field_edit_form";
+                        let (status, html) = post_with(app, &cookies, &path, form, more).await;
+                        anyhow::ensure!(status == StatusCode::SEE_OTHER, "{html}");
+                        Ok(())
+                    }
+                }
+            };
+            let ending = async {
+                let mut waits = false;
+                for _ in 0..500 {
+                    waits = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                                        WHERE $1 = ANY (pg_blocking_pids(pid)))",
+                    )
+                    .bind(pid)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap();
+                    if waits {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert!(waits, "{change}: the change waits for the type");
+                sqlx::query(
+                    "UPDATE site_item_type SET settings = \
+                     item_unique_set(settings, 'field_code', 'true') WHERE type = $1",
+                )
+                .bind(&t)
+                .execute(&mut *other)
+                .await
+                .unwrap();
+                other.commit().await.unwrap();
+            };
+            let (changed, ()) = tokio::join!(changing, ending);
+            changed.unwrap_or_else(|e| panic!("{change}: {e:#}"));
+            if !is_unique(app, &t).await {
+                lost.push(change);
+            }
+            import(app, &t, &t, None).await.unwrap();
+        }
+        assert!(lost.is_empty(), "no longer unique after: {lost:?}");
+    });
+}
+
+/// A long import holds the lock every save of the type shares. Starting, running again and
+/// cancelling a check give up on it soon, so that the saves behind them go on, and say to
+/// try again.
+#[test]
+fn a_check_waits_for_no_long_import() {
+    run_test(async {
+        let app = shared_app().await;
+        let t = &content_type(app, "busy").await;
+        let ids = seed(app, t, 2, "'same'").await;
+        let cookies = signed_in(app, "bg11b-busy").await;
+        let path = format!("/admin/structure/types/{t}/fields/field_code/edit");
+        // The locks of saved items; those of new ones hold the type's row as well.
+        let import_of_items = |new: bool| async move {
+            let mut tx = app.db.begin().await.unwrap();
+            for sql in [
+                "SELECT pg_advisory_xact_lock_shared(hashtext('item_unique:' || $1))",
+                "SELECT 1 FROM item_type WHERE type = $1 FOR KEY SHARE",
+                "SELECT 1 FROM site_item_type WHERE type = $1 FOR KEY SHARE",
+            ]
+            .into_iter()
+            .take(if new { 3 } else { 1 })
+            {
+                sqlx::query(sql).bind(t).execute(&mut *tx).await.unwrap();
+            }
+            tx
+        };
+        async fn soon<F: std::future::Future>(what: &str, future: F) -> F::Output {
+            tokio::time::timeout(Duration::from_secs(20), future)
+                .await
+                .unwrap_or_else(|_| panic!("{what} waits for the import"))
+        }
+
+        let long = import_of_items(false).await;
+        let refused = soon("an import", import(app, t, t, Some(json!(true)))).await;
+        let refused = format!("{:#}", refused.expect_err("the type is busy"));
+        assert!(refused.contains("try again"), "{refused}");
+        long.rollback().await.unwrap();
+        let long = import_of_items(true).await;
+        let more = "&label=Code&cardinality=1&unique_offered=1&unique=1";
+        let form = "field_edit_form";
+        let (_, html) = soon("the form", post_with(app, &cookies, &path, form, more)).await;
+        assert!(html.contains("try again"), "{html}");
+        assert_eq!(check(app, t).await, None, "nothing was changed");
+        long.rollback().await.unwrap();
+
+        ask(app, t).await;
+        assert!(!settle(app, t).await);
+        let long = import_of_items(true).await;
+        for form in ["unique_check_again", "unique_check_cancel"] {
+            soon(form, post(app, &cookies, &path, form)).await;
+            let (_, html) = page(app, &cookies, &path).await;
+            assert!(html.contains("try again"), "{form}: {html}");
+            assert_eq!(states(app, t, MAIN).await, ["duplicates"], "{form}");
+        }
+        long.rollback().await.unwrap();
+        set(app, ids[0], json!({ "field_code": "other" }))
+            .await
+            .unwrap();
+        post(app, &cookies, &path, "unique_check_again").await;
+        assert!(settle(app, t).await);
+    });
+}
+
+/// A file that does not ask for `unique` says something while a check runs, though the
+/// stored type reads the same: an import that skips what is unchanged stops the check.
+#[test]
+fn an_import_that_skips_what_is_unchanged_stops_a_check() {
+    run_test(async {
+        let app = shared_app().await;
+        let t = content_type(app, "skipped").await;
+        import(app, &t, &t, None).await.unwrap();
+        let ids = seed(app, &t, 1, "'only'").await;
+        let dir = tempfile::tempdir().unwrap();
+        let row = ItemType::find_by_type(&app.db, &t).await.unwrap().unwrap();
+        std::fs::write(
+            dir.path().join(format!("item_type.{t}.yml")),
+            serde_json::to_string(&row).unwrap(),
+        )
+        .unwrap();
+        let held = hold(app, ids[0]).await;
+        ask(app, &t).await;
+        let skip = || async {
+            trovato_kernel::config_storage::yaml::import_changed_config(
+                app.config_storage().as_ref(),
+                &app.db,
+                dir.path(),
+                false,
+            )
+            .await
+            .expect("import")
+            .unchanged
+        };
+        assert_eq!(skip().await, 0, "the file stops the check");
+        held.rollback().await.unwrap();
+        until(app, &t, MAIN, &[]).await;
+        assert!(!is_unique(app, &t).await, "the file does not ask for it");
+        assert_eq!(skip().await, 1, "nothing is different any more");
     });
 }

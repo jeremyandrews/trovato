@@ -28,6 +28,11 @@ use crate::tools::content_type_ops;
 const AGAIN_FORM: &str = "unique_check_again";
 const CANCEL_FORM: &str = "unique_check_cancel";
 
+/// The forms for the check of the type as other sites read it, and the value that says so.
+const OTHERS_AGAIN_FORM: &str = "unique_check_again_others";
+const OTHERS_CANCEL_FORM: &str = "unique_check_cancel_others";
+const OTHER_SITES: &str = "other_sites";
+
 /// An item in the list.
 #[derive(Debug, Serialize)]
 struct HolderView {
@@ -52,6 +57,10 @@ struct ValueView {
 #[derive(Debug, Serialize)]
 pub(super) struct Panel {
     checking: bool,
+    /// Whether it has walked an item yet.
+    begun: bool,
+    /// Whether it is of the sites that have not changed the type, as this one has.
+    of_others: bool,
     checked: i64,
     /// Whether this page may check again or cancel.
     ours: bool,
@@ -68,7 +77,8 @@ fn field_path(type_name: &str, field: &str) -> String {
     format!("/admin/structure/types/{type_name}/fields/{field}/edit")
 }
 
-/// The panel of `check`, for `user`.
+/// The panel of `check`, for `user`; `of_others` when this site has a type of its own
+/// and the check is of the one other sites read.
 ///
 /// # Errors
 ///
@@ -79,11 +89,14 @@ pub(super) async fn panel(
     user: &User,
     viewer: &UserContext,
     check: &UniqueCheck,
+    of_others: bool,
 ) -> Result<Panel, Response> {
     let checking = check.state() == CheckState::Checking;
     let ours = check.is_ours();
     let mut panel = Panel {
         checking,
+        begun: check.has_begun(),
+        of_others,
         // How many items other sites have is not for one of them.
         checked: if ours { check.checked } else { 0 },
         ours,
@@ -106,7 +119,7 @@ pub(super) async fn panel(
         panel.more = found.total > i64::from(unique_check::LISTED);
         let sites: std::collections::BTreeSet<_> = found.values.iter().map(|v| v.site).collect();
         for one in found.values {
-            let site = if sites.len() > 1 {
+            let site = if sites.len() > 1 || of_others {
                 crate::models::tenant::Tenant::find_by_id(state.db(), one.site)
                     .await
                     .ok()
@@ -134,13 +147,23 @@ pub(super) async fn panel(
     }
     if ours {
         let path = field_path(&check.item_type, &check.field);
+        let (again, cancel) = match of_others {
+            true => (OTHERS_AGAIN_FORM, OTHERS_CANCEL_FORM),
+            false => (AGAIN_FORM, CANCEL_FORM),
+        };
+        let form_of = |id: &str| match of_others {
+            true => {
+                KernelForm::new(id).element(OTHER_SITES, FormElement::hidden().default_value("1"))
+            }
+            false => KernelForm::new(id),
+        };
         if !checking {
-            let form = KernelForm::new(AGAIN_FORM)
+            let form = form_of(again)
                 .action(format!("{path}/check-again"))
                 .element("op", FormElement::submit("Check again"));
             panel.again_form = Some(admin_form::render(state, session, user, form, &[]).await?);
         }
-        let form = KernelForm::new(CANCEL_FORM)
+        let form = form_of(cancel)
             .action(format!("{path}/check-cancel"))
             .element(
                 "op",
@@ -197,7 +220,7 @@ pub(super) async fn check_again(
         &session,
         of,
         PostedForm(pairs),
-        AGAIN_FORM,
+        [AGAIN_FORM, OTHERS_AGAIN_FORM],
         tool,
         said,
     )
@@ -221,20 +244,21 @@ pub(super) async fn check_cancel(
         &session,
         of,
         PostedForm(pairs),
-        CANCEL_FORM,
+        [CANCEL_FORM, OTHERS_CANCEL_FORM],
         tool,
         said,
     )
     .await
 }
 
-/// Run `tool` on the field for the posted form `form_id`, say `said` and show the field.
+/// Run `tool` on the field for the posted form, of the two ids `forms` the second when it is
+/// of the sites that have not changed the type, say `said` and show the field.
 async fn answer(
     state: &AppState,
     session: &Session,
     (type_name, field): (String, String),
     posted: PostedForm,
-    form_id: &str,
+    forms: [&str; 2],
     tool: &str,
     said: &'static str,
 ) -> Response {
@@ -242,13 +266,15 @@ async fn answer(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
+    let other_sites = posted.contains(OTHER_SITES);
+    let form_id = forms[usize::from(other_sites)];
     let form_state =
         match admin_form::check(state, session, &user, &posted, form_id, Vec::new()).await {
             Ok(form_state) => form_state,
             Err(Ok(errors)) => return admin_form::refused(&errors),
             Err(Err(response)) => return response,
         };
-    let input = serde_json::json!({ "content_type": type_name, "field": field });
+    let input = serde_json::json!({ "content_type": type_name, "field": field, "other_sites": other_sites });
     match super::web_tool::run(state, user.id, tool, input).await {
         Ok(_) => {
             admin_form::submitted(state, &user, &form_state, &posted).await;
@@ -256,6 +282,15 @@ async fn answer(
         }
         // It ended, or somebody else was first: the page says how it is.
         Err(crate::tools::ToolError::NotFound { .. }) => {}
+        // Somebody saves many items: nothing was changed, and this says to try again.
+        Err(crate::tools::ToolError::Conflict { .. }) => {
+            flash::set(
+                session,
+                flash::Level::Warning,
+                unique_check::Busy.to_string(),
+            )
+            .await;
+        }
         // A field of a profile that was closed since.
         Err(crate::tools::ToolError::InvalidInput { .. }) => {
             let why = crate::content::profile_kind::UNIQUE_AND_CLOSED;

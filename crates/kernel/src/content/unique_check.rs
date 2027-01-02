@@ -59,6 +59,9 @@ const DELETED: i64 = 5_000;
 /// How long a batch waits for a lock a save holds (milliseconds).
 const PATIENCE: u64 = 100;
 
+/// How long somebody who checks again or cancels waits for a lock (milliseconds).
+const WAIT: u64 = 500;
+
 /// How long one job works before it leaves the rest to the next.
 const JOB: Duration = Duration::from_secs(5);
 
@@ -95,6 +98,17 @@ pub(crate) async fn may_start(conn: &mut PgConnection, writer: Writer) -> Result
         .execute(&mut *conn)
         .await
         .context("failed to say that a check may start")?;
+    Ok(())
+}
+
+/// Have the next write of the type's definition in `conn`'s transaction stop a check of
+/// `field`, as somebody chose: a definition without `unique` does not say so by itself.
+pub(crate) async fn stop_with_write(conn: &mut PgConnection, field: &str) -> Result<()> {
+    sqlx::query("SELECT set_config('trovato.unique_check_stop', $1, true)")
+        .bind(field)
+        .execute(&mut *conn)
+        .await
+        .context("failed to say that a check is to stop")?;
     Ok(())
 }
 
@@ -150,7 +164,7 @@ pub(crate) fn asking(field: &FieldDefinition, checks: &[UniqueCheck]) -> Value {
 }
 
 /// Set `constraints.unique` in a field's `settings`.
-fn ask(settings: &mut Value, unique: &Value) {
+pub(crate) fn ask(settings: &mut Value, unique: &Value) {
     if !settings.is_object() {
         *settings = json!({});
     }
@@ -200,6 +214,20 @@ pub(crate) async fn with_asked(
 #[derive(Debug, thiserror::Error)]
 #[error("{}", super::profile_kind::UNIQUE_AND_CLOSED)]
 pub struct ClosedField;
+
+/// A check could not be started, run again or cancelled: a long transaction saves items of
+/// the type, and it is not waited for, because every other save would wait as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "Nothing was changed: items of this type are being saved, or the type itself is. When that \
+     goes on for long, as in an import, wait until it is done, then try again."
+)]
+pub struct Busy;
+
+/// `error` as [`Busy`] when a lock was not free in time.
+pub(crate) fn told_busy(error: anyhow::Error) -> anyhow::Error {
+    if is_busy(&error) { Busy.into() } else { error }
+}
 
 /// Where a check is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,6 +315,30 @@ impl UniqueCheck {
         .context("failed to read the checks of unique fields")
     }
 
+    /// The check of `field` of the row several sites read, where the main site has a type
+    /// of its own instead: none of the main site's, and nobody else may change it.
+    pub async fn of_others(pool: &PgPool, type_name: &str, field: &str) -> Result<Option<Self>> {
+        if crate::tenant_scope::site_host_tenant().is_some() {
+            return Ok(None);
+        }
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM item_unique_check c \
+             WHERE c.item_type = $1 AND c.field = $2 AND c.tenant_id IS NULL \
+               AND c.state <> 'stopping' AND NOT item_unique_reads(NULL, $1, $3)"
+        )))
+        .bind(type_name)
+        .bind(field)
+        .bind(crate::tenant_scope::write_tenant())
+        .fetch_optional(pool)
+        .await
+        .context("failed to read the check of the type other sites read")
+    }
+
+    /// Whether it has walked an item yet.
+    pub fn has_begun(&self) -> bool {
+        self.walked || self.at_site.is_some() && !self.clearing
+    }
+
     /// The checks that run now for the types the request's site reads, by type and field.
     ///
     /// # Errors
@@ -309,13 +361,15 @@ impl UniqueCheck {
     ///
     /// # Errors
     ///
-    /// [`ClosedField`], or a statement's failure.
+    /// [`ClosedField`], [`Busy`], or a statement's failure.
     pub async fn again(&self, pool: &PgPool) -> Result<bool> {
-        let mut tx = pool.begin().await.context("failed to begin")?;
+        self.start_over(pool).await.map_err(told_busy)
+    }
+
+    async fn start_over(&self, pool: &PgPool) -> Result<bool> {
+        let mut tx = self.begin_change(pool).await?;
         // A profile's field may have been closed since it was asked for.
         if self.item_type == super::kind::PROFILE_TYPE {
-            ItemType::wait_for_site_deletions(&mut tx).await?;
-            ItemType::lock_settings(&mut tx, self.tenant_id, &self.item_type).await?;
             let now = definition_of(&mut tx, self).await?;
             if now.is_some_and(|f| super::profile_kind::makes_closed_unique(None, &f.settings)) {
                 return Err(ClosedField.into());
@@ -349,12 +403,29 @@ impl UniqueCheck {
     ///
     /// # Errors
     ///
-    /// A statement's failure.
+    /// [`Busy`], or a statement's failure.
     pub async fn cancel(&self, pool: &PgPool) -> Result<bool> {
+        let stopped = async {
+            let mut tx = self.begin_change(pool).await?;
+            let stopped = stop(&mut tx, self.id, &self.item_type).await?;
+            tx.commit().await.context("failed to commit")?;
+            anyhow::Ok(stopped)
+        };
+        stopped.await.map_err(told_busy)
+    }
+
+    /// A transaction that changes the check, its type's row locked before the check and the
+    /// lock of the type's items, as a write of the type takes them. It waits for no lock
+    /// longer than [`WAIT`].
+    async fn begin_change(
+        &self,
+        pool: &PgPool,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
         let mut tx = pool.begin().await.context("failed to begin")?;
-        let stopped = stop(&mut tx, self.id, &self.item_type).await?;
-        tx.commit().await.context("failed to commit")?;
-        Ok(stopped)
+        wait_shortly(&mut tx).await?;
+        ItemType::wait_for_site_deletions(&mut tx).await?;
+        ItemType::lock_settings(&mut tx, self.tenant_id, &self.item_type).await?;
+        Ok(tx)
     }
 
     /// Lock it, and the type's writes out, when it is one that found duplicates.
@@ -371,6 +442,17 @@ impl UniqueCheck {
         }
         Ok(held.is_some())
     }
+}
+
+/// Have the transaction of `conn` wait for no lock longer than [`WAIT`].
+pub(crate) async fn wait_shortly(conn: &mut PgConnection) -> Result<()> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET LOCAL lock_timeout = '{WAIT}ms'"
+    )))
+    .execute(&mut *conn)
+    .await
+    .context("failed to bound the wait for a lock")?;
+    Ok(())
 }
 
 /// Stop the check `id` of a field of `item_type`, on `conn`.
@@ -398,9 +480,10 @@ pub(crate) async fn stop(conn: &mut PgConnection, id: Uuid, item_type: &str) -> 
 }
 
 /// Wait for the writes of `item_type`'s items under way, and keep the next out until the
-/// transaction ends: each then reads the check as it is.
+/// transaction ends: each then reads the check as it is. It gives up after the
+/// transaction's `lock_timeout`, or half a second without one.
 async fn lock_type(conn: &mut PgConnection, item_type: &str) -> Result<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('item_unique:' || $1))")
+    sqlx::query("SELECT item_unique_alone($1)")
         .bind(item_type)
         .execute(&mut *conn)
         .await
@@ -578,6 +661,27 @@ async fn found_in_scope(conn: &mut PgConnection, check: &UniqueCheck) -> Result<
     .context("failed to read what the check found")
 }
 
+/// The site the check goes on at: the one it reached, or the next one when that has made
+/// the type its own since. What is claimed there then is its own type's. The check is
+/// locked, and a site's first change of the type waits for that, so the answer holds
+/// until the transaction ends.
+async fn current_site(conn: &mut PgConnection, check: &UniqueCheck) -> Result<Option<Uuid>> {
+    let Some(at) = check.at_site else {
+        return next_site(conn, check, None).await;
+    };
+    let reads: bool = sqlx::query_scalar("SELECT item_unique_reads($1, $2, $3)")
+        .bind(check.tenant_id)
+        .bind(&check.item_type)
+        .bind(at)
+        .fetch_one(&mut *conn)
+        .await
+        .context("failed to ask whether a site still reads the type")?;
+    if reads {
+        return Ok(Some(at));
+    }
+    next_site(conn, check, Some(at)).await
+}
+
 /// The next site after `after` whose type the check is of.
 async fn next_site(
     conn: &mut PgConnection,
@@ -601,10 +705,7 @@ async fn next_site(
 /// Delete some of the claims of an earlier check, or of this one once it ended. With none
 /// left a stopped check goes, and any other goes on.
 async fn clear(conn: &mut PgConnection, check: &UniqueCheck) -> Result<Step> {
-    let mut site = match check.at_site {
-        Some(site) => Some(site),
-        None => next_site(conn, check, None).await?,
-    };
+    let mut site = current_site(conn, check).await?;
     for _ in 0..SITES {
         let Some(of) = site else { break };
         let deleted = sqlx::query(
@@ -669,10 +770,12 @@ struct Held {
 /// Walk the next items: at most [`BATCH`] of the type.
 async fn walk(conn: &mut PgConnection, check: &mut UniqueCheck) -> Result<()> {
     let mut looked = 0;
+    let site = current_site(conn, check).await?;
+    if site != check.at_site {
+        check.at_site = site;
+        check.at_item = None;
+    }
     for _ in 0..SITES {
-        if check.at_site.is_none() {
-            check.at_site = next_site(conn, check, None).await?;
-        }
         let Some(site) = check.at_site else {
             check.walked = true;
             break;

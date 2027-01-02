@@ -3225,21 +3225,29 @@ async fn render_field_edit(
         Err(response) => return response,
     };
 
-    let panel = match &check {
-        Some(check) => {
-            match super::admin_unique_check::panel(state, session, user, &viewer, check).await {
-                Ok(panel) => Some(panel),
-                Err(response) => return response,
-            }
+    let others = match UniqueCheck::of_others(state.db(), type_name, field_name).await {
+        Ok(others) => others,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the check of a field");
+            return render_server_error("Failed to load the field.");
         }
-        None => None,
     };
+    let mut panels = Vec::new();
+    for (check, of_others) in [(&check, false), (&others, true)] {
+        let Some(check) = check else { continue };
+        match super::admin_unique_check::panel(state, session, user, &viewer, check, of_others)
+            .await
+        {
+            Ok(panel) => panels.push(panel),
+            Err(response) => return response,
+        }
+    }
 
     let mut context = tera::Context::new();
     context.insert("type_name", type_name);
     context.insert("field", field);
     context.insert("form", &form_html);
-    context.insert("unique_check", &panel);
+    context.insert("unique_checks", &panels);
     context.insert("path", &path);
     render_admin_template(state, &viewer, "admin/field-edit.html", context).await
 }
@@ -3655,6 +3663,7 @@ async fn edit_field_submit(
         category: category.as_deref(),
         allowed_values: allowed_values.as_deref(),
         settings: &settings_changes,
+        unique: unique.filter(|_| unique_changed).map(|unique| unique.on),
     };
     match state
         .content_types()
@@ -3662,15 +3671,6 @@ async fn edit_field_submit(
         .await
     {
         Ok(labels_changed) => {
-            // Turned off while it was being checked: the definition says nothing of that.
-            if unique_changed
-                && unique.is_some_and(|unique| !unique.on)
-                && let Some(check) = check.as_ref().filter(|check| check.is_ours())
-                && let Err(e) = check.cancel(state.db()).await
-            {
-                tracing::error!(error = %e, "failed to cancel the check of a field");
-                return render_server_error("Failed to update field.");
-            }
             // A List label renamed or removed: the stored search text of the
             // type's items still holds the old label until it is recomputed.
             if labels_changed && let Err(e) = state.search().reindex_own_type(&type_name).await {
@@ -3986,6 +3986,9 @@ async fn delete_field_submit(
                 e.downcast_ref::<CreateContentTypeError>()
             {
                 return render_error(&refused.to_string());
+            }
+            if let Some(busy) = e.downcast_ref::<crate::content::unique_check::Busy>() {
+                return render_error(&busy.to_string());
             }
             tracing::error!(error = %e, "failed to delete field");
             render_server_error("Failed to delete field.")

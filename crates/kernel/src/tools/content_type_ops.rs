@@ -32,7 +32,7 @@ use super::role_ops::{as_caller, changed_here};
 use crate::content::comment_fields::used_for_links;
 use crate::content::field_limits::{self, FieldLimits};
 use crate::content::profile_kind;
-use crate::content::unique_check::{ClosedField, UniqueCheck};
+use crate::content::unique_check::{Busy, ClosedField, UniqueCheck};
 use crate::models::ItemType;
 use crate::search::{FieldConfig, weights};
 use crate::services::people;
@@ -839,7 +839,7 @@ fn content_type_restore() -> Tool {
                         message,
                         detail: None,
                     },
-                    None => internal(e),
+                    None => busy_or_internal(e),
                 })?
             else {
                 return Err(ToolError::not_found(format!(
@@ -893,6 +893,14 @@ fn content_type_restore() -> Tool {
 // The check of a field that is to be unique
 // =============================================================================
 
+/// [`Busy`] as what the caller may do about it, and anything else as internal.
+fn busy_or_internal(error: anyhow::Error) -> ToolError {
+    if error.is::<Busy>() {
+        return ToolError::conflict(Busy.to_string(), None);
+    }
+    internal(error)
+}
+
 /// What `unique_check_again` and `unique_check_cancel` take.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -901,6 +909,10 @@ pub struct UniqueCheckInput {
     pub content_type: String,
     /// The machine name of the field.
     pub field: String,
+    /// On the main site, when it has changed the type: the check of the type as the sites
+    /// that have not changed it read it, and not the main site's own.
+    #[serde(default)]
+    pub other_sites: bool,
 }
 
 /// What both answer.
@@ -917,8 +929,12 @@ async fn unique_check_of(
     ctx: &ToolContext,
     input: &UniqueCheckInput,
 ) -> Result<UniqueCheck, ToolError> {
-    UniqueCheck::find(ctx.state.db(), &input.content_type, &input.field)
-        .await
+    let pool = ctx.state.db();
+    let found = match input.other_sites {
+        true => UniqueCheck::of_others(pool, &input.content_type, &input.field).await,
+        false => UniqueCheck::find(pool, &input.content_type, &input.field).await,
+    };
+    found
         .map_err(internal)?
         .filter(UniqueCheck::is_ours)
         .ok_or_else(|| no_unique_check(input))
@@ -946,7 +962,7 @@ fn unique_check_again() -> Tool {
                 if e.is::<ClosedField>() {
                     return ToolError::invalid("/field", e.to_string());
                 }
-                internal(e)
+                busy_or_internal(e)
             })?;
             if !again {
                 return Err(no_unique_check(&input));
@@ -985,7 +1001,7 @@ fn unique_check_cancel() -> Tool {
         ADMINISTER_SITE,
         |ctx: ToolContext, input: UniqueCheckInput| async move {
             let check = unique_check_of(&ctx, &input).await?;
-            if !check.cancel(ctx.state.db()).await.map_err(internal)? {
+            if !check.cancel(ctx.state.db()).await.map_err(busy_or_internal)? {
                 return Err(no_unique_check(&input));
             }
             tracing::info!(log_type = "config", user_id = %ctx.user.id, content_type = %input.content_type, field = %input.field, "the check of a field is cancelled");

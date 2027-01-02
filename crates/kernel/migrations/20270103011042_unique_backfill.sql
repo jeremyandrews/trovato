@@ -63,6 +63,24 @@ LANGUAGE sql STABLE AS $$
         END
 $$;
 
+-- Take `item_unique:<type>` alone until the transaction ends. Every save of the type that
+-- comes while this waits queues behind it, so it gives up after half a second (sooner when
+-- the writer asks for it) with `lock_not_available`, and its writer says to try again.
+CREATE FUNCTION item_unique_alone(p_type TEXT) RETURNS VOID
+LANGUAGE plpgsql AS $$
+DECLARE
+    was TEXT := current_setting('lock_timeout');
+BEGIN
+    IF was = '0' THEN
+        PERFORM set_config('lock_timeout', '500ms', true);
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('item_unique:' || p_type));
+    IF was = '0' THEN
+        PERFORM set_config('lock_timeout', was, true);
+    END IF;
+END;
+$$;
+
 -- Whether the field `p_field` of that type still has claims.
 CREATE FUNCTION item_unique_claimed(p_own UUID, p_type TEXT, p_field TEXT) RETURNS BOOLEAN
 LANGUAGE sql STABLE AS $$
@@ -102,7 +120,8 @@ $$;
 --   writer that says `trovato.unique_check` (`keep` or `replace`) starts a check, and the
 --   definition is stored without `unique`; any other writer is refused.
 -- * A check goes when its field does, when the field's kind changes, and when a writer
---   that gives the whole definition (`replace`) no longer asks for `unique`.
+--   that gives the whole definition (`replace`) no longer asks for `unique`, or one names
+--   the field as not to be unique (`trovato.unique_check_stop`).
 --
 -- Either sets `trovato.unique_check_changed`, so that the writer knows it must commit,
 -- though the definition may be as it was.
@@ -187,7 +206,7 @@ BEGIN
         -- with them, and a check of the shared row starts over with this site's items.
         IF EXISTS (SELECT 1 FROM item_unique_check c
                    WHERE c.item_type = name AND (c.tenant_id = site OR c.tenant_id IS NULL)) THEN
-            PERFORM pg_advisory_xact_lock(hashtext('item_unique:' || name));
+            PERFORM item_unique_alone(name);
             DELETE FROM item_unique u USING item_unique_check c
                 WHERE c.item_type = name AND c.tenant_id = site
                   AND u.item_type = name AND u.tenant_id = site AND u.field = c.field;
@@ -206,7 +225,7 @@ BEGIN
         CONTINUE WHEN old_rules -> f = new_rules -> f;
         SELECT * INTO chk FROM item_unique_check c
             WHERE c.item_type = name AND c.tenant_id IS NOT DISTINCT FROM site AND c.field = f;
-        PERFORM pg_advisory_xact_lock(hashtext('item_unique:' || name));
+        PERFORM item_unique_alone(name);
         -- Every value is claimed, by the walk or by the write that brought it. A site that
         -- has its own type since is no matter of the shared row's.
         IF chk.state = 'checking' AND chk.walked AND chk.rule = new_rules -> f
@@ -230,13 +249,12 @@ BEGIN
               AND COALESCE(held.fields -> f, 'null'::jsonb)
                   NOT IN ('null'::jsonb, '""'::jsonb, '[]'::jsonb)
         ) THEN
-            -- What a check that ended had still to delete.
-            IF chk.id IS NOT NULL THEN
-                DELETE FROM item_unique u
-                    WHERE u.item_type = name AND u.field = f
-                      AND CASE WHEN of_site THEN u.tenant_id = site
-                               ELSE item_unique_reads(NULL, name, u.tenant_id) END;
-            END IF;
+            -- No value, so no claim: one left by a check that was stopped, or by a save
+            -- under way while the field stopped being unique, would refuse its value.
+            DELETE FROM item_unique u
+                WHERE u.item_type = name AND u.field = f
+                  AND CASE WHEN of_site THEN u.tenant_id = site
+                           ELSE item_unique_reads(NULL, name, u.tenant_id) END;
             CONTINUE;
         END IF;
         IF TG_OP = 'DELETE' THEN
@@ -269,7 +287,9 @@ BEGIN
         asked := asked || f;
     END LOOP;
 
-    -- The keys kept for a rule that went or changed go with it.
+    -- The keys kept for a rule that went or changed go with it. Where a check is to find
+    -- those of the new rule, it deletes the old ones first, in the background: this
+    -- holds the type's lock, and saves wait for it.
     IF old_rules <> '{}'::jsonb THEN
         DELETE FROM item_unique u
         WHERE u.item_type = name
@@ -278,6 +298,7 @@ BEGIN
                         AND NOT EXISTS (SELECT 1 FROM site_item_type s
                                         WHERE s.tenant_id = u.tenant_id AND s.type = name) END
           AND old_rules ? u.field
+          AND NOT (u.field = ANY (asked))
           AND (new_rules -> u.field) IS DISTINCT FROM (old_rules -> u.field);
     END IF;
     IF TG_OP = 'DELETE' THEN
@@ -296,7 +317,9 @@ BEGIN
         WHERE c.item_type = name AND c.tenant_id IS NOT DISTINCT FROM site
           AND c.state <> 'stopping' LOOP
         CONTINUE WHEN chk.field = ANY (asked);
-        IF mode = 'replace' OR NOT EXISTS (
+        IF mode = 'replace'
+            OR chk.field = current_setting('trovato.unique_check_stop', true)
+            OR NOT EXISTS (
             SELECT 1 FROM jsonb_array_elements(
                 CASE WHEN jsonb_typeof(NEW.settings -> 'fields') = 'array'
                      THEN NEW.settings -> 'fields' ELSE '[]'::jsonb END) x
@@ -305,8 +328,9 @@ BEGIN
                   WHEN 'string' THEN x ->> 'field_type'
                   WHEN 'object' THEN (SELECT min(k) FROM jsonb_object_keys(x -> 'field_type') k) END
         ) THEN
-            PERFORM pg_advisory_xact_lock(hashtext('item_unique:' || name));
-            UPDATE item_unique_check SET state = 'stopping', clearing = TRUE WHERE id = chk.id;
+            PERFORM item_unique_alone(name);
+            UPDATE item_unique_check SET state = 'stopping', clearing = TRUE, at_site = NULL
+                WHERE id = chk.id;
             changed := TRUE;
         END IF;
     END LOOP;

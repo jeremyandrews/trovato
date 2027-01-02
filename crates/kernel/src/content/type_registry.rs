@@ -161,6 +161,10 @@ pub struct FieldEdit<'a> {
     pub allowed_values: Option<&'a [(String, String)]>,
     /// Other `settings` keys to set, keeping the rest.
     pub settings: &'a [(&'a str, serde_json::Value)],
+    /// Whether it is to be unique: `None` leaves that as the type holds it when it is
+    /// written, whatever `settings` say; `false` also stops a check of it, whenever that
+    /// began; `true` as `settings` say.
+    pub unique: Option<bool>,
 }
 
 /// Why a field could not be added to a content type.
@@ -230,6 +234,11 @@ pub enum AddFieldError {
 
 impl From<anyhow::Error> for AddFieldError {
     fn from(e: anyhow::Error) -> Self {
+        if e.is::<unique_check::Busy>() {
+            return Self::Refused {
+                problem: unique_check::Busy.to_string(),
+            };
+        }
         match e.downcast::<CreateContentTypeError>() {
             Ok(CreateContentTypeError::InvalidRules { problem }) => Self::Refused { problem },
             Ok(other) => Self::Other(other.into()),
@@ -271,6 +280,14 @@ pub enum CreateContentTypeError {
     Other(#[from] anyhow::Error),
 }
 
+/// The field `name` of `def`.
+fn field_of<'a>(def: &'a mut ContentTypeDefinition, name: &str) -> Result<&'a mut FieldDefinition> {
+    def.fields
+        .iter_mut()
+        .find(|f| f.field_name == name)
+        .with_context(|| format!("field '{name}' not found"))
+}
+
 /// Where a write to a type opened for one goes ([`ItemType::open_for_write`]):
 /// the table and the site filter. The site's own row, or on the main site a
 /// template's; never a catalogue type's.
@@ -310,7 +327,7 @@ impl WriteTarget {
 /// one statement: a writer that read the column, merged in memory and wrote it
 /// back could lose a key another writer stored in between. Two writers use
 /// it: [`ContentTypeRegistry::update`], which owns every key but `fields`,
-/// and `persist_fields`, which owns `fields` alone (through
+/// and `change_fields`, which owns `fields` alone (through
 /// [`keep_records_sql`]). Plugin registration (`register_type`) merges in
 /// Rust instead, holding the row's lock from its read to its write.
 fn merge_settings_sql(table: &str, patch_param: &str) -> String {
@@ -521,7 +538,7 @@ impl ContentTypeRegistry {
             match serde_json::from_str::<Vec<ContentTypeDefinition>>(&result.output) {
                 Ok(definitions) => {
                     for def in definitions {
-                        match self.register_type(&def, &result.plugin_name).await {
+                        match self.register_when_free(&def, &result.plugin_name).await {
                             Ok(true) => declared.push((result.plugin_name.clone(), def)),
                             // The name is an operator's type, which the plugin
                             // leaves alone: its declaration says nothing of it.
@@ -555,6 +572,27 @@ impl ContentTypeRegistry {
 
         info!(count = declared.len(), "content types synced from plugins");
         Ok(declared)
+    }
+
+    /// [`Self::register_type`], tried again for a while when items of the type are being
+    /// saved: nobody is there at boot to do it.
+    async fn register_when_free(
+        &self,
+        def: &ContentTypeDefinition,
+        plugin_name: &str,
+    ) -> Result<bool> {
+        const TRIES: u64 = 5;
+        let mut tried = 0;
+        loop {
+            tried += 1;
+            let registered = self.register_type(def, plugin_name).await;
+            match registered.map_err(unique_check::told_busy) {
+                Err(e) if e.is::<unique_check::Busy>() && tried < TRIES => {
+                    tokio::time::sleep(std::time::Duration::from_millis(200 * tried)).await;
+                }
+                registered => return registered,
+            }
+        }
     }
 
     /// Register a content type definition from a plugin.
@@ -1637,7 +1675,7 @@ impl ContentTypeRegistry {
         field_type: &str,
         category: Option<&str>,
     ) -> Result<(), AddFieldError> {
-        let mut def = self
+        let def = self
             .get_or_load(type_name)
             .await?
             .context("content type not found")?;
@@ -1651,12 +1689,13 @@ impl ContentTypeRegistry {
         // every other field lookup in the kernel compares a machine name.
         // `is_valid_machine_name` confines admin-supplied names to lowercase
         // ASCII before they get here, so there is no case to fold.
+        let taken = || AddFieldError::DuplicateFieldName {
+            field_name: field_name.to_string(),
+        };
         if def.fields.iter().any(|f| f.field_name == field_name)
             || super::menu_link_kind::takes_name(type_name, field_name)
         {
-            return Err(AddFieldError::DuplicateFieldName {
-                field_name: field_name.to_string(),
-            });
+            return Err(taken());
         }
 
         let field_type = parse_field_type(
@@ -1688,7 +1727,7 @@ impl ContentTypeRegistry {
         } else {
             serde_json::json!({})
         };
-        def.fields.push(FieldDefinition {
+        let added = FieldDefinition {
             field_name: field_name.to_string(),
             field_type,
             label: field_label.to_string(),
@@ -1696,43 +1735,98 @@ impl ContentTypeRegistry {
             cardinality: 1,
             settings,
             personal_data: false,
-        });
+        };
 
-        // Through `persist_fields`, which merges into the existing settings.
+        // Through `change_fields`, which merges into the existing settings.
         // This used to build `{"fields": ...}` and write it over the whole
         // column, so adding a field dropped `title_label`, `published_default`
         // and every other settings key the type carried.
-        self.persist_fields(type_name, &def).await.map_err(
-            |e| match comment_fields::used_for_links(&e) {
+        self.change_fields(type_name, |_, def| {
+            // Added by another server since.
+            if def.fields.iter().any(|f| f.field_name == field_name) {
+                return Err(taken());
+            }
+            def.fields.push(added);
+            Ok(())
+        })
+        .await
+        .map_err(|e| match e {
+            AddFieldError::Other(e) => match comment_fields::used_for_links(&e) {
                 Some(problem) => AddFieldError::NameNotForComments { problem },
                 None => e.into(),
             },
-        )?;
+            e => e,
+        })?;
 
         info!(type_name = %type_name, field = %field_name, "field added");
         Ok(())
     }
 
-    /// Persist the field list for a content type, merging it into the existing
+    /// Change the fields of a content type: `change` is given the type as its row holds it
+    /// once it is locked, and the field list it leaves is merged into the existing
     /// settings so that non-field keys (`title_label`, `published_default`,
     /// etc.) are preserved.
+    ///
+    /// The definition is read under the lock because another server, or the end of a check
+    /// ([`unique_check`]), may write it at any time: a list read before and written whole
+    /// would undo that.
     ///
     /// Through [`merge_settings_sql`], the same rule `update` writes by. A
     /// column that is not an object becomes the canonical object shape: it
     /// cannot carry a "fields" key, and leaving it alone is how a field edit
     /// used to report success while writing nothing.
-    async fn persist_fields(&self, type_name: &str, def: &ContentTypeDefinition) -> Result<()> {
-        // Held from the write to the cache update; see `writes`.
-        let _write = self.inner.writes.lock().await;
-        self.persist_fields_locked(type_name, def).await
-    }
-
-    /// [`Self::persist_fields`] for a caller already holding `writes`.
-    async fn persist_fields_locked(
+    async fn change_fields<T, E: From<anyhow::Error>>(
         &self,
         type_name: &str,
+        change: impl FnOnce(&ItemType, &mut ContentTypeDefinition) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.change_fields_and_checks(type_name, None, change).await
+    }
+
+    /// [`Self::change_fields`], which for `asked` also changes whether that field is to be
+    /// unique: `false` stops a check of it. Somebody waits for the answer, so it gives up
+    /// ([`unique_check::Busy`]) when items of the type are being saved for long.
+    async fn change_fields_and_checks<T, E: From<anyhow::Error>>(
+        &self,
+        type_name: &str,
+        asked: Option<(&str, bool)>,
+        change: impl FnOnce(&ItemType, &mut ContentTypeDefinition) -> Result<T, E>,
+    ) -> Result<T, E> {
+        // Held from the read to the cache update; see `writes`.
+        let _write = self.inner.writes.lock().await;
+        let mut tx = self
+            .inner
+            .pool
+            .begin()
+            .await
+            .context("failed to start a type write")?;
+        if asked.is_some() {
+            unique_check::wait_shortly(&mut tx).await?;
+        }
+        let opened = ItemType::open_for_write(&mut tx, type_name)
+            .await
+            .map_err(unique_check::told_busy)?
+            .with_context(|| format!("content type '{type_name}' not found"))?;
+        let mut def = self.definition_from_row(&opened.row);
+        let changed = change(&opened.row, &mut def)?;
+        if let Some((field, false)) = asked {
+            unique_check::stop_with_write(&mut tx, field).await?;
+        }
+        self.persist_fields(tx, opened, &def)
+            .await
+            .map_err(unique_check::told_busy)?;
+        Ok(changed)
+    }
+
+    /// Write the fields of `def` to the row `opened` holds, and commit `tx`. The caller
+    /// holds `writes`.
+    async fn persist_fields(
+        &self,
+        mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+        opened: OpenedItemType,
         def: &ContentTypeDefinition,
     ) -> Result<()> {
+        let type_name = def.machine_name.as_str();
         // What a field is because of its kind is read each time, and no choice
         // of the site's: stored, it would be one, in the next export too.
         let mut fields = def.fields.clone();
@@ -1743,15 +1837,6 @@ impl ContentTypeRegistry {
             "fields": serde_json::to_value(&fields).context("serialize fields")?,
         });
 
-        let mut tx = self
-            .inner
-            .pool
-            .begin()
-            .await
-            .context("failed to start a type write")?;
-        let opened = ItemType::open_for_write(&mut tx, type_name)
-            .await?
-            .with_context(|| format!("content type '{type_name}' not found"))?;
         if opened.row.kind == crate::content::kind::PROFILE_KIND {
             use crate::content::profile_kind;
             // A field being checked is held to what a unique one is.
@@ -1881,22 +1966,14 @@ impl ContentTypeRegistry {
         required: bool,
         cardinality: i32,
     ) -> Result<()> {
-        let mut def = self
-            .get_or_load(type_name)
-            .await?
-            .context("content type not found")?;
-
-        let field = def
-            .fields
-            .iter_mut()
-            .find(|f| f.field_name == field_name)
-            .context("field not found")?;
-
-        field.label = label.to_string();
-        field.required = required;
-        field.cardinality = cardinality;
-
-        self.persist_fields(type_name, &def).await?;
+        self.change_fields(type_name, |_, def| {
+            let field = field_of(def, field_name)?;
+            field.label = label.to_string();
+            field.required = required;
+            field.cardinality = cardinality;
+            anyhow::Ok(())
+        })
+        .await?;
         info!(type_name = %type_name, field = %field_name, "field updated");
         Ok(())
     }
@@ -1910,22 +1987,17 @@ impl ContentTypeRegistry {
         key: &str,
         value: serde_json::Value,
     ) -> Result<()> {
-        let mut def = self
-            .get_or_load(type_name)
-            .await?
-            .context("content type not found")?;
-        let field = def
-            .fields
-            .iter_mut()
-            .find(|f| f.field_name == field_name)
-            .context("field not found")?;
-        if !field.settings.is_object() {
-            field.settings = serde_json::Value::Object(serde_json::Map::new());
-        }
-        if let Some(settings) = field.settings.as_object_mut() {
-            settings.insert(key.to_string(), value);
-        }
-        self.persist_fields(type_name, &def).await?;
+        self.change_fields(type_name, |_, def| {
+            let field = field_of(def, field_name)?;
+            if !field.settings.is_object() {
+                field.settings = serde_json::Value::Object(serde_json::Map::new());
+            }
+            if let Some(settings) = field.settings.as_object_mut() {
+                settings.insert(key.to_string(), value);
+            }
+            anyhow::Ok(())
+        })
+        .await?;
         info!(type_name = %type_name, field = %field_name, key, "field setting updated");
         Ok(())
     }
@@ -1938,20 +2010,13 @@ impl ContentTypeRegistry {
         type_name: &str,
         limits: &[(String, crate::content::field_limits::FieldLimits)],
     ) -> Result<()> {
-        let _write = self.inner.writes.lock().await;
-        let row = ItemType::find_by_type(&self.inner.pool, type_name)
-            .await?
-            .context("content type not found")?;
-        let mut def = self.definition_from_row(&row);
-        for (name, wanted) in limits {
-            let field = def
-                .fields
-                .iter_mut()
-                .find(|f| &f.field_name == name)
-                .with_context(|| format!("field '{name}' not found"))?;
-            wanted.store(&mut field.settings);
-        }
-        self.persist_fields_locked(type_name, &def).await?;
+        self.change_fields(type_name, |_, def| {
+            for (name, wanted) in limits {
+                wanted.store(&mut field_of(def, name)?.settings);
+            }
+            anyhow::Ok(())
+        })
+        .await?;
         info!(type_name = %type_name, "field limits updated");
         Ok(())
     }
@@ -1962,8 +2027,8 @@ impl ContentTypeRegistry {
     /// values (a `List` field, replacing what it held) and its other
     /// `settings` keys.
     ///
-    /// The type is read and written while `writes` is held, so a refused edit
-    /// changes nothing and two edits on this server never write over each
+    /// The type is read and written while its row is locked, so a refused edit
+    /// changes nothing and two edits never write over each
     /// other from the same stale read. Values already stored are not
     /// rewritten: the next write of the field is checked against its new
     /// definition, and the item page shows the escaped key for a List value
@@ -1983,64 +2048,86 @@ impl ContentTypeRegistry {
             None => None,
         };
 
-        // Held from the read to the cache update; see `writes`.
-        let _write = self.inner.writes.lock().await;
-        let row = ItemType::find_by_type(&self.inner.pool, type_name)
-            .await?
-            .context("content type not found")?;
-        let mut def = self.definition_from_row(&row);
-        let field = def
-            .fields
-            .iter_mut()
-            .find(|f| f.field_name == field_name)
-            .context("field not found")?;
+        let asked = edit.unique.map(|unique| (field_name, unique));
+        let labels_changed = self
+            .change_fields_and_checks(
+                type_name,
+                asked,
+                |row, def| -> Result<bool, AddFieldError> {
+                    let field = field_of(def, field_name)?;
+                    let held = field.settings.pointer("/constraints/unique").cloned();
 
-        field.label = edit.label.to_string();
-        field.required = edit.required;
-        field.cardinality = edit.cardinality;
-        if let Some(category) = category {
-            let FieldType::CategoryReference(current) = &mut field.field_type else {
-                return Err(
-                    anyhow::anyhow!("field '{field_name}' is not a category reference").into(),
-                );
-            };
-            *current = category;
-        }
-        if !field.settings.is_object() {
-            field.settings = serde_json::Value::Object(serde_json::Map::new());
-        }
-        let mut labels_changed = false;
-        if let Some(values) = edit.allowed_values {
-            if !matches!(field.field_type, FieldType::List) {
-                return Err(anyhow::anyhow!("field '{field_name}' is not a list").into());
-            }
-            let before = crate::content::field_value::list_options(&field.settings);
-            labels_changed = before
-                .iter()
-                .any(|(key, label)| !values.iter().any(|(k, l)| k == key && l == label));
-            let array: Vec<serde_json::Value> = values
-                .iter()
-                .map(|(key, label)| serde_json::json!({ "key": key, "label": label }))
-                .collect();
-            if let Some(settings) = field.settings.as_object_mut() {
-                settings.insert("allowed_values".into(), serde_json::Value::Array(array));
-            }
-        }
-        if let Some(settings) = field.settings.as_object_mut() {
-            for (key, value) in edit.settings {
-                settings.insert((*key).to_string(), value.clone());
-            }
-        }
-        if let Some(problem) = crate::content::field_values::field_definition_problem(field) {
-            return Err(anyhow::anyhow!("field '{field_name}': {problem}").into());
-        }
-        // A `visible_when` on a field a `required_when` rule requires would
-        // let the form hide a field it then demands.
-        if let Some(problem) = rules::type_problem(&def.fields, &row.settings) {
-            return Err(anyhow::anyhow!("field '{field_name}': {problem}").into());
-        }
-
-        self.persist_fields_locked(type_name, &def).await?;
+                    field.label = edit.label.to_string();
+                    field.required = edit.required;
+                    field.cardinality = edit.cardinality;
+                    if let Some(category) = category {
+                        let FieldType::CategoryReference(current) = &mut field.field_type else {
+                            return Err(anyhow::anyhow!(
+                                "field '{field_name}' is not a category reference"
+                            )
+                            .into());
+                        };
+                        *current = category;
+                    }
+                    if !field.settings.is_object() {
+                        field.settings = serde_json::Value::Object(serde_json::Map::new());
+                    }
+                    let mut labels_changed = false;
+                    if let Some(values) = edit.allowed_values {
+                        if !matches!(field.field_type, FieldType::List) {
+                            return Err(
+                                anyhow::anyhow!("field '{field_name}' is not a list").into()
+                            );
+                        }
+                        let before = crate::content::field_value::list_options(&field.settings);
+                        labels_changed = before.iter().any(|(key, label)| {
+                            !values.iter().any(|(k, l)| k == key && l == label)
+                        });
+                        let array: Vec<serde_json::Value> = values
+                            .iter()
+                            .map(|(key, label)| serde_json::json!({ "key": key, "label": label }))
+                            .collect();
+                        if let Some(settings) = field.settings.as_object_mut() {
+                            settings
+                                .insert("allowed_values".into(), serde_json::Value::Array(array));
+                        }
+                    }
+                    if let Some(settings) = field.settings.as_object_mut() {
+                        for (key, value) in edit.settings {
+                            settings.insert((*key).to_string(), value.clone());
+                        }
+                    }
+                    let unique = match edit.unique {
+                        Some(true) => None,
+                        Some(false) => Some(None),
+                        None => Some(held),
+                    };
+                    match unique {
+                        Some(Some(held)) => unique_check::ask(&mut field.settings, &held),
+                        Some(None) => {
+                            let constraints = field.settings.get_mut("constraints");
+                            if let Some(own) =
+                                constraints.and_then(serde_json::Value::as_object_mut)
+                            {
+                                own.remove("unique");
+                            }
+                        }
+                        None => {}
+                    }
+                    if let Some(problem) =
+                        crate::content::field_values::field_definition_problem(field)
+                    {
+                        return Err(anyhow::anyhow!("field '{field_name}': {problem}").into());
+                    }
+                    // A `visible_when` on a field a `required_when` rule requires would
+                    // let the form hide a field it then demands.
+                    if let Some(problem) = rules::type_problem(&def.fields, &row.settings) {
+                        return Err(anyhow::anyhow!("field '{field_name}': {problem}").into());
+                    }
+                    Ok(labels_changed)
+                },
+            )
+            .await?;
         info!(type_name = %type_name, field = %field_name, "field updated");
         Ok(labels_changed)
     }
@@ -2068,37 +2155,32 @@ impl ContentTypeRegistry {
     /// rules across fields would then name a field it no longer has: the
     /// rule is changed or removed first.
     pub async fn delete_field(&self, type_name: &str, field_name: &str) -> Result<()> {
-        // Held from the read to the cache update; see `writes`.
-        let _write = self.inner.writes.lock().await;
-        let row = ItemType::find_by_type(&self.inner.pool, type_name)
-            .await?
-            .context("content type not found")?;
-        let mut def = self.definition_from_row(&row);
-
-        if row.kind == crate::content::kind::COMMENT_KIND
-            && comment_fields::OWN.contains(&field_name)
-        {
-            anyhow::bail!("field '{field_name}' is part of every comment");
-        }
-
-        let before = def.fields.len();
-        let problems_before = rules::type_problems(&def.fields, &row.settings);
-        def.fields.retain(|f| f.field_name != field_name);
-        if def.fields.len() == before {
-            anyhow::bail!("field '{field_name}' not found on type '{type_name}'");
-        }
-        let introduced: Vec<String> = rules::type_problems(&def.fields, &row.settings)
-            .into_iter()
-            .filter(|p| !problems_before.contains(p))
-            .collect();
-        if !introduced.is_empty() {
-            return Err(CreateContentTypeError::InvalidRules {
-                problem: format!("rules: {}.", introduced.join("; ")),
+        self.change_fields(type_name, |row, def| {
+            if row.kind == crate::content::kind::COMMENT_KIND
+                && comment_fields::OWN.contains(&field_name)
+            {
+                anyhow::bail!("field '{field_name}' is part of every comment");
             }
-            .into());
-        }
 
-        self.persist_fields_locked(type_name, &def).await?;
+            let before = def.fields.len();
+            let problems_before = rules::type_problems(&def.fields, &row.settings);
+            def.fields.retain(|f| f.field_name != field_name);
+            if def.fields.len() == before {
+                anyhow::bail!("field '{field_name}' not found on type '{type_name}'");
+            }
+            let introduced: Vec<String> = rules::type_problems(&def.fields, &row.settings)
+                .into_iter()
+                .filter(|p| !problems_before.contains(p))
+                .collect();
+            if !introduced.is_empty() {
+                return Err(CreateContentTypeError::InvalidRules {
+                    problem: format!("rules: {}.", introduced.join("; ")),
+                }
+                .into());
+            }
+            anyhow::Ok(())
+        })
+        .await?;
         info!(type_name = %type_name, field = %field_name, "field deleted");
         Ok(())
     }

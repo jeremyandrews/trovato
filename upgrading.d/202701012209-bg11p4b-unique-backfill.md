@@ -7,10 +7,13 @@ stored when no two items have the same one. The migration adds the tables
 replaces the trigger function that guards the setting. Nothing is checked until
 you ask for it.
 
-With several servers, turn `unique` on for a field in use only when all of them
-run this release. The previous one saves items without claiming their values
-while a check runs, so a value it saves behind the check can be a duplicate the
-check does not find.
+With several servers, turn `unique` on for a field in use only after every one
+of them runs this release. That goes for configuration files and for plugins
+that declare it too. A server of the previous release saves items without
+claiming their values while a check runs. The check can then end with two items
+that have the same value, and the field says it is unique though it is not. If
+it was turned on before every server was upgraded, turn it off and on again
+afterwards: that checks every value anew.
 
 Before you go back to the previous release, cancel the checks that run or found
 duplicates, on the field's page. A field that is already unique is enforced by

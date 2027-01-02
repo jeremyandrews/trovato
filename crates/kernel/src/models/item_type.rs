@@ -561,6 +561,11 @@ impl ItemType {
     }
 
     async fn upsert_with(pool: &PgPool, input: CreateItemType, set_kind: bool) -> Result<Self> {
+        let written = Self::upsert_once(pool, input, set_kind).await;
+        written.map_err(unique_check::told_busy)
+    }
+
+    async fn upsert_once(pool: &PgPool, input: CreateItemType, set_kind: bool) -> Result<Self> {
         let site = crate::tenant_scope::site_host_tenant();
         input.check_kind(pool, site).await?;
         let mut tx = pool.begin().await.context("failed to start a type write")?;
@@ -614,7 +619,12 @@ impl ItemType {
     /// A file that changes what a search finds of the type's items (a field it
     /// limits to see, above all) builds their search vectors again in the same
     /// transaction, so no search finds an item by words it no longer shows.
-    pub async fn import_replace(pool: &PgPool, mut input: CreateItemType) -> Result<Self> {
+    pub async fn import_replace(pool: &PgPool, input: CreateItemType) -> Result<Self> {
+        let written = Self::import_once(pool, input).await;
+        written.map_err(unique_check::told_busy)
+    }
+
+    async fn import_once(pool: &PgPool, mut input: CreateItemType) -> Result<Self> {
         let mut tx = pool.begin().await.context("failed to start a type write")?;
         let mut settings = input
             .settings
@@ -1306,6 +1316,11 @@ impl ItemType {
     /// When a rule of the shipped type cannot hold for the values stored (a
     /// field the copy made not unique), or a statement fails.
     pub async fn restore(pool: &PgPool, type_name: &str) -> Result<Option<Vec<String>>> {
+        let restored = Self::restore_once(pool, type_name).await;
+        restored.map_err(unique_check::told_busy)
+    }
+
+    async fn restore_once(pool: &PgPool, type_name: &str) -> Result<Option<Vec<String>>> {
         let site = crate::tenant_scope::site_host_tenant();
         let mut tx = pool.begin().await.context("failed to begin")?;
         // The locks of `Self::delete`, in its order and for its reasons.

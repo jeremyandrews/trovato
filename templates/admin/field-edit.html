@@ -5,22 +5,26 @@
 {% block page_actions %}<a href="/admin/structure/types/{{ type_name }}/fields" class="button button--secondary">{{ t(s="Back to fields") }}</a>{% endblock page_actions %}
 
 {% block content %}
-{% if unique_check %}
-<section class="admin-card" id="unique-check" aria-labelledby="unique-check-heading">
+{% for unique_check in unique_checks %}
+{% if unique_check.of_others %}{% set at = "unique-check-others" %}{% else %}{% set at = "unique-check" %}{% endif %}
+<section class="admin-card" id="{{ at }}" aria-labelledby="{{ at }}-heading">
     {% if unique_check.checking %}
-    <h2 id="unique-check-heading">{{ t(s="This field is being checked") }}</h2>
+    <h2 id="{{ at }}-heading">{% if unique_check.of_others %}{{ t(s="This field is being checked for other sites") }}{% else %}{{ t(s="This field is being checked") }}{% endif %}</h2>
+    {% if unique_check.of_others %}<p>{{ t(s="This site has changed the type. Sites that have not changed it use the type as it was, and this check is for them.") }}</p>{% endif %}
     <div role="status">
         {% if unique_check.ours %}<p>{{ t(s="Items checked so far: {count}", count=unique_check.checked) }}</p>{% endif %}
+        {% if unique_check.begun %}<p>{{ t(s="The items are checked each time cron runs.") }}</p>{% else %}<p>{{ t(s="The check has not begun yet. It waits for cron to run, and goes on each time cron runs.") }}</p>{% endif %}
         <p>{{ t(s="When every item is checked and no two have the same value, the field becomes unique. Until then a save is refused only when it changes the field to a value another item is known to have.") }}</p>
     </div>
     <p><a href="/admin/structure/types/{{ type_name }}/fields/{{ field.field_name }}/edit">{{ t(s="Show how far it is now") }}</a></p>
     {% else %}
-    <h2 id="unique-check-heading">{{ t(s="Some items have the same value") }}</h2>
+    <h2 id="{{ at }}-heading">{% if unique_check.of_others %}{{ t(s="Some items of other sites have the same value") }}{% else %}{{ t(s="Some items have the same value") }}{% endif %}</h2>
+    {% if unique_check.of_others %}<p>{{ t(s="This site has changed the type. Sites that have not changed it use the type as it was, and this check is for them.") }}</p>{% endif %}
     <p>{{ t(s="{count} value is held by more than one item.", plural="{count} values are held by more than one item.", count=unique_check.total) }} {{ t(s="The field is not unique, and items may still have the same value. Change the values below, then check again.") }}</p>
     {% if unique_check.values %}
-    <div class="table-scroll" role="region" aria-labelledby="unique-check-caption" tabindex="0">
+    <div class="table-scroll" role="region" aria-labelledby="{{ at }}-caption" tabindex="0">
         <table class="table">
-            <caption id="unique-check-caption">{{ t(s="Values more than one item has") }}</caption>
+            <caption id="{{ at }}-caption">{{ t(s="Values more than one item has") }}</caption>
             <thead><tr><th scope="col">{{ t(s="Value") }}</th><th scope="col">{{ t(s="Items") }}</th></tr></thead>
             <tbody>
                 {% for held in unique_check.values %}
@@ -53,7 +57,7 @@
     <p>{{ t(s="The type is the same on every site that has not changed it, and whoever runs the network checks it for all of them.") }}</p>
     {% endif %}
 </section>
-{% endif %}
+{% endfor %}
 <div class="admin-card">
     {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </div>

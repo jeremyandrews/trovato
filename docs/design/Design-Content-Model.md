@@ -636,7 +636,14 @@ definitions before the change waits or is waited for. `unique` is turned on, or
 its rule changed (its `case_insensitive`, or the field's kind), at once for a
 field that holds no value on any item of the type or any stage revision of one.
 Turning it off, or removing the field, deletes the field's claims in the same
-statement.
+statement. So does turning it on where no value is held: a claim found there is
+nobody's. A new rule for a field that has values leaves the old claims to the
+check, since the statement holds the lock that saves wait for.
+
+The exclusive lock is waited for half a second at most (`item_unique_alone`),
+because every save that comes meanwhile queues behind the wait. The writer then
+says to try again (`unique_check::Busy`); a plugin's declaration at boot is tried
+five times.
 
 **A field that holds values is checked first** (`content::unique_check`). The
 trigger stores the definition without `unique` and starts a check, one row of
@@ -644,7 +651,8 @@ trigger stores the definition without `unique` and starts a check, one row of
 of checks (`unique_check::may_start`); the previous release does not, and is
 refused. `Writer::Replace` is a whole definition (config import, a template), in
 which a missing `unique` stops a check; `Writer::Keep` changes a part (the admin,
-a plugin's declaration) and leaves one alone. An import that says the same again
+a plugin's declaration) and leaves one alone, unless the write names the field
+as one not to be unique (`unique_check::stop_with_write`, the cleared box). An import that says the same again
 goes on with the check that runs, and starts one that found duplicates over; a
 plugin that declares the same at each boot does neither.
 
@@ -672,7 +680,10 @@ plugin that declares the same at each boot does neither.
   fails among them, is counted.
 - *Whose type.* A check of a site's own type walks that site. One of the shared row
   walks every site that reads it, and compares each site's items with each other.
-  A site that makes its first change to the type meanwhile gets a check of its own.
+  A site that makes its first change to the type meanwhile gets a check of its own,
+  and each transaction of the shared one asks, with the check locked, whether the
+  site it stopped at still reads the shared row. Where the main site has a type of
+  its own, its page shows the shared row's check beside its own.
 
 Every kind of item whose type has fields may have one: content, comments, tags,
 forms, profiles, media, tiles and menu links are walked alike. A translation makes
