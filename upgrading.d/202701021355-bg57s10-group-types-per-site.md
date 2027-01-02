@@ -61,5 +61,8 @@ upgrade. After it, leave out the script that copies, which stops: run
 - SQL that finds the group type of a group by its machine name has to compare the site
   too: use `group_type_of(item.tenant_id, item.type)`. It gives the machine name, label
   and settings.
-- `save-group-type` no longer refuses a name that the main site has. The new call
+- On a site, `save-group-type` refuses a new type of a name that the site has an item
+  type of, one the site wrote itself included: its items would become groups. Save the
+  group type first, which makes the item type, and then add the fields. It no longer
+  refuses a name that the main site has. The new call
   `delete-group-type` deletes a type without groups.

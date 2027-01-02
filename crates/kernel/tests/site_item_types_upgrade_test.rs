@@ -727,13 +727,16 @@ async fn a_plugin_takes_the_untouched_copies_of_a_template() {
         )
         .await
         .expect("the main site writes a type");
-    for site in [untouched, changed] {
-        let mut conn = pool.acquire().await.unwrap();
-        assert!(
-            ItemType::copy_to_site_in(&mut conn, site, "s5_recipe")
-                .await
-                .unwrap()
-        );
+    for site in ["untouched", "changed"] {
+        trovato_kernel::services::site_templates::adopt(
+            &pool,
+            site,
+            "item_type",
+            "s5_recipe",
+            false,
+        )
+        .await
+        .expect("a site takes the template");
     }
     state.content_types().reload_from_db().await.unwrap();
     tenant_scope::scope(scope_of(changed), async {

@@ -451,12 +451,6 @@ async fn group(a: &Site, visibility: GroupVisibility) -> (GroupType, Uuid) {
         role("member", RoleScope::Insider, &everybody[1..]),
     ];
     a.within(async {
-        app()
-            .state
-            .content_types()
-            .create(&name, "Farmers", None, json!({ "fields": [] }))
-            .await
-            .expect("a type of item");
         let groups = app().state.groups();
         groups.save_type(&kind).await.expect("a type of group");
         let admin = UserContext::administrator(a.owner, Vec::new());

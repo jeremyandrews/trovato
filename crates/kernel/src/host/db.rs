@@ -3557,6 +3557,7 @@ mod tests {
             ["bg54_note", "group_type", "config_revision", "comment"].map(String::from),
             false,
         )
+        .opening("config_revision", TableAccess::Read)
         .opening("group_type", TableAccess::Write)
         .opening("comment", TableAccess::Write)
     }
