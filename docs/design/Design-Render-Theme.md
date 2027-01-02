@@ -643,20 +643,23 @@ language gets:
 
 - its path prefixed with `/{lang}`, so the click stays in the language; and
 - its title replaced by the translated item's title **when the link's title is the
-  target's default-language title**, the common case of a menu label mirroring a
-  page title. A label somebody wrote by hand is theirs, and is left alone.
+  target's default-language title** and the viewer may see the target, the common
+  case of a menu label mirroring a page title. A label somebody wrote by hand is
+  theirs, and is left alone.
 
-A link whose target has no translation is untouched, address and label both. A
-translated label on an untranslated page is a promise the click breaks, and a
-prefixed address for a page that does not exist in that language is a 404 offered
-as navigation.
+A link that is translated itself shows its own words, which win over the title of its
+target ([Menus](menus.md#languages)).
+
+A link whose target has no translation keeps its address: a prefixed address for a page
+that does not exist in that language is a 404 offered as navigation.
 
 ### The Menu Cache
 
 Menus render on every page, so they are cached. On a miss, one query reads every
-menu link of the stage (an item of kind `menu_link`) and what the site says of the
-entries of plugins (`menu.settings`), one resolves every link path's alias source, and
-for a non-default language one more reads the translated and default titles. The
+menu link of the stage (an item of kind `menu_link`), with its words in the language,
+and what the site says of the entries of plugins (`menu.settings`), one resolves every
+link path's alias source, and for a non-default language one more reads the translated and
+default titles of the pages and what decides who may see them. The
 result is held in a `moka` cache with a five-minute TTL, keyed by stage and
 language. A warm render runs no menu link, `url_alias` or `item_translation`
 query; the per-viewer filter and the active flag are computed in memory.
@@ -666,7 +669,7 @@ update and delete (the model functions, so the admin screens and anything else
 that calls them), URL alias create, update and delete, config storage saves and
 deletes of menu links, aliases, items and item translations, item translation
 save and delete, item update and delete (a label mirrors its target's title),
-and stage publish. `trovato config import` runs as its own process, so a running
+an item put into a group or taken out of one, and stage publish. `trovato config import` runs as its own process, so a running
 server sees an import when the TTL runs out.
 
 

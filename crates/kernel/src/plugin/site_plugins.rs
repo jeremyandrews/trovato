@@ -426,7 +426,8 @@ pub fn offered_to(site: Uuid, installed: &HashSet<String>) -> Vec<Offered> {
 }
 
 /// Apply a stored change on this server at once and tell the others: reload
-/// the snapshot here, queue a purge of every page the edge cache holds (a
+/// the snapshot here, drop the cached menus (their words are the content
+/// translation plugin's), queue a purge of every page the edge cache holds (a
 /// cached page may carry what the plugin rendered, or lack it, and pages
 /// carry no site tag), then bump [`CacheKind::SitePlugins`] for every
 /// server. Nothing is done for a change that stored nothing new.
@@ -437,6 +438,8 @@ async fn apply_change(pool: &PgPool, changed: bool) {
     if let Err(e) = reload(pool).await {
         tracing::warn!(error = %e, "failed to reload per site plugin enabling after a change");
     }
+    // After the reload: menus that began to load with the old plugins are not kept.
+    crate::menu::clear_local_config_menus();
     crate::edge_cache::purge_everything();
     bump(CacheKind::SitePlugins);
 }

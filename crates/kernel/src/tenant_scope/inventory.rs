@@ -309,6 +309,20 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
+        name: "comment_search_fields",
+        kind: TableKind::Site,
+        export: ExportKey::Rebuilt,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "comment_search_pending",
+        kind: TableKind::Site,
+        export: ExportKey::Rebuilt,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "config_revision",
         kind: TableKind::Both,
         export: ExportKey::OwnTenantId,
@@ -1382,6 +1396,8 @@ pub const EXPORT_ORDER: &[&str] = &[
     "template_origin",
     "scheduled_timer",
     "search_chunk",
+    "comment_search_fields",
+    "comment_search_pending",
     "search_daily",
     "search_index_file",
     "search_index_incomplete",
@@ -1847,10 +1863,11 @@ mod tests {
         // `lens_config` and `search_field_config` are the operator's.
         // `comment_link_name` (BG11 part 10) is a both table, and
         // `search_index_incomplete` (B663) a site table beside
-        // `search_index_queue`. S8 made `category` a site table: every site has
-        // its own. S7 added `site_gather_query` (site), after which `gather_query`
-        // is the operator's.
-        assert_eq!(count(TableKind::Site), 92);
+        // `search_index_queue`; so are
+        // `comment_search_fields` and `comment_search_pending` (BG11 part 11). S8 made
+        // `category` a site table: every site has its own. S7 added
+        // `site_gather_query` (site), after which `gather_query` is the operator's.
+        assert_eq!(count(TableKind::Site), 94);
         assert_eq!(count(TableKind::Both), 21);
         assert_eq!(count(TableKind::Operator), 27);
         assert_eq!(count(TableKind::Fixture), 10);

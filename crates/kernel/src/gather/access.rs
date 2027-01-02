@@ -638,8 +638,9 @@ impl<'a> Reads<'a> {
 
     /// What `filter` reads. A tag or a plugin's operator reads the field of the
     /// name it gives, with `fields.` before it or not. A search or a ranked
-    /// filter reads none by its name: it answers from what was made of the
-    /// fields, which holds no comment.
+    /// filter reads none by its name. A search answers from the words made of the
+    /// fields, and those of a comment are what everybody is shown, asked again without
+    /// what a plugin hides from the viewer (`crate::search::entries`).
     pub(crate) fn of_filter(filter: &'a super::types::QueryFilter) -> Self {
         use super::types::FilterOperator::{
             Custom, Exists, HasAllTags, HasAnyTag, HasTag, HasTagOrDescendants, NotExists,

@@ -794,6 +794,7 @@ async fn adopt_item_type(
         .context("failed to wait for the item types")?;
     // Before it touches a row of the site.
     ItemType::wait_for_site_deletions(&mut tx).await?;
+    ItemType::wait_for_comments(&mut tx, tenant, name).await?;
     // Held, so that the copy is of the template as it is when this commits.
     let template = match ItemType::hold_shared(&mut tx, name).await? {
         Some(row) if row.template => row.item_type,
@@ -830,10 +831,8 @@ async fn adopt_item_type(
         ItemType::replace_own_in(&mut tx, tenant, &template).await?;
         // With the change, so that no search finds an item by the words of a
         // field the template limits to see.
-        if !own.indexed_as(&template) {
-            crate::search::reindex_type_in(&mut tx, tenant, name).await?;
-            reindexed = true;
-        } else if drawn.weights {
+        reindexed = crate::search::type_changed_in(&mut tx, tenant, &own, &template).await?;
+        if !reindexed && drawn.weights {
             weights::changed_in(&mut tx, tenant, name).await?;
         }
         record_origin_in(

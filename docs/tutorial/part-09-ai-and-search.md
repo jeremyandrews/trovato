@@ -112,7 +112,8 @@ or D, and click **Set weight**. To change a weight, first click **Remove the
 weight of** that field in the table. Existing items
 pick up the new weight at the next cron run; click **Reindex all content** to
 have them do so now. The checkboxes at the top take the type
-out of search, or its comments.
+out of search, or its comments. A comment type has no such page: every word of a comment counts
+the same, and a search finds the item it is on.
 
 ### What people search for
 

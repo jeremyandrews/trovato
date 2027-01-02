@@ -102,10 +102,11 @@ pub const ENTITY_TYPE_ORDER: &[&str] = &[
     // label would then be a guess at the file's.
     entity_types::MENU,
     entity_types::TILE,
-    // After ITEM and TILE: a translation names the item it translates, which a
-    // tile's is too, so a config set that ships both imports in one pass.
-    entity_types::ITEM_TRANSLATION,
     entity_types::MENU_LINK,
+    // After ITEM, TILE and MENU_LINK: a translation names the item it translates,
+    // which a tile's and a link's is too, so a config set that ships both imports in one
+    // pass.
+    entity_types::ITEM_TRANSLATION,
 ];
 
 /// Where an import keeps the variables it saves after the items: a name no

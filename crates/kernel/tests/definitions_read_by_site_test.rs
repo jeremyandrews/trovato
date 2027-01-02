@@ -64,6 +64,12 @@ const KINDS: &[Kind] = &[
                  deleted copy to the shared row its site reads then",
             ),
             (
+                "crates/kernel/migrations/20270102214403_comment_search_entries.sql",
+                6,
+                "the trigger on both tables that notes what a comment type says anew: a site's own row \
+                 for that site, the shared one for each site that has none of its own",
+            ),
+            (
                 "crates/kernel/src/services/catalogue_split.rs",
                 8,
                 "the first start, which divides the rows between the two tables",
@@ -181,7 +187,7 @@ const KINDS: &[Kind] = &[
         instead: "A site is served its own gathers and the catalogue's, its own first. Use the \
                   registry (`gather().get_query`, `list_queries`), or `gather::store::served_to` \
                   in a command without one; change one through the gather service.",
-        since: "20270102203544",
+        since: "20270103011530",
         allowed: &[
             (
                 "crates/kernel/src/gather/store.rs",

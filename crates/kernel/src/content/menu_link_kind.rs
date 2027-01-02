@@ -254,24 +254,6 @@ pub(crate) async fn hold_menu(conn: &mut PgConnection, name: &str) -> Result<()>
     Err(MenuLinkRefused::UnknownMenu.into())
 }
 
-/// The menu the link `id` of the request's site is in.
-///
-/// # Errors
-///
-/// The statement's failure.
-pub(crate) async fn menu_of(pool: &sqlx::PgPool, id: Uuid) -> Result<Option<String>> {
-    let menu: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT menu_name FROM item WHERE id = $1 AND kind = $2 AND tenant_id = $3",
-    )
-    .bind(id)
-    .bind(MENU_LINK_CODE)
-    .bind(crate::tenant_scope::write_tenant())
-    .fetch_optional(pool)
-    .await
-    .context("failed to read a link's menu")?;
-    Ok(menu.flatten())
-}
-
 /// Lock the menu's row, saying whether there is one.
 async fn lock_menu(conn: &mut PgConnection, tenant: Uuid, name: &str) -> Result<bool> {
     let row: Option<i32> =

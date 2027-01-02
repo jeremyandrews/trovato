@@ -947,6 +947,16 @@ struct SearchInput {
     offset: Option<u32>,
 }
 
+/// What a search that failed tells the caller: why, if it took too long.
+fn search_failed(error: anyhow::Error) -> ToolError {
+    if crate::search::SearchTimedOut::is(&error) {
+        return ToolError::Unavailable {
+            message: crate::search::SearchTimedOut::TOLD.to_string(),
+        };
+    }
+    internal(error)
+}
+
 fn search_query() -> Tool {
     Tool::new(
         "search_query",
@@ -973,6 +983,12 @@ fn search_query() -> Tool {
                     format!("query exceeds maximum length of {MAX_QUERY_LENGTH} characters"),
                 ));
             }
+            if ctx.state.search().has_too_many_words(query).await {
+                return Err(ToolError::invalid(
+                    "/query",
+                    crate::search::too_many_words_told(),
+                ));
+            }
             let window = window(input.page, input.per_page, input.limit, input.offset);
             // The same visibility rule `/search` uses (B248).
             let visibility = ctx
@@ -987,13 +1003,13 @@ fn search_query() -> Tool {
             let found = search
                 .search_unrecorded(query, &visibility, window.per_page, window.offset)
                 .await
-                .map_err(internal)?;
+                .map_err(search_failed)?;
             let results = ctx
                 .state
                 .items()
                 .shown_search_results(search, found, &visibility, &filter, &ctx.user)
                 .await
-                .map_err(internal)?;
+                .map_err(search_failed)?;
             page_of(Page::new(
                 results.results,
                 u64::try_from(results.total).unwrap_or(0),
