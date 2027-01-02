@@ -147,7 +147,7 @@ jobs:
     name: Flake gate
     runs-on: ubuntu-latest
     # Catches a hang only. The wait for the CI run's Build tests has its own
-    # 50 minutes (the Test job's 40, and 10 for the run to appear); the gate
+    # 89 minutes (the Test job's 79, and 10 for the run to appear); the gate
     # takes about a minute for a pull request with a few new tests (B575n: 62
     # s for five), and on a pull request no longer than the slowest Test
     # shard (THE TIME BUDGET). The daily run plans at most four hours of
@@ -294,7 +294,9 @@ jobs:
         id: wait
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         continue-on-error: ${{ steps.select.outputs.select == 'daily' }}
-        timeout-minutes: 50
+        # The Test job's 79 and 10 for the CI run to appear, so longer than Build
+        # tests' own 60 minute cancel (scripts/ci-scripts-test.sh checks it).
+        timeout-minutes: 89
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}

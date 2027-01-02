@@ -35,10 +35,9 @@ run that finds two keeps the oldest and closes the rest as duplicates.
 
 `cargo audit` fetches the advisory database before it scans, so a bare run
 answers a question that changes under it: not "does this branch have a vulnerable
-dependency" but "does it have one as of whenever the job happened to start". Every
-open branch went red the morning an advisory landed against a crate none of them
-had touched, and the only cure was to rebase and burn another full CI cycle. A red
-audit had stopped saying anything about the branch it was attached to.
+dependency" but "does it have one as of whenever the job happened to start". An
+advisory against a crate no open branch had touched would turn every one of them
+red, and a red audit would say nothing about the branch it is attached to.
 
 So a pull request audits against one commit of the database, recorded in
 `.cargo/advisory-db-pin`, with fetching disabled. A branch then fails only for an
@@ -46,10 +45,8 @@ advisory that already existed when the pin was set, which is a real finding abou
 its own dependencies, and the same commit audited twice gives the same answer.
 
 **The pin is a floor, and it moves every day.** Every advisory published after
-the pin is invisible to every pull request. The pin used to be moved by hand, in a
-reviewed pull request, and nobody moved it: it went nine days stale and eight
-advisories reached `main` while every pull request stayed green. Now it moves
-without a human.
+the pin is invisible to every pull request, so a stale pin lets advisories reach
+`main` while every pull request stays green. It therefore moves without a human.
 
 ### The daily pin bump
 
@@ -141,10 +138,9 @@ ignore = [
 
 ## Current Suppressions
 
-None. The ignore list in `.cargo/audit.toml` is empty: the last entries
-(RUSTSEC-2023-0071, -2026-0141, -2026-0194 and -2026-0195) were removed with
-the sqlx 0.9.1 upgrade, once none of them matched a crate in `Cargo.lock`. Its
-comments record why each advisory that used to be suppressed no longer is.
+None. The ignore list in `.cargo/audit.toml` is empty. Its comments say which
+advisories must not be added back, and why none of them matches a crate in
+`Cargo.lock`.
 
 ## Quarterly Review Process
 
@@ -155,9 +151,8 @@ Every quarter, review `.cargo/audit.toml` suppressions:
 3. Remove suppressions for resolved advisories
 4. Update review dates for advisories that remain suppressed
 
-The advisory pin is not part of this review. It used to come due with it, on the
-reasoning that the two were the same visit to the same question, and a 90 day
-window let the pin go stale for weeks between visits. It now moves daily, by the
-pin bump above, and the review only checks that it does: the date in
+The advisory pin is not part of this review, because a quarter is far too long for
+it to stand still. It moves daily, by the pin bump above, and the review only checks
+that it does: the date in
 `.cargo/advisory-db-pin` is within the last few days, and no issue titled
 "Security audit: live advisories on main" has been left open.

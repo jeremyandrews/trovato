@@ -457,11 +457,17 @@ jobs:
                    && github.actor == 'jeremyandrews'
                    && inputs.build_tests_runner == 'ks-amd64')))
           && 'ks-amd64' || 'ubuntu-latest' }}
-    # BUDGET: expected time plus half, to catch a hang. Expected 8 minutes on
-    # GitHub's runners with a warm cache, and a cold one adds about six: 14 plus
-    # half is 21. On the self hosted runner 11 to 14 while it shares its machine
-    # with another run's job, which plus half is 21 too (B575cc).
-    timeout-minutes: 21
+    # Catches a hang only, so it holds the slowest job seen, not the usual one.
+    # The job takes about 8 minutes on GitHub's runners with a warm cache, 14
+    # with a cold one, and 11 to 14 on the self hosted runner while it shares
+    # its machine. The slowest claim of a cache slot took 14 minutes (run
+    # 53204063944) and the slowest cold job about 24 (B686): 38 together, and
+    # 60 leaves room. The 21 it was until B691 cancelled builds that were only
+    # slow, and every job that needs their output failed with them. A slow
+    # build or claim warns instead (the two WARN_OVER_SECONDS below). Every
+    # wait for this job is longer than this limit: raise one and raise the
+    # others, which scripts/ci-scripts-test.sh checks.
+    timeout-minutes: 60
     env:
       # The same as the shards had when they built, so the build, and the
       # cache key rust-cache hashes from the CARGO_ and RUST variables, are
@@ -483,6 +489,12 @@ jobs:
       # printed first, so a failure to claim still shows them.
       - name: Claim a cache slot (self hosted)
         if: runner.environment == 'self-hosted'
+        env:
+          # Over this (5 minutes; a claim takes under half a minute when a slot
+          # is free) the step warns and never fails: the wait for a slot is time
+          # the job spends building nothing (B691). Measured here because the
+          # claim script is the runner image's.
+          WARN_OVER_SECONDS: 300
         run: |
           echo "/cache: $(stat -c '%U:%G %a' /cache)"
           echo "cores: $(nproc)"
@@ -490,7 +502,13 @@ jobs:
             echo "::error::/cache is not writable by $(id -un) ($(id -u):$(id -g))"
             exit 1
           fi
+          start=$(date +%s)
           /opt/pozza/claim-slot.sh
+          took=$(($(date +%s) - start))
+          echo "the claim took $took s"
+          if [ "$took" -gt "$WARN_OVER_SECONDS" ]; then
+            echo "::warning title=The claim of a build slot is slow::it took $took s, over the $WARN_OVER_SECONDS s it should stay under. docs/testing-ci.md, \"Build tests on the self hosted runner\", says what the claim does."
+          fi
 
       # Self hosted only. The test binaries carry their build's paths
       # (CARGO_MANIFEST_DIR and CARGO_BIN_EXE_<name> are compiled in), and the
@@ -994,15 +1012,14 @@ jobs:
       packages: read
     # BUDGET: expected time plus half, to catch a hang, not to time a run,
     # in two parts since B219. The wait for Build tests' artifact has its
-    # own 40 minutes (its step below): Build tests' 21 minute cancel and
-    # 19 of queueing; it takes about eight and was queued up to eight more
-    # behind other runs' jobs (runs 48730882859, 48754170191). The 30
+    # own 79 minutes (its step below): Build tests' 60 minute cancel and
+    # 19 of queueing behind other runs' jobs (up to 18.5 minutes seen). The 30
     # after it are the cancel the shard budgets were always set against:
     # setup, download and unpacking (about three minutes) and the
     # two integration passes (`shard_wall` in .config/ci-budgets.txt keeps
     # them inside it). Before B219 each shard built its own binaries and
     # took 17 to 27 minutes under a 30 minute cancel.
-    timeout-minutes: 70
+    timeout-minutes: 109
     outputs:
       # The shard count, for the Test time budgets job.
       count: ${{ steps.count.outputs.count }}
@@ -1143,23 +1160,25 @@ jobs:
       # Polls this run's artifacts for Build tests' (in the background of
       # every shard's setup above, Build tests has been building), and stops
       # with Build tests' own conclusion if it ends without one. A poll every
-      # 20 s and the job list every third: about 30 calls a shard for a
-      # build of eight minutes, and at most 160 over the step's whole 40, so
-      # several runs at once stay inside the token's 1,000 calls an hour.
+      # 20 s, every 60 s after the first 20 minutes, and the job list every
+      # third: about 30 calls a shard for a build of eight minutes, and at
+      # most 160 over the step's whole 79, which is what it was over 40 before
+      # the polls slowed down (B691). The token has 1,000 calls an hour for
+      # every shard of every run.
       # A listing whose count and list disagree (for a second or so as Build
       # tests' upload finishes) and a failed API call are asked again on the
       # next poll, never read as expired (B575y).
       #
-      # The step's 40 minutes are Build tests' own 21 minute cancel and 19
-      # of queueing behind other runs' jobs (it waited up to eight in B219's
-      # runs). Once Build tests has started, its cancel ends the wait first.
+      # The step's 79 minutes are Build tests' own 60 minute cancel and 19
+      # of queueing behind other runs' jobs (up to 18.5 seen). Once Build
+      # tests has started within those 19, its cancel ends the wait first.
       #
       # The artifact is kept a day (Build tests' upload). Re-running a failed
       # shard within the day reuses it; after that it is removed from the
       # list, and at this step's timeout the shard says to re-run all jobs,
       # which builds it again.
       - name: Wait for Build tests
-        timeout-minutes: 40
+        timeout-minutes: 79
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/ci-wait-prebuilt.sh "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"

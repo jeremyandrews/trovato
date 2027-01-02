@@ -135,9 +135,7 @@ plugins the database has enabled, and for most targets that is none. An app that
 starts with the in tree plugins enabled spends about 2 s more on it. The first
 start on an empty database also applies the migrations, about 3 s.
 
-This record used to say that a start is at most 0.3 s, about 100 s for the
-suite. That came from one target on this pod and did not hold on CI. "Groups of
-small targets" in `docs/testing-ci.md` is what CI does about it.
+"Groups of small targets" in `docs/testing-ci.md` is what CI does about it.
 
 ### Sinks, ranked
 

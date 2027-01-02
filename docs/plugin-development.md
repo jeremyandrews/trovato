@@ -732,8 +732,7 @@ A tap or a plugin-served route (`tap_page`) may send and receive up to
 kernel refuses the call with a documented error rather than truncating it
 silently.
 
-8 MiB is comfortably above any real page — the motivating case was a 54 KB
-field the kernel's old 64 KB cap already refused to render — and well inside
+8 MiB is comfortably above any real page, and well inside
 the 64 MiB a plugin may use in total for its own code, data and working set in
 one call, so a call that uses the whole ceiling still leaves room to run.
 There is nothing to opt into: every tap and `tap_page` route gets the same
@@ -1538,10 +1537,7 @@ Look a digest's recipients up in batches of 100, not one at a time.
 
 `host::find_user_by_name` and `host::find_users_by_name_prefix` answer the
 same shape, by name instead of by id, so a plugin can resolve a name a person
-typed to the account it names — the groups plugin's "add member by name"
-could not do this before B179: it could only match names it had already seen
-in its own tables, so an account created straight on the site answered "no
-such user". Both need the same capability as `load_users`; no new manifest key.
+typed to the account it names, also one its own tables have never seen. Both need the same capability as `load_users`; no new manifest key.
 
 ```rust
 // Exact match, case-insensitive the same way login matches a name.
@@ -2231,8 +2227,7 @@ Besides the item's id, type, author, stage and the viewer, the input carries:
 audience ("members see trips") returns `Grant`, and the kernel counts it only
 on a published item, so the rule cannot open drafts by accident. A plugin that
 means to open an unpublished item, such as the author's own draft, returns
-`GrantUnpublished`. Before B411 a plain `Grant` opened unpublished items too;
-see `UPGRADING.md`.
+`GrantUnpublished`.
 
 **The published fast path does not ask plugins.** Viewing a published item on
 a stage that is not Internal is allowed to any viewer holding `access content`

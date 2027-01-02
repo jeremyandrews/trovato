@@ -77,7 +77,7 @@ and redirect re-validation remain out of scope and are not widened by this surfa
 
 ## Item API Errors
 
-`get-item`, `save-item`, `delete-item`, `query-items` and, since B80,
+`get-item`, `save-item`, `delete-item`, `query-items`,
 `list-translations`, `save-translation` and `delete-translation` (SDK: `get_item`,
 `save_item`, `delete_item`, `query_items`, `list_translations`,
 `save_translation`, `delete_translation`). They also return the general codes
