@@ -1368,3 +1368,214 @@ async fn a_number_too_large_for_numeric_reads_as_none() {
     .unwrap();
     assert_eq!(numbers, vec![None, None, None]);
 }
+
+/// Every item of the type whose `filter_values` is not what the copy trigger
+/// writes for it now: each item is saved with its own fields, in a
+/// transaction rolled back, and its copy before is compared with the one the
+/// trigger wrote.
+async fn copies_the_trigger_would_change(pool: &PgPool) -> Vec<String> {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "CREATE TEMP TABLE copy_before ON COMMIT DROP AS \
+         SELECT id, filter_values FROM item WHERE type = $1",
+    )
+    .bind(TYPE)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let written = sqlx::query("UPDATE item SET fields = fields WHERE type = $1")
+        .bind(TYPE)
+        .execute(&mut *tx)
+        .await
+        .unwrap()
+        .rows_affected();
+    assert!(written > 0, "the type has items");
+    let differ: Vec<String> = sqlx::query_scalar(
+        "SELECT i.id::text FROM item i JOIN copy_before b ON b.id = i.id \
+         WHERE i.filter_values IS DISTINCT FROM b.filter_values ORDER BY 1",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    tx.rollback().await.unwrap();
+    differ
+}
+
+/// Filling the copy of a newly marked field queues none of the type's items
+/// for the static search index: the copy is not in the page. A save of a page
+/// field still queues its item.
+///
+/// Before, the fill rewrote every item and the queue trigger saw a changed
+/// row, so every published item was queued and its page built again.
+#[tokio::test]
+async fn a_fill_queues_no_search_reindex() {
+    let site = site("field_index_fill_quiet", Fixture::FewBuilt).await;
+    sqlx::query("DELETE FROM search_index_queue")
+        .execute(&site.pool)
+        .await
+        .unwrap();
+    let published: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM item WHERE type = $1 AND kind = 0 AND status = 1 \
+         AND stage_id = $2 AND NOT filter_values ? 'note'",
+    )
+    .bind(TYPE)
+    .bind(LIVE_STAGE_ID)
+    .fetch_one(&site.pool)
+    .await
+    .unwrap();
+    assert!(published > 100, "published items to fill: {published}");
+
+    site.set_note_filterable(Some(true)).await;
+    site.build_indexes().await;
+    let filled: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM item WHERE type = $1 AND kind = 0 AND status = 1 \
+         AND stage_id = $2 AND filter_values ? 'note'",
+    )
+    .bind(TYPE)
+    .bind(LIVE_STAGE_ID)
+    .fetch_one(&site.pool)
+    .await
+    .unwrap();
+    assert_eq!(filled, published, "the fill wrote the copy of every one");
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM search_index_queue")
+        .fetch_one(&site.pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 0, "the fill queued items for the search index");
+
+    // A save of a page field, of the copied field and of the title, queues.
+    for (n, set) in [
+        (
+            44,
+            "fields = fields || jsonb_build_object('note', 'changed')",
+        ),
+        (45, "title = 'Retitled'"),
+        (
+            46,
+            "fields = fields || jsonb_build_object('body', 'new body')",
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE item SET {set} WHERE id = md5('item{n}')::uuid"
+        )))
+        .execute(&site.pool)
+        .await
+        .unwrap();
+        let queued: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM search_index_queue WHERE item_id = md5($1)::uuid)",
+        )
+        .bind(format!("item{n}"))
+        .fetch_one(&site.pool)
+        .await
+        .unwrap();
+        assert!(queued, "a save of item{n} ({set}) is queued");
+    }
+}
+
+/// A save that changes the title of an item whose copy is out of date writes
+/// both, and is queued for the static search index: the title is in the
+/// page, though `fields` did not change.
+#[tokio::test]
+async fn a_title_save_that_also_rewrites_the_copy_is_queued() {
+    let site = site("field_index_title_copy", Fixture::FewBuilt).await;
+    // A stale copy, as an item not yet reached by a fill has.
+    sqlx::query("UPDATE item SET filter_values = '{}' WHERE id = md5('item44')::uuid")
+        .execute(&site.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM search_index_queue")
+        .execute(&site.pool)
+        .await
+        .unwrap();
+    // The title and the copy in one write, `fields` as it was.
+    sqlx::query(
+        "UPDATE item SET title = 'Retitled', filter_values = NULL \
+         WHERE id = md5('item44')::uuid",
+    )
+    .execute(&site.pool)
+    .await
+    .unwrap();
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM search_index_queue WHERE item_id = md5('item44')::uuid",
+    )
+    .fetch_one(&site.pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, 1);
+}
+
+/// After a fill, every item's copy is what the copy trigger writes for it:
+/// items with no copy, items whose copy lacks the newly marked field, and
+/// items whose copy holds a wrong value or a field no longer copied.
+#[tokio::test]
+async fn after_a_fill_every_copy_is_what_the_trigger_writes() {
+    let site = site("field_index_fill_exact", Fixture::Few).await;
+    site.build_indexes().await;
+    assert_eq!(
+        copies_the_trigger_would_change(&site.pool).await,
+        Vec::<String>::new()
+    );
+
+    // Mark the note; some copies then go wrong in each way a copy can.
+    site.set_note_filterable(Some(true)).await;
+    sqlx::query(
+        "UPDATE item SET filter_values = CASE created % 4 \
+           WHEN 0 THEN NULL \
+           WHEN 1 THEN filter_values || '{\"note\": \"stale\"}' \
+           WHEN 2 THEN filter_values || '{\"gone\": 1}' \
+           ELSE filter_values END \
+         WHERE type = $1",
+    )
+    .bind(TYPE)
+    .execute(&site.pool)
+    .await
+    .unwrap();
+    site.build_indexes().await;
+    let states: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT state FROM item_field_index ORDER BY 1")
+            .fetch_all(&site.pool)
+            .await
+            .unwrap();
+    assert_eq!(states, vec!["ready".to_string()]);
+    assert_eq!(
+        copies_the_trigger_would_change(&site.pool).await,
+        Vec::<String>::new()
+    );
+}
+
+/// Items written after [`field_index::prepare`], as `trovato generate` writes
+/// its items after it, need no fill: every marked field is recorded as
+/// filled, the copy of each item is what the trigger writes, and the build
+/// that follows sends no fill statement.
+#[tokio::test]
+async fn items_written_after_prepare_need_no_fill() {
+    let site = site("field_index_prepare", Fixture::Few).await;
+    site.set_note_filterable(Some(true)).await;
+    field_index::prepare(&site.pool, &site.types, &site.gather)
+        .await
+        .unwrap();
+    for n in 0..300 {
+        insert_with_note(&site.pool, &format!("written{n}")).await;
+    }
+    let unfilled: Vec<String> = sqlx::query_scalar(
+        "SELECT field_name FROM item_field_index \
+         WHERE NOT filled AND kind NOT IN ('type', 'created') ORDER BY 1",
+    )
+    .fetch_all(&site.pool)
+    .await
+    .unwrap();
+    assert_eq!(unfilled, Vec::<String>::new());
+    assert_eq!(
+        copies_the_trigger_would_change(&site.pool).await,
+        Vec::<String>::new()
+    );
+    let (done, statements) = captured(field_index::drain_with(&site.pool, 0)).await;
+    assert!(done.unwrap() > 0, "the indexes are built");
+    assert!(
+        !statements
+            .iter()
+            .any(|s| s.starts_with("UPDATE item SET filter_values")),
+        "no fill: {statements:#?}"
+    );
+    assert!(field_index::missing(&site.pool).await.unwrap().is_empty());
+}

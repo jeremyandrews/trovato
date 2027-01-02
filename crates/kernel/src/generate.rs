@@ -36,7 +36,10 @@
 //!   administrator's with `details.admin`, in the transaction that writes them.
 //!
 //! The `trovato_blog` plugin's own gathers give the site its listing (`/blog`), term
-//! pages (`/blog/tag/<slug>`) and feeds. Search vectors are built by the
+//! pages (`/blog/tag/<slug>`) and feeds. The command marks the fields they and
+//! the types index before it writes an item ([`generate_indexed`]), so the
+//! copy trigger writes each item's `filter_values` as it is inserted and the
+//! first serve has no fill to do. Search vectors are built by the
 //! item trigger as each post is written. A comment has its search
 //! entry from the same trigger, so a search finds a post by what its comments
 //! say. The triggers that queue the post of a written comment for the static
@@ -354,9 +357,46 @@ fn menu_links_sql(options: &GenerateOptions, words: &str) -> String {
 /// Generate the site described by `options` into `pool`'s database.
 ///
 /// The schema must be migrated and the `trovato_blog` plugin installed and
-/// enabled (`AppState::new` does both on a fresh database).
+/// enabled (`AppState::new` does both on a fresh database). The item field
+/// indexes are left to the first serve, which fills the copy of every
+/// item: [`generate_indexed`] is what `trovato generate` runs.
 pub async fn generate(
     pool: &PgPool,
+    options: &GenerateOptions,
+    admin_password: &str,
+    progress: impl Fn(&str) + Send + Sync,
+) -> Result<GenerateReport> {
+    generate_with(pool, None, options, admin_password, progress).await
+}
+
+/// [`generate`], marking the fields `types` and `gather`'s gathers index
+/// before it writes an item ([`crate::gather::field_index::prepare`]): the
+/// copy trigger writes each item's `filter_values` as it is inserted, so the
+/// first serve builds the indexes with nothing to fill.
+pub async fn generate_indexed(
+    pool: &PgPool,
+    types: &crate::content::ContentTypeRegistry,
+    gather: &crate::gather::GatherService,
+    options: &GenerateOptions,
+    admin_password: &str,
+    progress: impl Fn(&str) + Send + Sync,
+) -> Result<GenerateReport> {
+    generate_with(
+        pool,
+        Some((types, gather)),
+        options,
+        admin_password,
+        progress,
+    )
+    .await
+}
+
+async fn generate_with(
+    pool: &PgPool,
+    indexes: Option<(
+        &crate::content::ContentTypeRegistry,
+        &crate::gather::GatherService,
+    )>,
     options: &GenerateOptions,
     admin_password: &str,
     progress: impl Fn(&str) + Send + Sync,
@@ -445,6 +485,13 @@ pub async fn generate(
                  (`trovato plugin install trovato_media && trovato plugin enable trovato_media`)"
             );
         }
+    }
+
+    if let Some((types, gather)) = indexes {
+        progress("field indexes");
+        crate::gather::field_index::prepare(pool, types, gather)
+            .await
+            .context("marking the indexed fields before writing")?;
     }
 
     let mut report = GenerateReport::default();

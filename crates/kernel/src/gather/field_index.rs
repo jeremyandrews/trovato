@@ -945,6 +945,45 @@ async fn fill_locked(pool: &PgPool, item_type: &str, field_name: &str) -> Result
     Ok(())
 }
 
+/// [`reconcile`], then fill the copy of every type with a marked field not yet
+/// filled, now, in the caller's task; the indexes are left queued for the
+/// next [`drain`].
+///
+/// What `trovato generate` does before it writes a site: the fill then covers
+/// only the few items already there, and the copy trigger writes the copy of
+/// every item inserted after it, so the first serve builds the indexes
+/// without a fill.
+pub async fn prepare(
+    pool: &PgPool,
+    types: &ContentTypeRegistry,
+    gather: &GatherService,
+) -> Result<()> {
+    reconcile(pool, types, gather).await?;
+    let unfilled: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT ON (item_type) item_type, field_name FROM item_field_index \
+         WHERE NOT filled AND state <> 'dropping' AND kind NOT IN ($1, $2) \
+         ORDER BY item_type, field_name",
+    )
+    .bind(TYPE_KIND)
+    .bind(CREATED_KIND)
+    .fetch_all(pool)
+    .await
+    .context("reading the fields to fill")?;
+    for (item_type, field_name) in unfilled {
+        fill(pool, &item_type, &field_name).await?;
+        // The fill's phase, left on a row no build has claimed yet.
+        sqlx::query(
+            "UPDATE item_field_index SET phase = NULL, progress = NULL \
+             WHERE item_type = $1 AND field_name = $2 AND state = 'queued'",
+        )
+        .bind(&item_type)
+        .bind(&field_name)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Marked fields of every type whose index is not ready: what the status
 /// check at startup and the cron report name.
 pub async fn missing(pool: &PgPool) -> Result<Vec<(String, String, String)>> {

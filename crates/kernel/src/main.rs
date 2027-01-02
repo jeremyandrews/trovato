@@ -1521,9 +1521,16 @@ async fn run_generate_command(
         .await
         .context("failed to initialize application state")?;
     println!("Generating {options:?}");
-    let report = generate::generate(state.db(), &options, admin_password, |line| {
-        println!("  {line}");
-    })
+    let report = generate::generate_indexed(
+        state.db(),
+        state.content_types(),
+        state.gather(),
+        &options,
+        admin_password,
+        |line| {
+            println!("  {line}");
+        },
+    )
     .await?;
     if report.already_present {
         println!("This database already holds exactly this generated site; nothing written.");
