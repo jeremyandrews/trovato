@@ -614,7 +614,9 @@ impl ItemType {
     /// carries is never written: it is the kernel's bookkeeping, not config.
     ///
     /// A file that says what the catalogue says makes no copy: a site that
-    /// imports another's shipped type goes on reading it as shipped.
+    /// imports another's shipped type goes on reading it as shipped. While
+    /// the shipped type has a field being checked for `unique`, the file is the
+    /// site's word on it either way, and the site keeps a copy.
     ///
     /// A file that changes what a search finds of the type's items (a field it
     /// limits to see, above all) builds their search vectors again in the same

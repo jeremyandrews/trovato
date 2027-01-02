@@ -62,7 +62,10 @@ same way, and the field is not unique until that is done.
 
 A configuration file that turns `unique` on for a field in use starts the same check, and
 `trovato config import` names the fields being checked. So does a plugin that declares it.
-A file that does not ask for `unique` stops a check that runs, as clearing the box does.
+A file that does not ask for `unique` stops a check that runs, as clearing the box does. On the host
+of a site that has not changed the type, where the check is for every site that has not, the
+file is that site's own word: the site keeps its own copy of the type from then on, with
+`unique` or without it as the file says, and the check goes on for the others.
 
 On a site's own host, a type the site has not changed is checked by whoever runs the
 network, and the page says so. They do that on the same page of the main site. Where the

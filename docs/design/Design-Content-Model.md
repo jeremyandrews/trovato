@@ -719,6 +719,14 @@ type, for no row of a type.
 The batches of a check go the other way, from its row (5) to the items (4), and
 wait for neither longer than 100 milliseconds: they give way.
 
+Three writers leave the list where nobody can wait for them in a ring. A site's first
+change of a shipped type makes its copy, whose trigger copies the checks (5), before it
+locks the items (4). `adopt_item_type` locks the items before the site's row of the type
+(3). A plugin's declaration (`register_type`) may hold 6 from the shared row when it comes to
+the checks of a site's copy (5). No save takes 5 or changes 3, and whoever else takes
+them in the other order, a batch, the end of a check, "Check again" and "Cancel the
+check", waits for a short time only.
+
 ### Item references
 
 `item_reference` records which items reference which: one row per
