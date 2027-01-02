@@ -47,7 +47,7 @@ pub struct FacetAccess {
 }
 
 /// How long all the lists of one page whose rule is an [`EachRule`] may take together.
-/// Past it a filter offers nothing and the page is shown.
+/// Past it a filter offers what was found and the page is shown.
 pub(super) const EACH_RULE_TIME: Duration = Duration::from_secs(2);
 
 /// A rule asked once for each value, of one row that holds it: a comment is shown to who

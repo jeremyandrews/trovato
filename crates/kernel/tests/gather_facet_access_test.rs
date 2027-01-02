@@ -441,6 +441,23 @@ impl World {
         world
     }
 
+    /// The values of the comment on the private group's item in another comment, on an item
+    /// everybody may open, where this world is that of [`Self::seed_comments`].
+    async fn say_beta_in_public(&self) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO item (id, type, kind, title, fields, status, author_id, stage_id, \
+                               created, changed, language, host_id, thread) \
+             SELECT gen_random_uuid(), b.type, 1, '', b.fields, 1, b.author_id, b.stage_id, \
+                    0, 0, 'en', a.host_id, '13' \
+             FROM item a, item b WHERE a.type = $1 AND b.type = $1 \
+             AND a.fields->>'color' = 'alpha' AND b.fields->>'color' = 'beta' RETURNING id",
+        )
+        .bind(&self.said)
+        .fetch_one(&self.app.db)
+        .await
+        .expect("insert the comment")
+    }
+
     async fn user(&self, permissions: &[&str]) -> UserContext {
         let id = make_user(&self.app.db, &self.users).await;
         UserContext::authenticated(id, permissions.iter().map(|p| p.to_string()).collect())
@@ -812,6 +829,35 @@ fn a_filter_of_comments_offers_only_values_of_comments_the_viewer_may_see() {
     });
 }
 
+/// A value no comment the viewer may see holds is asked for once, which reads every
+/// comment, and not again until the lists are cleared: also with another filter active.
+/// Who is under another rule is asked for on theirs. In a database of its own, as a stage
+/// or a group type that another test makes changes every rule.
+async fn check_refusals(world: &World) {
+    let live = [LIVE_STAGE_ID];
+    let member = world.user(&["access content"]).await;
+    world.join(world.private_group, member.id).await;
+    let before = names(&["alpha", "epsilon"]);
+    let after = names(&["alpha", "beta", "epsilon"]);
+
+    let all = (before.clone(), before);
+    assert_eq!(world.offered(&anonymous(), &live, None).await, all);
+    let said = world.say_beta_in_public().await;
+    assert_eq!(world.offered(&anonymous(), &live, None).await, all);
+    let some = (names(&["alpha"]), names(&["alpha"]));
+    assert_eq!(world.offered(&anonymous(), &live, Some("one")).await, some);
+    let all = (after.clone(), after);
+    assert_eq!(world.offered(&member, &live, None).await, all);
+
+    world.gather.refresh_local().await.expect("clear the lists");
+    assert_eq!(world.offered(&anonymous(), &live, None).await, all);
+    sqlx::query("DELETE FROM item WHERE id = $1")
+        .bind(said)
+        .execute(&world.app.db)
+        .await
+        .expect("delete the comment");
+}
+
 /// The same viewers and values with every field read through its index: the
 /// option list is a walk down it, and a faceted one asks once per option. In
 /// a database of its own, since it builds indexes on `item`.
@@ -865,6 +911,7 @@ fn the_indexed_lists_follow_the_same_rule() {
         // which this database of its own can bear.
         let world = world.seed_comments(Uuid::nil()).await;
         let access = world.access(&anonymous(), &[LIVE_STAGE_ID]).await;
+        let access = access.with_time_left(Duration::from_secs(600));
         let mut lock = app.db.begin().await.expect("begin");
         sqlx::query("LOCK TABLE item IN ACCESS EXCLUSIVE MODE")
             .execute(&mut *lock)
@@ -881,12 +928,64 @@ fn the_indexed_lists_follow_the_same_rule() {
             "{late:#}"
         );
         lock.rollback().await.expect("unlock");
-        let all = world
-            .gather
-            .fetch_distinct_values(COLOR, &world.doc, &access)
+        // For a while nobody waits for it again.
+        let choices = async |access: FacetAccess| {
+            let gather = &world.gather;
+            let list = gather.fetch_distinct_values(COLOR, &world.doc, &access);
+            list.await.expect("values").values.clone()
+        };
+        assert!(choices(access.clone()).await.is_empty());
+        world.gather.refresh_local().await.expect("clear the lists");
+        assert_eq!(choices(access.clone()).await, ["alpha", "epsilon"]);
+
+        check_refusals(&world).await;
+
+        // Under a time limit, which only the choices are, a read of the comment that holds
+        // `beta` takes long. It is the last one, so that a question ends before it.
+        world.gather.refresh_local().await.expect("clear the lists");
+        let member = world.user(&["access content"]).await;
+        world.offered(&member, &[LIVE_STAGE_ID], None).await; // the candidates
+        for sql in [
+            "UPDATE item SET title = 'last' WHERE kind = 1 AND fields->>'color' = 'beta'",
+            "CREATE POLICY slow ON item USING (CASE WHEN kind = 1 \
+             AND fields->>'color' = 'beta' AND current_setting('statement_timeout') <> '0' \
+             THEN pg_sleep(1.2) IS NOT NULL ELSE TRUE END)",
+            "ALTER TABLE item ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE item FORCE ROW LEVEL SECURITY",
+        ] {
+            sqlx::query(sql).execute(&app.db).await.expect(sql);
+        }
+        // What was found is offered; then nothing is asked for a while.
+        let short = || access.clone().with_time_left(Duration::from_millis(1700));
+        assert_eq!(choices(short()).await, ["alpha"]);
+        assert!(choices(short()).await.is_empty());
+        // The page is shown, here with all its lists to read.
+        let path = register(app, &format!("b436_slow_{}", world.sfx), world.definition()).await;
+        let html = page(app, &path, "").await;
+        assert!(html.contains("Colour"), "{html}");
+        assert!(!html.contains("<option value=\"beta\""), "{html}");
+
+        // The refusal found before the time was over is kept.
+        sqlx::query("DROP POLICY slow ON item")
+            .execute(&app.db)
             .await
-            .expect("values");
-        assert_eq!(all.values, ["alpha", "epsilon"]);
+            .expect("drop the policy");
+        sqlx::query("ALTER TABLE item DISABLE ROW LEVEL SECURITY")
+            .execute(&app.db)
+            .await
+            .expect("read the items again");
+        world.say_beta_in_public().await;
+        let filtered = world.definition().filters;
+        let one = HashMap::from([(SIZE.to_string(), FilterValue::String("one".to_string()))]);
+        for expected in [&["alpha"][..], &["alpha", "beta"]] {
+            let list = world
+                .gather
+                .fetch_faceted_distinct_values(COLOR, &world.doc, &filtered, COLOR, &one, &access)
+                .await
+                .expect("values");
+            assert_eq!(list.values, expected);
+            world.gather.refresh_local().await.expect("clear the lists");
+        }
     });
 }
 

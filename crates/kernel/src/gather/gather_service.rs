@@ -37,7 +37,7 @@ use moka::sync::Cache;
 use sqlx::{AssertSqlSafe, PgPool};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 mod export;
@@ -67,8 +67,57 @@ const SITE_PAGE_SIZE_TTL: Duration = Duration::from_secs(60);
 /// Items per page for a gather that names none, on a site that set none.
 const DEFAULT_SITE_PAGE_SIZE: u32 = 10;
 
-/// Maximum entries in the distinct-values cache.
+/// How long a list of choices is not asked for after a view ran out of time on it
+/// ([`Refusals`]): each would hold a database connection until it did too.
+const REFUSALS_PAUSE: Duration = Duration::from_secs(30);
+
+/// The same after a view that found out more refusals than were known: the next one gets
+/// further, and there are few until all are known.
+const REFUSALS_SHORT_PAUSE: Duration = Duration::from_secs(5);
+
+/// Maximum entries in the distinct-values cache, and in that of the refusals.
 const DISTINCT_VALUES_CAPACITY: u64 = 500;
+
+/// The time for the choices of a page is over ([`FacetAccess::time_left`]).
+#[derive(Debug, thiserror::Error)]
+#[error("the time for the choices of this page is over")]
+struct OutOfTime;
+
+/// What is known of the values of one field under one rule: those no comment holds under
+/// it. It can only hide a value a little longer, never show one. An entry is filled in
+/// place and never stored again, so nothing in it outlives the entry, nor does an answer
+/// that began before the cache was cleared come back after.
+#[derive(Debug, Default)]
+struct Refusals {
+    values: parking_lot::Mutex<HashSet<String>>,
+    /// Until when nothing is asked, as a view ran out of time: without another filter
+    /// active, and with one, so that no choice of filters empties the list for the rest.
+    pause: parking_lot::Mutex<[Option<Instant>; 2]>,
+}
+
+impl Refusals {
+    fn pausing(&self, filtered: bool) -> bool {
+        self.pause.lock()[usize::from(filtered)].is_some_and(|until| Instant::now() < until)
+    }
+
+    fn pause(&self, filtered: bool, pause: Duration) {
+        self.pause.lock()[usize::from(filtered)] = Some(Instant::now() + pause);
+    }
+
+    fn leave_out(&self, values: &mut Vec<String>) {
+        let refused = self.values.lock();
+        values.retain(|value| !refused.contains(value));
+    }
+
+    /// Remember `refused`, up to `limit` in all; whether any was not known.
+    fn refuse(&self, refused: Vec<String>, limit: usize) -> bool {
+        let mut values = self.values.lock();
+        let before = values.len();
+        let room = limit.saturating_sub(values.len());
+        values.extend(refused.into_iter().take(room));
+        values.len() > before
+    }
+}
 
 /// TTL for [`GatherService::outbound_alias_cache`], a safety net: the cache is
 /// also cleared at once when a `url_alias` write bumps `CacheKind::Menus`
@@ -158,6 +207,9 @@ pub struct GatherService {
     /// only ever shared by viewers the same items are open to. The site is
     /// [`crate::tenant_scope::tenant`], `None` outside a `host` mode request.
     distinct_values_cache: Cache<(Option<Uuid>, String), Arc<OptionValues>>,
+    /// What is known of the values asked for one by one, by site, type, field and the
+    /// viewer's whole rule ([`Self::values_shown`]). Cleared with `distinct_values_cache`.
+    refusals_cache: Cache<(Option<Uuid>, String), Arc<Refusals>>,
     /// The outbound URL alias of `/gather/{query_id}`, with the alias row's
     /// own `changed`, per query id, for a feed with no argument home path and
     /// no `canonical_url` ([`Self::outbound_alias_for_gather`]). `None` is
@@ -446,6 +498,10 @@ impl GatherService {
             // refresh it (B349).
             queries: Cache::builder().max_capacity(MAX_CAPACITY).build(),
             distinct_values_cache: Cache::builder()
+                .max_capacity(DISTINCT_VALUES_CAPACITY)
+                .time_to_live(DISTINCT_VALUES_TTL)
+                .build(),
+            refusals_cache: Cache::builder()
                 .max_capacity(DISTINCT_VALUES_CAPACITY)
                 .time_to_live(DISTINCT_VALUES_TTL)
                 .build(),
@@ -1209,7 +1265,8 @@ impl GatherService {
     /// The values are read over the comments of the type and the site, which the viewer
     /// need not be shown, and kept as a shareable list is when no filter is active. Each
     /// is then asked for under the whole rule, and the first comment that holds it ends
-    /// the question. What is read first leaves this function in no answer, error or log.
+    /// the question. A value no comment holds costs a read of them all, so it is remembered
+    /// ([`Refusals`]) and not asked for again; that one may be seen never is. What is read first leaves this function in no answer, error or log.
     #[allow(clippy::too_many_arguments)] // each is a distinct input of one question
     async fn values_shown(
         &self,
@@ -1238,40 +1295,86 @@ impl GatherService {
                 Self::tags_sql(&list, &of_type, &format!("{rows}{scope}"))
             } else {
                 let rows = format!("{rows}{scope}");
-                self.distinct_sql(item_type, key, &rows, Self::CANDIDATES_LIMIT)
+                self.distinct_sql(item_type, key, &rows, Self::CANDIDATES_LIMIT + 1)
             }
         };
 
-        let rows = access.candidate_rows(fields.iter().copied());
-        // The filters are the request's: lists under them would fill the cache.
-        let cache_key = (eq_scope.is_empty() && tag_scope.is_empty()).then(|| {
-            let what = if tags { "tags asked" } else { "values asked" };
-            Self::cache_key_of(what, item_type, key, &rows)
-        });
-        let candidates = match self.cached_options(cache_key.as_ref()) {
-            Some(cached) => cached,
-            None => {
-                let values = self.read_options(access, values_of(&rows), &binds);
-                let read = Arc::new(OptionValues {
-                    values: values.await?,
-                    more: false,
-                });
-                if let Some(cache_key) = cache_key {
-                    self.distinct_values_cache.insert(cache_key, read.clone());
-                }
-                read
-            }
-        };
-        // The viewer's own, which nobody else is told of, are kept nowhere.
-        let mut asked = candidates.values.clone();
-        if let Some(own) = access.own_rows(fields.iter().copied()) {
-            let own = self.read_options(access, values_of(&own), &binds).await?;
-            let new = own.into_iter().filter(|v| !candidates.values.contains(v));
-            asked.extend(new.collect::<Vec<_>>());
+        if access.time_left().is_some_and(|left| left.is_zero()) {
+            return Err(OutOfTime.into());
         }
-        if asked.is_empty() {
+        let filtered = !(eq_scope.is_empty() && tag_scope.is_empty());
+        // Of the rule without the other filters, which only narrow it: what nothing holds
+        // under it, nothing holds under them.
+        let what = if tags {
+            "tags refused"
+        } else {
+            "values refused"
+        };
+        let known_key = Self::cache_key_of(what, item_type, key, &access.option_rows([key]));
+        let known = self.refusals_cache.get_with(known_key, Arc::default);
+        if known.pausing(filtered) {
             return Ok(Vec::new());
         }
+
+        let asked = async {
+            let rows = access.candidate_rows(fields.iter().copied());
+            // The filters are the request's: lists under them would fill the cache.
+            let cache_key = (!filtered).then(|| {
+                let what = if tags { "tags asked" } else { "values asked" };
+                Self::cache_key_of(what, item_type, key, &rows)
+            });
+            let candidates = match self.cached_options(cache_key.as_ref()) {
+                Some(cached) => cached,
+                None => {
+                    let read = self.read_options(access, values_of(&rows), &binds);
+                    let mut values = read.await?;
+                    if !tags && values.len() > Self::CANDIDATES_LIMIT {
+                        values.truncate(Self::CANDIDATES_LIMIT);
+                        tracing::warn!(
+                            item_type,
+                            field = key,
+                            limit = Self::CANDIDATES_LIMIT,
+                            "a filter's field has more values than are asked for; \
+                             those after the limit are offered to nobody"
+                        );
+                    }
+                    let read = Arc::new(OptionValues {
+                        values,
+                        more: false,
+                    });
+                    if let Some(cache_key) = cache_key {
+                        self.distinct_values_cache.insert(cache_key, read.clone());
+                    }
+                    read
+                }
+            };
+            // The viewer's own, which nobody else is told of, are kept nowhere.
+            let mut asked = candidates.values.clone();
+            if let Some(own) = access.own_rows(fields.iter().copied()) {
+                let own = self.read_options(access, values_of(&own), &binds).await?;
+                let before = asked.len();
+                asked.extend(own.into_iter().filter(|v| !candidates.values.contains(v)));
+                if asked.len() > before {
+                    let mut tx = self.begin_options(access).await?;
+                    asked = sqlx::query_scalar("SELECT v FROM unnest($1::text[]) AS v ORDER BY 1")
+                        .bind(&asked)
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(Self::options_error)?;
+                }
+            }
+            anyhow::Ok(asked)
+        };
+        let mut asked = match asked.await {
+            Ok(asked) => asked,
+            Err(e) => {
+                if e.is::<OutOfTime>() {
+                    known.pause(filtered, REFUSALS_PAUSE);
+                }
+                return Err(e);
+            }
+        };
+        known.leave_out(&mut asked);
 
         let holds = if tags {
             format!("{list} ? o.v")
@@ -1279,44 +1382,115 @@ impl GatherService {
             format!("{text} = o.v")
         };
         let rows = access.option_rows(fields);
-        let n = binds.len() + 1;
-        // The limit is on the values as they come, not in an order, so that it ends the
-        // questions.
-        let limit = limit.map_or(String::new(), |limit| format!(" LIMIT {}", limit + 1));
+        let (time, values) = (binds.len() + 1, binds.len() + 2);
+        // The statement looks at the clock before each question, which a `CASE` asks only
+        // then: one that the database cancels tells nothing of the values before.
         let sql = format!(
-            "SELECT s.v FROM (SELECT o.v FROM unnest(${n}::text[]) AS o(v) \
-             WHERE (SELECT 1 FROM item WHERE {of_type} AND {holds}{rows}{scope} LIMIT 1) \
-               IS NOT NULL{limit}) AS s ORDER BY 1"
+            "SELECT o.v, CASE WHEN clock_timestamp() < \
+                statement_timestamp() + ${time}::bigint * interval '1 millisecond' \
+             THEN (SELECT 1 FROM item WHERE {of_type} AND {holds}{rows}{scope} LIMIT 1) \
+               IS NOT NULL END \
+             FROM unnest(${values}::text[]) AS o(v)"
         );
+        let most = limit.map_or(Self::CANDIDATES_LIMIT, |limit| limit + 1);
+        let mut shown = Vec::new();
+        let (mut over, mut further) = (false, false);
+        for part in asked.chunks(most) {
+            let answers = match self.ask_options(access, &sql, &binds, part).await {
+                Ok(answers) => answers,
+                Err(e) if e.is::<OutOfTime>() => {
+                    over = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            let mut refused = Vec::new();
+            for (value, answer) in answers {
+                match answer {
+                    Some(true) => shown.push(value),
+                    Some(false) => refused.push(value),
+                    None => over = true,
+                }
+            }
+            if !filtered {
+                further |= known.refuse(refused, Self::CANDIDATES_LIMIT);
+            }
+            if over || limit.is_some_and(|limit| shown.len() > limit) {
+                break;
+            }
+        }
+        if let Some(limit) = limit {
+            shown.truncate(limit + 1);
+        }
+        if over {
+            known.pause(
+                filtered,
+                if further {
+                    REFUSALS_SHORT_PAUSE
+                } else {
+                    REFUSALS_PAUSE
+                },
+            );
+            tracing::warn!(
+                item_type,
+                field = key,
+                "the time for a filter's choices is over; it offers those found before"
+            );
+        }
+        Ok(shown)
+    }
+
+    /// For each of `values`, in order, whether `sql` finds it, or nothing for those the
+    /// time of `access`'s lists was too short for. The last third of it is for the question
+    /// being asked when the rest is over.
+    async fn ask_options(
+        &self,
+        access: &FacetAccess,
+        sql: &str,
+        binds: &[String],
+        values: &[String],
+    ) -> Result<Vec<(String, Option<bool>)>> {
         let mut tx = self.begin_options(access).await?;
-        let mut query = sqlx::query_scalar(AssertSqlSafe(sql));
+        let left = access.time_left().unwrap_or(super::facet::EACH_RULE_TIME);
+        let mut query = sqlx::query_as(AssertSqlSafe(sql.to_string()));
         for value in binds {
             query = query.bind(value);
         }
         query
-            .bind(&asked)
+            .bind(i64::try_from(left.as_millis() * 2 / 3)?)
+            .bind(values)
             .fetch_all(&mut *tx)
             .await
             .map_err(Self::options_error)
     }
 
-    /// A transaction whose statements end when the time of `access`'s lists does.
+    /// A transaction whose statements end when the time of `access`'s lists does. No
+    /// connection is taken, nor waited for, past it.
     async fn begin_options(
         &self,
         access: &FacetAccess,
     ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
-        let mut tx = self.pool.begin().await.context("failed to begin")?;
-        if let Some(left) = access.time_left() {
-            // Zero is no limit to the database.
-            let left = left.as_millis();
-            anyhow::ensure!(left > 0, "the time for the choices of this page is over");
-            sqlx::query(AssertSqlSafe(format!(
-                "SET LOCAL statement_timeout = '{left}ms'"
-            )))
-            .execute(&mut *tx)
-            .await
-            .context("failed to set the time limit")?;
+        let Some(left) = access.time_left() else {
+            return self.pool.begin().await.context("failed to begin");
+        };
+        if left.is_zero() {
+            return Err(OutOfTime.into());
         }
+        let mut tx = tokio::time::timeout(left, self.pool.begin())
+            .await
+            .map_err(|_| OutOfTime)?
+            .context("failed to begin")?;
+        // Zero is no limit to the database.
+        let left = access.time_left().map_or(0, |left| left.as_millis());
+        if left == 0 {
+            return Err(OutOfTime.into());
+        }
+        sqlx::query(AssertSqlSafe(format!(
+            "SET LOCAL statement_timeout = '{left}ms'"
+        )))
+        .execute(&mut *tx)
+        .await
+        .context("failed to set the time limit")?;
         Ok(tx)
     }
 
@@ -1340,7 +1514,7 @@ impl GatherService {
     fn options_error(error: sqlx::Error) -> anyhow::Error {
         let code = error.as_database_error().and_then(|e| e.code());
         match code.as_deref() {
-            Some("57014") => anyhow::anyhow!("the time for the choices of this page is over"),
+            Some("57014") => OutOfTime.into(),
             Some(code) => anyhow::anyhow!("failed to read the choices ({code})"),
             None => anyhow::anyhow!("failed to read the choices"),
         }
@@ -1895,6 +2069,7 @@ impl GatherService {
     /// another server's `Gather` bump does here.
     pub async fn refresh_local(&self) -> Result<()> {
         self.distinct_values_cache.invalidate_all();
+        self.refusals_cache.invalidate_all();
         self.reload_from_db().await
     }
 
