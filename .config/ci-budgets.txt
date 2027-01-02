@@ -96,8 +96,9 @@ shard 1100
 # both passes, on any runner, building included. 1500 s and five minutes of
 # setup and unit step (above) are 30 minutes, the Test job's cancel. Since
 # B488 (2026-12-08 to 10) shards took at most 1165 s of wall time (shard 4).
-# Since B219 the Test job's cancel is 70 minutes: 40 for the wait for
-# Build tests, a step with its own cancel, and the same 30 after it, which
+# Since B219 the Test job's cancel has two parts: the wait for Build tests,
+# a step with its own cancel (79 minutes since B691, which made the job's
+# 109), and the same 30 minutes after it, which
 # hold about three minutes of setup, download and unpacking and these
 # 1500 s. B219's four shards took 712 to 986 s of wall time (48740628642).
 # A shard that restored no exact cache is reported here, not failed.

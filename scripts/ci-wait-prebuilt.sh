@@ -26,9 +26,10 @@
 #                     later, prints a line saying the gate builds them, writes
 #                     `found=0` and exits 0; found, it writes `found=1`.
 #
-# Polls the run's artifacts every 20 s and Build tests' conclusion every
-# third poll: about 30 calls for a build of eight minutes, so several runs at
-# once stay inside the token's 1,000 calls an hour. An artifact counted or
+# Polls the run's artifacts every 20 s, and every 60 s from the 61st poll (20
+# minutes), and Build tests' conclusion every third poll: about 30 calls for a
+# build of eight minutes and 160 for a wait of 79, so that a long wait of six
+# shards stays inside the token's 1,000 calls an hour. An artifact counted or
 # listed but not shown finished, and a call that fails (a 5xx, a rate limit),
 # are asked again on the next poll. Exits 1 when Build tests ends without
 # success, when the artifact is past its expires_at, when the step's timeout
@@ -223,7 +224,7 @@ while :; do
     fi
   fi
   # In the background, so the step's timeout signal ends the wait at once.
-  sleep 20 &
+  if [ "$n" -le 60 ]; then sleep 20 & else sleep 60 & fi
   wait $!
 done
 trap - INT TERM

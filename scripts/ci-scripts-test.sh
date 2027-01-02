@@ -21,7 +21,7 @@
 # (scripts/ci-check-no-gha-cache-to.sh), the pinned actions check
 # (scripts/ci-check-pinned-actions.sh), the self hosted trigger check
 # (scripts/ci-check-self-hosted-triggers.sh) and its actor check (crates/ci-tools,
-# run as its binary), the image contents check
+# run as its binary), that what waits for Build tests outlasts its limit, the image contents check
 # (scripts/ci-check-image-contents.sh), the Cluster job's choice of image and
 # the image it assembles (scripts/ci-cluster-source.sh, ci-cluster-image.sh,
 # ci-image-plugins.sh), the Rollback job's scripts (scripts/ci-build-previous.sh,
@@ -4899,6 +4899,7 @@ cat > "$WORK/wait/bin/sleep" <<'FAKE'
 #!/usr/bin/env bash
 n=$(($(cat "$WAIT_FAKE/sleep.calls" 2> /dev/null || echo 0) + 1))
 echo "$n" > "$WAIT_FAKE/sleep.calls"
+echo "$1" >> "$WAIT_FAKE/sleep.args"
 if [ "$n" = "${WAIT_TERM_AT:-}" ]; then kill -TERM "$PPID"; fi
 [ "$n" -le 300 ]
 FAKE
@@ -5186,6 +5187,108 @@ wait_scenario latest-attempt
 echo "$READY" > "$WAIT_DIR/artifacts.4"
 expect "wait: an empty ATTEMPT asks for the run's latest" 0 wait_prebuilt 7 ""
 if [ "$(calls run)" -ge 1 ]; then pass "wait: asking the run for it"; else fail "wait: asking the run for it"; fi
+
+# A long wait asks less often: 1,000 calls an hour are all the repository has.
+wait_scenario slows-down
+TERM_AT=63
+expect "wait: a wait past 60 polls goes on" 1 wait_prebuilt 7 1
+TERM_AT=
+if [ "$(uniq -c "$WAIT_DIR/sleep.args" | awk '{ print $2 "x" $1 }' | tr '\n' ' ')" = "20x60 60x3 " ]; then pass "wait: polls every 20 s for 20 minutes, then every 60 s"
+else fail "wait: polls every 20 s for 20 minutes, then every 60 s"; uniq -c "$WAIT_DIR/sleep.args"; fi
+
+# ── the limits of what waits for Build tests (B691) ──────────────────────────
+# A wait that gives up before Build tests is cancelled fails every shard of a
+# run whose build is only slow. Each step that runs ci-wait-prebuilt.sh has, by
+# its own limit or else its job's, Build tests' limit and 19 minutes for the
+# time that job queues for a runner, and 10 more with --sha, which first looks
+# for the CI run. Its job has 30 more for what it does with the tests.
+#
+# build_waits <ci.yml> <workflow...>: prints each wait; exits 1 on a short one.
+build_waits() {
+  local build
+  build=$(awk '/^  build-tests:/ { inc = 1; next } inc && /^  [a-z]/ { exit }
+    inc && /^    timeout-minutes:/ { print $2 }' "$1")
+  shift
+  awk -v build="$build" '
+    function short(what, has, needs) {
+      if (has !~ /^[0-9]+$/ || has + 0 < needs) { bad = 1; printf "SHORT: %s has %s minutes, and needs %d\n", what, (has == "" ? "no" : has), needs }
+      else printf "%s has %d minutes, of the %d it needs\n", what, has, needs
+    }
+    function step_ends() {
+      if (calls) { n++; job_of[n] = job; name_of[n] = name; limit_of[n] = limit; sha_of[n] = sha }
+      calls = sha = 0; limit = name = ""
+    }
+    function job_ends(  i, needs, what) {
+      step_ends()
+      for (i = 1; i <= n; i++) {
+        found++
+        needs = build + 19 + (sha_of[i] ? 10 : 0)
+        what = job_of[i] ": " name_of[i]
+        if (limit_of[i] != "") { short("the step " what, limit_of[i], needs); needs = limit_of[i] }
+        short("the job of " what, job_limit, needs + 30)
+      }
+      n = 0; job_limit = ""
+    }
+    FNR == 1 { job_ends(); job = "" }
+    /^ *#/ { next }
+    /^  [A-Za-z0-9_-]+:/ { job_ends(); job = $1; sub(/:$/, "", job) }
+    /^      - / { step_ends() }
+    /^    timeout-minutes:/ { job_limit = $2 }
+    /^        timeout-minutes:/ || /^      - timeout-minutes:/ { limit = $NF }
+    /^      - name:/ { name = $0; sub(/^ *- name: /, "", name) }
+    /ci-wait-prebuilt\.sh/ { calls = 1; if (/ --sha /) sha = 1 }
+    END {
+      job_ends()
+      if (build !~ /^[0-9]+$/) { print "no limit found on Build tests"; bad = 1 }
+      if (found < 3) { print "only " found + 0 " waits for Build tests found: the Test job has one and the Flake gate two"; bad = 1 }
+      exit bad
+    }' "$@"
+}
+CI_YML="$ROOT/.github/workflows/ci.yml"
+GATE_YML="$ROOT/.github/workflows/flake-gate.yml"
+expect "build waits: every wait outlasts Build tests' own limit" 0 build_waits "$CI_YML" "$ROOT"/.github/workflows/*.yml
+# wait_edit <name> <sed expression> <sed expression>: ci.yml and flake-gate.yml
+# with an edit each (empty: none) must fail.
+wait_edit() {
+  sed "$2" "$CI_YML" > "$WORK/waits-ci.yml"
+  sed "$3" "$GATE_YML" > "$WORK/waits-gate.yml"
+  if cmp -s "$CI_YML" "$WORK/waits-ci.yml" && cmp -s "$GATE_YML" "$WORK/waits-gate.yml"; then fail "$1 (the edit changed nothing)"; return; fi
+  expect "$1" 1 build_waits "$WORK/waits-ci.yml" "$WORK/waits-ci.yml" "$WORK/waits-gate.yml"
+}
+wait_edit "build waits: a shard that waits 40 minutes, as before B691, fails" '/- name: Wait for Build tests$/,/run:/s/timeout-minutes: .*/timeout-minutes: 40/' ""
+says "build waits: and says which, and what it needs" "SHORT: the step test: Wait for Build tests has 40 minutes, and needs 79"
+wait_edit "build waits: a Test job of 70 minutes, as before B691, fails" '/^  test:$/,/^    steps:$/s/^    timeout-minutes: .*/    timeout-minutes: 70/' ""
+says "build waits: and says it is the job" "SHORT: the job of test: Wait for Build tests has 70 minutes, and needs 109"
+wait_edit "build waits: a Flake gate that waits 50 minutes, as before B691, fails" "" 's/^        timeout-minutes: .*/        timeout-minutes: 50/'
+says "build waits: and says it is the gate's" "SHORT: the step flake-gate: Wait for Build tests of the CI run has 50 minutes, and needs 89"
+wait_edit "build waits: a higher Build tests limit with the same waits fails" '/^  build-tests:$/,/^    steps:$/s/^    timeout-minutes: .*/    timeout-minutes: 90/' ""
+wait_edit "build waits: Build tests with no limit fails" '/^  build-tests:$/,/^    steps:$/{/^    timeout-minutes: /d;}' ""
+
+# The claim step of Build tests, as the workflow has it, with a stand-in claim
+# script and clock: a slow claim warns in one line and never fails the job, and
+# a claim that fails still does.
+mkdir -p "$WORK/claim/bin"
+awk '/^      - name: /{ on = /name: Claim a cache slot \(self hosted\)$/; body = 0; next }
+  on && body && !/^          / && NF { on = 0 }
+  on && body { print substr($0, 11) }
+  on && /^        run: \|$/ { body = 1 }' "$CI_YML" \
+  | sed -e "s|/opt/pozza/claim-slot.sh|\"$WORK/claim/claim\"|" -e "s|/cache|$WORK/claim|g" > "$WORK/claim/step.sh"
+claim_limit=$(awk '/^      - name: /{ on = /name: Claim a cache slot \(self hosted\)$/ } on && /^          WARN_OVER_SECONDS:/ { print $2 }' "$CI_YML")
+printf '#!/bin/sh\necho "$CLAIM_TOOK" > "%s/claim/clock"\nexit "$CLAIM_EXIT"\n' "$WORK" > "$WORK/claim/claim"
+printf '#!/bin/sh\ncat "%s/claim/clock"\n' "$WORK" > "$WORK/claim/bin/date"
+printf '#!/bin/sh\necho 8\n' > "$WORK/claim/bin/nproc"
+printf '#!/bin/sh\necho stat\n' > "$WORK/claim/bin/stat"
+chmod +x "$WORK/claim/claim" "$WORK/claim/bin/"*
+claim() { # claim <seconds it takes> <its exit code>
+  echo 0 > "$WORK/claim/clock"
+  PATH="$WORK/claim/bin:$PATH" CLAIM_TOOK="$1" CLAIM_EXIT="$2" WARN_OVER_SECONDS="$claim_limit" bash -e "$WORK/claim/step.sh"
+}
+expect "slot claim: 5 minutes is not slow" 0 claim 300 0
+has "slot claim: and the log says what it took" "$WORK/out" "the claim took 300 s"
+if grep -q "::warning" "$WORK/out"; then fail "slot claim: and does not warn"; else pass "slot claim: and does not warn"; fi
+expect "slot claim: over 5 minutes is not a failure" 0 claim 830 0
+if [ "$(grep -c "^::warning title=The claim of a build slot is slow::it took 830 s, over the 300 s" "$WORK/out")" = 1 ]; then pass "slot claim: and warns once, with the time it took"; else fail "slot claim: and warns once, with the time it took"; sed 's/^/     /' "$WORK/out"; fi
+expect "slot claim: a claim that fails still fails the step" 1 claim 10 1
 
 # ── security-audit-issue.sh ──────────────────────────────────────────────────
 
